@@ -142,7 +142,7 @@ export interface SqlpadExecutionDetail {
 }
 export interface BackendGitPendingApproval {
   requestId: string;
-  tool: 'backend_git_prepare' | 'backend_git_execute';
+  tool: 'backend_git_prepare' | 'backend_git_execute' | 'scm_deploy_execute';
   site: string;
   account: string;
   arguments: Record<string, unknown>;

@@ -15,8 +15,10 @@ const FIELD_LABELS: Record<string, string> = {
   keepTestPom: '保留测试 POM',
   expiresAtMs: '计划到期时间（毫秒）',
   repositories: '仓库与分支',
+  batches: '执行批次',
 };
 const TOOL_LABELS = {
+  scm_deploy_execute: '执行测试 SCM 编译部署计划',
   backend_git_prepare: '准备 Git 计划',
   backend_git_execute: '执行 Git 计划',
 };
@@ -122,7 +124,10 @@ onUnmounted(() => {
     @cancel.prevent
   >
     <header>
-      <small>后端 Git 审批 · {{ valid.length }} 项待处理</small>
+      <small
+        >{{ current.tool === 'scm_deploy_execute' ? 'SCM 编译部署审批' : '后端 Git 审批' }} ·
+        {{ valid.length }} 项待处理</small
+      >
       <h2 id="backend-git-approval-title">{{ TOOL_LABELS[current.tool] }}</h2>
       <p>批准仅对本次请求有效。请先核对目标和下列全部变更。</p>
     </header>

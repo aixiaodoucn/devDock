@@ -1,0 +1,493 @@
+//! SCM 测试项目部署协议。动作参数取自已登录项目页，不接受外部 URL、命令或日志文件名。
+use super::*;
+use serde_json::{json, Value};
+use std::net::IpAddr;
+
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    Compile,
+    Release,
+    Maven,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployModule {
+    pub project_id: String,
+    pub module_name: String,
+    pub git_id: String,
+    pub branch: String,
+    pub environment: String,
+    pub can_compile: bool,
+    pub can_release: bool,
+    pub can_maven: bool,
+    #[serde(skip)]
+    base: String,
+    #[serde(skip)]
+    account: String,
+    #[serde(skip)]
+    generation: uuid::Uuid,
+    #[serde(skip)]
+    upstream: String,
+    #[serde(skip)]
+    downstream: String,
+    #[serde(skip)]
+    compile_log: String,
+    #[serde(skip)]
+    release_log: String,
+}
+impl DeployModule {
+    /// 普通服务链接是模块对应阶段的日志列表，不是本次运行独有的日志。
+    pub fn log_url(&self, stage: Stage) -> String {
+        match stage {
+            Stage::Compile => self.compile_log.clone(),
+            Stage::Release => self.release_log.clone(),
+            Stage::Maven => String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Run {
+    module: DeployModule,
+    stage: Stage,
+    pub log_id: Option<String>,
+    // getLog 原样接收启动响应的标识（部分 SCM 版本返回 JSON 数字）。
+    raw_log_id: Value,
+    pub log_url: String,
+}
+pub struct LogChunk {
+    pub text: String,
+    pub next_offset: u64,
+    pub success: Option<bool>,
+}
+
+async fn session(runtime: &Runtime) -> Result<Session> {
+    let mut state = runtime.state.lock().await;
+    runtime.restore(&mut state).await?;
+    state.session.clone().ok_or_else(|| SESSION_EXPIRED.into())
+}
+async fn bound_session(runtime: &Runtime, module: &DeployModule) -> Result<Session> {
+    let s = session(runtime).await?;
+    if s.base.as_str() != module.base
+        || s.username != module.account
+        || s.generation != module.generation
+    {
+        return Err("SCM 登录账号或站点已变更，请重新准备".into());
+    }
+    Ok(s)
+}
+
+pub async fn discover(runtime: &Runtime, project_id: &str) -> Result<Vec<DeployModule>> {
+    if !numeric_id(project_id) {
+        return Err("SCM 项目 ID 必须为数字".into());
+    }
+    let s = session(runtime).await?;
+    // 此项目走站点专用发布协议，不能误用普通测试项目的部署请求。
+    if project_id == "12401" && s.base.host_str() == Some("scm-test.mryitao.cn") {
+        return Err("此 SCM 项目使用专用发布协议，暂不支持自动部署".into());
+    }
+    let html = s
+        .get(
+            "/kpi/project/project",
+            &[("show_type", "2"), ("id", project_id)],
+        )
+        .await?;
+    let repos = parse_repositories(&s.get("/kpi/gitmode/list", &[]).await?)?;
+    parse(
+        &html,
+        &repos,
+        project_id,
+        &s.base,
+        &s.username,
+        s.generation,
+    )
+}
+
+fn parse(
+    html: &str,
+    repos: &[Repository],
+    pid: &str,
+    base: &Url,
+    account: &str,
+    generation: uuid::Uuid,
+) -> Result<Vec<DeployModule>> {
+    check_html(html)?;
+    let doc = Html::parse_document(html);
+    let ip = |key: &str| {
+        doc.select(&selector(key))
+            .next()
+            .and_then(|e| e.value().attr("value"))
+            .filter(|v| v.parse::<IpAddr>().is_ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let upstream = ip("#test_upstream_machine_ip");
+    let downstream = ip("#test_downstream_machine_ip");
+    let pattern = regex::Regex::new(r"分支\s*[:：]\s*([^\s]+)").unwrap();
+    let mut modules = Vec::new();
+    let mut names = HashSet::new();
+    let mut ids = HashSet::new();
+    for card in doc.select(&selector(".modelist")) {
+        if std::iter::once(card)
+            .chain(card.ancestors().filter_map(ElementRef::wrap))
+            .any(|e| e.value().attr("id") == Some("mode_template"))
+        {
+            continue;
+        }
+        let name = card
+            .select(&selector(".subpro[id]"))
+            .next()
+            .and_then(|e| e.value().attr("id"))
+            .filter(|s| !s.is_empty())
+            .ok_or("模块缺少名称")?;
+        let git_ids: HashSet<_> = card
+            .select(&selector("a[href]"))
+            .filter_map(|e| query_id(e.value().attr("href")?, "g_pid"))
+            .collect();
+        if git_ids.len() != 1 {
+            return Err(format!("模块 {name} 无法唯一确定 Git ID"));
+        }
+        let git = git_ids.into_iter().next().unwrap();
+        if !names.insert(name.to_owned()) || !ids.insert(git.clone()) {
+            return Err("模块名称或 Git ID 重复，已禁止部署".into());
+        }
+        let branch = card
+            .select(&selector(".message .width"))
+            .find_map(|e| pattern.captures(&text(e)).map(|c| c[1].to_owned()))
+            .ok_or("模块缺少分支")?;
+        // 包括已锁定的仓库也保留在列表中；目录身份不完全匹配时，所有写操作不可用。
+        let matched = repos.iter().any(|r| r.id == git && r.name == name);
+        let active = |e: ElementRef<'_>| e.value().attr("disabled").is_none();
+        let can_maven = matched
+            && name.ends_with("-api")
+            && card
+                .select(&selector("input[onclick]"))
+                .filter(|e| active(*e))
+                .any(|e| {
+                    e.value().attr("onclick")
+                        == Some(format!("doDeploy('{git}','{branch}',this);").as_str())
+                });
+        let mut m = DeployModule {
+            project_id: pid.into(),
+            module_name: name.into(),
+            git_id: git.clone(),
+            branch,
+            environment: upstream.clone(),
+            can_compile: false,
+            can_release: false,
+            can_maven,
+            base: base.to_string(),
+            account: account.into(),
+            generation,
+            upstream: upstream.clone(),
+            downstream: downstream.clone(),
+            compile_log: String::new(),
+            release_log: String::new(),
+        };
+        for row in card
+            .select(&selector(".message .width"))
+            .filter(|e| text(*e).starts_with("测试环境"))
+        {
+            for button in row
+                .select(&selector("input[onclick]"))
+                .filter(|e| active(*e))
+            {
+                let call = button.value().attr("onclick").unwrap_or_default();
+                if call == format!("compile({pid},{git},'test');") {
+                    m.can_compile = matched && !downstream.is_empty();
+                }
+                if call == format!("deploy({pid},{git},'{upstream}','test');")
+                    && !upstream.is_empty()
+                    && !downstream.is_empty()
+                {
+                    m.can_release = matched;
+                }
+            }
+            for a in row.select(&selector("a[href]")) {
+                let Some(url) = a.value().attr("href").and_then(|href| base.join(href).ok()) else {
+                    continue;
+                };
+                if url.origin() != base.origin()
+                    || url.path() != "/kpi/project/log"
+                    || url.username() != ""
+                    || url.password().is_some()
+                {
+                    continue;
+                }
+                let q: Vec<_> = url.query_pairs().collect();
+                // 仅回显白名单日志字段，不传播账号、会话或其他 URL 参数。
+                if q.iter()
+                    .any(|(k, _)| !matches!(k.as_ref(), "pid" | "g_pid" | "type" | "env" | "ip"))
+                    || url.fragment().is_some()
+                {
+                    continue;
+                }
+                let field = |key: &str| q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_ref());
+                if field("pid") != Some(pid)
+                    || field("g_pid") != Some(git.as_str())
+                    || field("env") != Some("dev")
+                {
+                    continue;
+                }
+                match field("type") {
+                    Some("0") => m.compile_log = url.to_string(),
+                    Some("1") if field("ip") == Some(upstream.as_str()) => {
+                        m.release_log = url.to_string()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        modules.push(m);
+    }
+    if modules.is_empty() {
+        return Err("SCM 项目页没有可识别的模块".into());
+    }
+    Ok(modules)
+}
+
+async fn post(s: &Session, path: &str, param: Value) -> Result<Value> {
+    let mut res = s
+        .client
+        .post(s.base.join(path).map_err(|_| "SCM 请求地址无效")?)
+        .form(&[("param", param.to_string())])
+        .send()
+        .await
+        .map_err(network_error)?;
+    if is_login_path(res.url()) || res.status().as_u16() == 401 {
+        return Err(SESSION_EXPIRED.into());
+    }
+    let http = res.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(network_error)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
+            return Err("SCM 单次响应超过限制".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    decode_response(http.as_u16(), &bytes)
+}
+fn decode_response(http: u16, bytes: &[u8]) -> Result<Value> {
+    let data = serde_json::from_slice::<Value>(bytes).ok();
+    let status = data.as_ref().and_then(|v| v.get("status"));
+    let code = status
+        .and_then(|s| s.get("status_code"))
+        .and_then(|c| c.as_i64().or_else(|| c.as_str()?.parse().ok()));
+    if (200..300).contains(&http) && code == Some(0) {
+        return Ok(data.unwrap());
+    }
+    // 只回显结构化业务原因，不回显整段响应（登录页、Cookie 或日志正文）。
+    let reason = status
+        .and_then(|s| s.get("status_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    let detail = reason
+        .map(|r| {
+            crate::scm_deploy::redact(r)
+                .chars()
+                .take(512)
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| {
+            if data.is_none() {
+                "未返回预期 JSON".into()
+            } else {
+                "未提供错误原因".into()
+            }
+        });
+    let code = code.map(|c| format!("，错误码 {c}")).unwrap_or_default();
+    Err(format!("SCM HTTP {http}{code}：{detail}"))
+}
+fn wire_id(id: &str) -> Result<u64> {
+    id.parse().map_err(|_| "SCM 返回的数字标识无效".into())
+}
+fn number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
+pub async fn start(runtime: &Runtime, m: &DeployModule, stage: Stage) -> Result<Run> {
+    let s = bound_session(runtime, m).await?;
+    let (path, param) = match stage {
+        Stage::Compile if m.can_compile => (
+            "/kpi/compile/start",
+            json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"env":"dev","zk_ip":m.downstream}),
+        ),
+        Stage::Release if m.can_release => (
+            "/kpi/publish/release",
+            json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"env":"test","ip":m.upstream,"env_upstream_machine_ip":m.upstream,"env_downstream_machine_ip":m.downstream}),
+        ),
+        Stage::Maven if m.can_maven => (
+            "/kpi/review/doDeploy",
+            json!({"id":m.project_id,"git_pid":m.git_id,"branch":m.branch}),
+        ),
+        _ => return Err("模块未提供该测试环境操作或仓库已锁定".into()),
+    };
+    let data = post(&s, path, param).await?;
+    let log_id = if stage == Stage::Maven {
+        None
+    } else {
+        let id = data["logid"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| data["logid"].as_u64().map(|v| v.to_string()))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .ok_or("操作可能已受理，但 SCM 未返回有效运行标识，请勿重复提交")?;
+        Some(id)
+    };
+    Ok(Run {
+        module: m.clone(),
+        stage,
+        log_id,
+        raw_log_id: data["logid"].clone(),
+        log_url: m.log_url(stage),
+    })
+}
+
+pub async fn finish_compile(runtime: &Runtime, run: &Run) -> Result<()> {
+    if run.stage != Stage::Compile {
+        return Err("非编译任务不能设置完成标志".into());
+    }
+    let s = bound_session(runtime, &run.module).await?;
+    post(
+        &s,
+        "/kpi/compile/setCompileFlag",
+        json!({"pid":wire_id(&run.module.project_id)?,"git_pid":wire_id(&run.module.git_id)?,"env":"dev"}),
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn poll(runtime: &Runtime, run: &Run, offset: u64) -> Result<LogChunk> {
+    let m = &run.module;
+    let s = bound_session(runtime, m).await?;
+    let (path, param) = match run.stage {
+        // 固定日志不是本次运行的证明；上层应将 Maven 完成结果标为待人工核对。
+        Stage::Maven => (
+            "/kpi/scm/getLog",
+            json!({"offset":offset,"logfile":format!("mvn_deploy.{}.{}.dev",m.project_id,m.git_id)}),
+        ),
+        _ => (
+            "/kpi/compile/getLog",
+            json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}}),
+        ),
+    };
+    decode_chunk(post(&s, path, param).await?, offset)
+}
+fn decode_chunk(data: Value, offset: u64) -> Result<LogChunk> {
+    let next_offset = number(&data["offset"])
+        .filter(|n| *n >= offset)
+        .ok_or("SCM 日志偏移无效，不能确认本次结果")?;
+    let success = match number(&data["last"]) {
+        Some(1) => Some(
+            data["suc"]
+                .as_i64()
+                .or_else(|| data["suc"].as_str()?.parse().ok())
+                .ok_or("SCM 未返回有效成功标记")?
+                == 0,
+        ),
+        Some(0) => None,
+        _ => return Err("SCM 未返回有效日志结束标记".into()),
+    };
+    Ok(LogChunk {
+        text: data["data"]
+            .as_str()
+            .ok_or("SCM 日志内容格式不正确")?
+            .into(),
+        next_offset,
+        success,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn response_preserves_business_reason_not_raw_body() {
+        assert_eq!(
+            decode_response(200, br#"{"status":{"status_code":"0"}}"#).unwrap()["status"]
+                ["status_code"],
+            "0"
+        );
+        let err=decode_response(403,serde_json::to_string(&json!({"status":{"status_code":-2,"status_reason":"没有发布权限\nCookie: private"},"data":"private"})).unwrap().as_bytes()).unwrap_err();
+        assert!(err.contains("HTTP 403，错误码 -2：没有发布权限"));
+        assert!(!err.contains("private"));
+        assert_eq!(
+            decode_response(502, b"<html>private</html>").unwrap_err(),
+            "SCM HTTP 502：未返回预期 JSON"
+        );
+    }
+    fn fixture() -> String {
+        r#"<input id='test_upstream_machine_ip' value='10.0.0.1'>
+        <input id='test_downstream_machine_ip' value='10.0.0.2'>
+        <div class='modelist'><div class='subpro' id='service-api'></div><div class='message'>
+          <div class='width'>分支: abc</div>
+          <div class='width'>开发环境:<input onclick="deploy(1,2,'10.0.0.1','dev');"></div>
+          <div class='width'>测试环境:<input onclick="compile(1,2,'test');"><input onclick="deploy(1,2,'10.0.0.1','test');">
+            <a href='/kpi/project/log?pid=1&amp;g_pid=2&amp;env=dev&amp;type=0'>log</a>
+          </div></div><input onclick="doDeploy('2','abc',this);"></div>"#.into()
+    }
+    fn parsed(html: &str, repo_name: &str) -> DeployModule {
+        parse(
+            html,
+            &[Repository {
+                id: "2".into(),
+                name: repo_name.into(),
+                remote: None,
+            }],
+            "1",
+            &Url::parse("https://scm.invalid/").unwrap(),
+            "tester",
+            uuid::Uuid::nil(),
+        )
+        .unwrap()
+        .remove(0)
+    }
+    #[test]
+    fn matches_only_explicit_test_actions() {
+        let m = parsed(&fixture(), "service-api");
+        assert!(m.can_compile && m.can_release && m.can_maven);
+        assert!(m.compile_log.starts_with("https://scm.invalid/"));
+        assert!(!parsed(&fixture().replace("'test');", "'dev');"), "service-api").can_release);
+    }
+    #[test]
+    fn catalog_mismatch_disables_module() {
+        let m = parsed(&fixture(), "service-api已锁定");
+        assert!(!m.can_compile && !m.can_release && !m.can_maven);
+    }
+    #[test]
+    fn unverified_log_urls_are_not_exposed() {
+        assert!(parsed(
+            &fixture().replace("href='/kpi", "href='https://elsewhere.invalid/kpi"),
+            "service-api"
+        )
+        .compile_log
+        .is_empty());
+    }
+    #[test]
+    fn log_outcome_requires_terminal_marker_and_explicit_result() {
+        assert_eq!(
+            decode_chunk(json!({"offset":"5","data":"x","last":"0"}), 0)
+                .unwrap()
+                .success,
+            None
+        );
+        assert_eq!(
+            decode_chunk(json!({"offset":5,"data":"x","last":1,"suc":1}), 0)
+                .unwrap()
+                .success,
+            Some(false)
+        );
+        assert!(decode_chunk(json!({"offset":5,"data":"x","last":1}), 0).is_err());
+        assert!(decode_chunk(json!({"offset":5,"data":"x","last":1,"suc":0}), 6).is_err());
+    }
+}

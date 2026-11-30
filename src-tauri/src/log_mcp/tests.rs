@@ -41,7 +41,7 @@ fn loopback_protocol_and_guards() {
             let result = &reply["result"][key];
             assert!(!result.is_null());
             if method == "tools/list" {
-                assert_eq!(result.as_array().unwrap().len(), 13);
+                assert_eq!(result.as_array().unwrap().len(), 17);
             } else if method == "tools/call" {
                 let payload: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(payload["environment"], "production");
@@ -54,6 +54,35 @@ fn loopback_protocol_and_guards() {
         assert_eq!(request(&server,"",r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await,(202,String::new()));
         server.shutdown().await;
     });
+}
+
+#[test]
+fn deploy_tools_reject_ambiguous_batches_and_scope_overrides() {
+    let selection = json!({"moduleName":"worker-api","action":"maven"});
+    for batches in [
+        json!([]),
+        json!([[]]),
+        json!([[selection], [selection]]),
+        json!([[{"moduleName":"x","action":"other"}]]),
+        json!([[{"moduleName":"x","action":"compile","env":"production"}]]),
+    ] {
+        assert!(!valid_args(
+            "scm_deploy_prepare",
+            &json!({"projectId":"9081","batches":batches})
+        ));
+    }
+    assert!(!valid_args(
+        "scm_deploy_execute",
+        &json!({"planId":"p","approved":true})
+    ));
+    assert!(!valid_args(
+        "scm_export_task_log",
+        &json!({"taskId":"t","moduleName":"x","stage":"release","url":"https://other/"})
+    ));
+    assert!(!valid_args(
+        "scm_export_task_log",
+        &json!({"taskId":"t","moduleName":"x","stage":"release","filePath":"/tmp/other"})
+    ));
 }
 
 #[test]
@@ -114,6 +143,10 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
         ("backend_git_prepare", "backend-git", "后端项目 Git"),
         ("backend_git_execute", "backend-git", "后端项目 Git"),
         ("backend_git_state", "backend-git", "后端项目 Git"),
+        ("scm_deploy_prepare", "scm-project", "项目 SCM"),
+        ("scm_deploy_execute", "scm-project", "项目 SCM"),
+        ("scm_deploy_status", "scm-project", "项目 SCM"),
+        ("scm_export_task_log", "scm-project", "项目 SCM"),
     ];
     assert_eq!(entries.len(), expected.len());
     assert_eq!(tools.len(), entries.len());
@@ -586,6 +619,10 @@ fn project_tools_route_to_the_selected_channel_and_allow_time_for_approval() {
             ("backend_git_prepare",json!({"projectName":"项目","operation":"merge","repositoryIds":["one"],"push":true,"keepTestPom":true}),"backend-git","local",150),
             ("backend_git_execute",json!({"projectName":"项目","planId":"p"}),"backend-git","local",150),
             ("backend_git_state",json!({"projectName":"项目","planId":"p"}),"backend-git","local",25),
+            ("scm_deploy_prepare",json!({"projectId":"9081","batches":[[{"moduleName":"job","action":"compile-release"}]]}),"scm-project","project",25),
+            ("scm_deploy_execute",json!({"planId":"p"}),"scm-project","project",150),
+            ("scm_deploy_status",json!({"taskId":"t"}),"scm-project","project",25),
+            ("scm_export_task_log",json!({"taskId":"t","moduleName":"job","stage":"release"}),"scm-project","project",25),
         ] {
             let reply = db_call(name,args.clone(),|tool,args| async move { Ok(json!({"tool":tool,"args":args})) }).await;
             let result:Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

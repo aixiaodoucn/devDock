@@ -35,6 +35,17 @@ Dev Dock 桌面端提供可选的本机 HTTP MCP 服务。它不调用模型、�
 
 创建项目、更新项目和解除模块关联会使用当前项目 SCM 登录会话直接执行。是否在调用前提示确认，由 Claude Code 等客户端的工具权限设置决定。Git 预检和执行仍需在 DevDock 主窗口逐次确认。若写入已发出但未收到明确结果，请先回 SCM 或查看批次状态核对，不要直接重试。
 
+### 测试项目编译部署
+
+桌面后端工作台的「编译部署」使用测试 SCM 项目的模块，不要求绑定本地仓库。默认每个模块单独一批；「与上一批并行」合并批次。确认页显示本次预检锁定的分支和环境。保持 DevDock 运行即可关闭弹框；重新打开可查看最近任务。任务和日志不是跨重启的历史记录，退出前请核对仍在运行的远端操作。
+
+MCP 与弹框共用同一队列：
+
+1. `scm_deploy_prepare` 只读准备。例如 `{"projectId":"9081","batches":[[{"moduleName":"pos-job-center-api","action":"maven"}],[{"moduleName":"pos-job-center","action":"compile-release"},{"moduleName":"product-admin","action":"compile-release"}]]}`。可选动作：`compile`、`release`、`compile-release`、`maven`；仅支持页面明确提供的操作。最多 32 个模块，每批最多 4 个。
+2. `scm_deploy_execute` 接收 `planId`，必须先在 DevDock 主窗口确认，然后返回 `taskId`。同批模块并行，全部成功才开始下一批；失败不自动重试。Maven 固定日志不能唯一标识一次发布，在弹框中人工核实后再继续。
+3. `scm_deploy_status` 接收 `taskId`，查看各模块的阶段、状态和日志列表地址（如有）。
+4. `scm_export_task_log` 例：`{"taskId":"<任务 ID>","moduleName":"pos-job-center","stage":"release"}`。阶段为 `compile`、`release` 或 `maven`。返回本机私有临时文件的 `filePath`，不返回 Cookie 或日志正文。普通任务可按本次运行标识补读；Maven 仅导出运行时采集的快照。每阶段保留最近约 128 KiB，内置脱敏不能替代人工审阅。可在失败行复制地址或导出分析提示，再按需交给本机 AI 客户端。
+
 ## 本机凭据与升级
 
 后端 SCM、日志 SCM、SQLPad 和 MCP 桥接各使用独立文件，位于当前用户的应用数据目录 `private-credentials/`，不进入工作台配置导出。macOS 下开发版和正式版的父目录分别是 `~/Library/Application Support/cn.aixiaodou.devdock.dev/` 和 `~/Library/Application Support/cn.aixiaodou.devdock/`；Windows 使用当前用户的 LocalAppData。文件依赖系统文件权限保护，内容没有单独加密，同一用户运行的程序仍可能读取。请勿分享或同步此目录。

@@ -20,6 +20,7 @@ mod paths;
 mod project_git;
 mod scm;
 mod scm_approval;
+mod scm_deploy;
 mod sqlpad;
 mod system_tools;
 mod tasks;
@@ -446,6 +447,91 @@ async fn scm_project_modules(
     app.state::<scm::Runtime>()
         .scoped_project_modules(project_id, module_filter)
         .await
+}
+#[tauri::command]
+async fn scm_deploy_modules(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    project_id: String,
+) -> Result<Vec<scm::deployment::DeployModule>> {
+    ensure_backend_window(&window)?;
+    scm::deployment::discover(&app.state::<scm::Runtime>(), &project_id).await
+}
+#[tauri::command]
+async fn scm_deploy_prepare(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    project_id: String,
+    batches: Vec<Vec<scm_deploy::Selection>>,
+) -> Result<scm_deploy::Prepared> {
+    ensure_backend_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || scm_deploy::prepare(&app, project_id, batches))
+        .await
+        .map_err(|_| "部署预检异常")?
+}
+#[tauri::command]
+fn scm_deploy_execute(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    plan_id: String,
+) -> Result<String> {
+    ensure_backend_window(&window)?;
+    scm_deploy::execute(&app, plan_id)
+}
+#[tauri::command]
+fn scm_deploy_status(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+) -> Result<scm_deploy::Status> {
+    ensure_backend_window(&window)?;
+    scm_deploy::status(&app, task_id)
+}
+#[tauri::command]
+fn scm_deploy_latest(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    project_id: String,
+) -> Result<Option<String>> {
+    ensure_backend_window(&window)?;
+    Ok(scm_deploy::latest(&app, &project_id))
+}
+#[tauri::command]
+fn scm_deploy_confirm(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+    module_name: String,
+    success: bool,
+) -> Result<()> {
+    ensure_backend_window(&window)?;
+    scm_deploy::confirm(&app, &task_id, &module_name, success)
+}
+#[tauri::command]
+async fn scm_export_task_log(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+    module_name: String,
+    stage: String,
+) -> Result<scm_deploy::Export> {
+    ensure_backend_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        scm_deploy::export_log(&app, task_id, module_name, stage)
+    })
+    .await
+    .map_err(|_| "导出日志任务异常")?
+}
+#[tauri::command]
+fn scm_deploy_open_log(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+    module_name: String,
+    stage: String,
+) -> Result<()> {
+    ensure_backend_window(&window)?;
+    scm_deploy::open_log(&app, task_id, module_name, stage)
 }
 #[tauri::command]
 async fn check_environment(
@@ -1034,6 +1120,7 @@ pub fn run() {
         .manage(build_history::Store::default())
         .manage(backend_git::Runtime::default())
         .manage(scm::Runtime::default())
+        .manage(scm_deploy::Runtime::default())
         .manage(scm::LogRuntime::default())
         .manage(scm_approval::Runtime::default())
         .manage(db_approval::Runtime::default())
@@ -1150,6 +1237,14 @@ pub fn run() {
             scm_update_project,
             scm_remove_project_module,
             scm_project_modules,
+            scm_deploy_modules,
+            scm_deploy_prepare,
+            scm_deploy_execute,
+            scm_deploy_status,
+            scm_deploy_confirm,
+            scm_deploy_latest,
+            scm_deploy_open_log,
+            scm_export_task_log,
             check_environment,
             request_accessibility_permission,
             get_build_history_settings,

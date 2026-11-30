@@ -1,5 +1,6 @@
 //! SCM 项目读取与创建协议适配；Cookie 和登录凭据始终留在 Rust 内。
 
+pub mod deployment;
 mod log_runtime;
 pub mod prodlog;
 pub mod project_create;
@@ -110,6 +111,8 @@ impl CredentialStore for LocalCredentialStore {
 
 #[derive(Clone)]
 struct Session {
+    // 部署计划只允许对应登录会话运行，重新登录同一账号也必须重新准备。
+    generation: uuid::Uuid,
     page: LoginPage,
     base: Url,
     username: String,
@@ -194,7 +197,12 @@ fn new_session(page: LoginPage, base: Url, username: String) -> Result<Session> 
                 && attempt.previous().last().is_some_and(|url| {
                     matches!(
                         url.path(),
-                        "/kpi/project/modifySmt" | "/kpi/project/deleteMode"
+                        "/kpi/project/modifySmt"
+                            | "/kpi/project/deleteMode"
+                            | "/kpi/compile/start"
+                            | "/kpi/publish/release"
+                            | "/kpi/review/doDeploy"
+                            | "/kpi/compile/setCompileFlag"
                     )
                 });
             if !replay && allowed_redirect(&origin, attempt.url(), attempt.previous().len()) {
@@ -206,6 +214,7 @@ fn new_session(page: LoginPage, base: Url, username: String) -> Result<Session> 
         .build()
         .map_err(|_| "Network: 无法创建 SCM HTTPS 客户端".to_string())?;
     Ok(Session {
+        generation: uuid::Uuid::new_v4(),
         page,
         base,
         username,

@@ -18,6 +18,8 @@ import type {
 } from '../types';
 import ScmCreateProjectForm from './ScmCreateProjectForm.vue';
 import ScmProjectInput from './ScmProjectInput.vue';
+import ScmDeployDialog from './ScmDeployDialog.vue';
+const deployProjectId = ref('');
 const props = defineProps<{ project: Project; saving: boolean; busy: boolean }>();
 const emit = defineEmits<{
   save: [project: Project];
@@ -1026,6 +1028,13 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="backend-workbench">
+    <ScmDeployDialog
+      v-if="deployProjectId"
+      :project-id="deployProjectId"
+      :development-id="sourceId(draft.scmDevelopmentProjectId)"
+      :development-modules="developmentLoaded ? development : undefined"
+      @close="deployProjectId = ''"
+    />
     <p v-if="!desktop" class="hint">浏览器预览：可编辑映射，SCM 与 Git 操作需要桌面应用。</p>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <p v-if="waiting" role="status">
@@ -1064,6 +1073,15 @@ onBeforeUnmount(() => {
             @click="loadProjects"
           >
             加载项目列表
+          </button>
+          <button
+            class="button small tone-change"
+            :disabled="
+              !desktop || !connected || locked || !/^\d+$/.test(sourceId(draft.scmTestProjectId))
+            "
+            @click="deployProjectId = sourceId(draft.scmTestProjectId)"
+          >
+            编译部署
           </button>
           <button
             v-if="desktop && connected"

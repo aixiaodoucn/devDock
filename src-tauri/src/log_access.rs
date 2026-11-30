@@ -220,7 +220,8 @@ async fn project_call(runtime: &scm::Runtime, tool: &str, args: Value) -> Result
     }
     match tool {
         "scm_create_project" => {
-            let input = serde_json::from_value(args["input"].clone()).map_err(|_| "项目参数无效")?;
+            let input =
+                serde_json::from_value(args["input"].clone()).map_err(|_| "项目参数无效")?;
             Ok(json!({"projectId": runtime.create(input, None).await?}))
         }
         "scm_update_project" => {
@@ -252,12 +253,64 @@ async fn while_service_active(
     .await
 }
 
+async fn deploy_call(app: &AppHandle, tool: &str, args: Value) -> Result<Value> {
+    use crate::scm_deploy;
+    let encode = |error: serde_json::Error| format!("无法编码部署结果：{error}");
+    match tool {
+        "scm_deploy_prepare" => {
+            let id = field(&args, "projectId")?.to_owned();
+            let batches =
+                serde_json::from_value(args["batches"].clone()).map_err(|_| "部署批次参数无效")?;
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                serde_json::to_value(scm_deploy::prepare(&app, id, batches)?).map_err(encode)
+            })
+            .await
+            .map_err(|_| "部署预检未完成")?
+        }
+        "scm_deploy_execute" => {
+            let id = field(&args, "planId")?.to_owned();
+            let runtime = app.state::<scm::Runtime>();
+            let session = runtime.session_binding().await?;
+            // 审批只展示服务端冻结的计划，不能用客户端传入的摘要替换真实目标。
+            let details =
+                serde_json::to_value(scm_deploy::describe_plan(app, &id)?).map_err(encode)?;
+            crate::scm_approval::approve(app, tool, &session.site, &session.account, &details)
+                .await?;
+            runtime.ensure_binding(&session).await?;
+            Ok(json!({"taskId":scm_deploy::execute(app, id)?}))
+        }
+        "scm_deploy_status" => {
+            serde_json::to_value(scm_deploy::status(app, field(&args, "taskId")?.into())?)
+                .map_err(encode)
+        }
+        "scm_export_task_log" => {
+            let id = field(&args, "taskId")?.to_owned();
+            let name = field(&args, "moduleName")?.to_owned();
+            let stage = field(&args, "stage")?.to_owned();
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                serde_json::to_value(scm_deploy::export_log(&app, id, name, stage)?).map_err(encode)
+            })
+            .await
+            .map_err(|_| "导出日志未完成")?
+        }
+        _ => Err("未知部署操作".into()),
+    }
+}
+
 async fn dispatch(
     app: AppHandle,
     lease: tokio::sync::watch::Receiver<()>,
     tool: &str,
     args: Value,
 ) -> Result<Value> {
+    if matches!(
+        tool,
+        "scm_deploy_prepare" | "scm_deploy_execute" | "scm_deploy_status" | "scm_export_task_log"
+    ) {
+        return while_service_active(lease, deploy_call(&app, tool, args)).await;
+    }
     if matches!(
         tool,
         "scm_project_options"
