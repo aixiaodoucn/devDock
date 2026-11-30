@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "dev-dock"
-version = "0.3.18"
+version = "0.3.20"
 dependencies = [
  "block2",
  "cookie_store",
