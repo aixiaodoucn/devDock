@@ -76,7 +76,7 @@ function fixture(): Project {
     ],
   };
 }
-async function mount(initial = fixture()) {
+async function mount(initial = fixture(), pageCache = new Map()) {
   const project = ref(initial);
   const saving = ref(false);
   const busy = ref(false);
@@ -89,6 +89,7 @@ async function mount(initial = fixture()) {
   const app = createApp({
     render: () =>
       h(BackendWorkbench, {
+        pageCache,
         project: project.value,
         saving: saving.value,
         busy: busy.value,
@@ -3231,5 +3232,44 @@ it('长分支在关联与未关联卡片保留完整文本且没有分支输入�
     expect(panel.root.textContent).not.toContain('编辑子项目');
   } finally {
     panel.close();
+  }
+});
+
+it('返回后恢复已保存的模块映射，只重新检查会话、操作和 Git 状态', async () => {
+  const cache = new Map();
+  const login = {
+    connected: true,
+    baseUrl: 'https://scm.example',
+    username: 'dev',
+    remembered: false,
+    message: null,
+  };
+  vi.mocked(api.scmStatus).mockResolvedValue(login);
+  const first = await mount(fixture(), cache);
+  click(first.root, '加载模块');
+  await flush();
+  if (first.save.mock.calls.length) {
+    first.project.value = first.save.mock.calls.at(-1)![0];
+    await flush();
+  }
+  const project = first.project.value;
+  first.close();
+  vi.mocked(api.scmProjectModules).mockClear();
+  vi.mocked(api.backendRepositoryStatuses).mockClear();
+  const back = await mount(project, cache);
+  try {
+    expect(api.scmProjectModules).not.toHaveBeenCalled();
+    expect(api.scmProjects).not.toHaveBeenCalled();
+    expect(api.backendRepositoryStatuses).toHaveBeenCalledOnce();
+  } finally {
+    back.close();
+  }
+  vi.mocked(api.scmStatus).mockResolvedValue({ ...login, username: 'other' });
+  vi.mocked(api.backendRepositoryStatuses).mockClear();
+  const other = await mount(project, cache);
+  try {
+    expect(api.backendRepositoryStatuses).not.toHaveBeenCalled();
+  } finally {
+    other.close();
   }
 });

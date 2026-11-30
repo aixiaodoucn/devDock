@@ -9,6 +9,7 @@ import type {
   BackendGitOperation,
   PomBlockChoice,
   BackendRepositoryStatus,
+  BackendPageSnapshot,
   ScmModule,
   ScmCreateProjectOptions,
   ScmCreateProjectInput,
@@ -20,7 +21,12 @@ import ScmCreateProjectForm from './ScmCreateProjectForm.vue';
 import ScmProjectInput from './ScmProjectInput.vue';
 import ScmDeployDialog from './ScmDeployDialog.vue';
 const deployProjectId = ref('');
-const props = defineProps<{ project: Project; saving: boolean; busy: boolean }>();
+const props = defineProps<{
+  project: Project;
+  saving: boolean;
+  busy: boolean;
+  pageCache?: Map<string, BackendPageSnapshot>;
+}>();
 const emit = defineEmits<{
   save: [project: Project];
   edit: [];
@@ -389,6 +395,7 @@ function failure(reason: unknown) {
   if (/sessionExpired|session.expired|会话.*过期|unauthorized|\b401\b/i.test(message)) {
     closeProjectForm();
     connected.value = false;
+    props.pageCache?.clear();
     sessionExpired.value = true;
     error.value = 'SCM 会话已过期，请重新登录。';
   } else error.value = message;
@@ -699,7 +706,47 @@ watch(
   },
   { deep: true },
 );
+let sessionKey = '';
+function rememberPage() {
+  if (!props.pageCache || !sessionKey || !connected.value) return;
+  const mapping =
+    developmentLoaded.value && !dirty.value && !waiting.value
+      ? {
+          signature: signature(props.project),
+          devId: loadedDevelopmentId.value,
+          testId: loadedTestId.value,
+          dev: development.value,
+          test: testing.value,
+          selected: selected.value,
+        }
+      : undefined;
+  props.pageCache.set(
+    props.project.id,
+    copy({ session: sessionKey, projects: projects.value, mapping }),
+  );
+}
+function restorePage() {
+  const cached = props.pageCache?.get(props.project.id);
+  if (!cached || cached.session !== sessionKey) return;
+  projects.value = copy(cached.projects);
+  const m = cached.mapping;
+  if (!m || m.signature !== signature(props.project)) return;
+  development.value = copy(m.dev);
+  testing.value = copy(m.test);
+  loadedDevelopmentId.value = m.devId;
+  loadedTestId.value = m.testId;
+  selected.value = [...m.selected];
+  // 不恢复旧工作区状态、HEAD 或计划；从当前仓库重新读取分支和可操作状态。
+  void refreshRepositories();
+}
 function connectionChanged(status: ScmStatus) {
+  sessionKey =
+    status.connected && status.baseUrl && status.username
+      ? JSON.stringify([status.baseUrl, status.username])
+      : '';
+  for (const [id, snapshot] of props.pageCache ?? []) {
+    if (snapshot.session !== sessionKey) props.pageCache?.delete(id);
+  }
   // 项目 SCM 会话由偏好设置维护，工作台只消费会话状态。
   ++generation;
   invalidateRepositoryRefresh();
@@ -997,7 +1044,10 @@ onMounted(() => {
   void api
     .scmStatus()
     .then((status) => {
-      if (!disposed) connectionChanged(status);
+      if (!disposed) {
+        connectionChanged(status);
+        restorePage();
+      }
     })
     .catch(() => {
       if (!disposed) error.value = '无法检查项目 SCM 登录状态，请在偏好设置中刷新状态。';
@@ -1019,6 +1069,7 @@ onMounted(() => {
     });
 });
 onBeforeUnmount(() => {
+  rememberPage();
   disposed = true;
   ++generation;
   ++stateSequence;

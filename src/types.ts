@@ -184,6 +184,19 @@ export interface ScmProject {
   name: string;
   status: string | null;
 }
+// 仅由主窗口在内存中持有，不持久化 Git 状态、凭据和操作计划。
+export interface BackendPageSnapshot {
+  session: string;
+  projects: ScmProject[];
+  mapping?: {
+    signature: string;
+    devId: string;
+    testId?: string;
+    dev: ScmModule[];
+    test: ScmModule[];
+    selected: string[];
+  };
+}
 interface ScmOption {
   value: string;
   label: string;

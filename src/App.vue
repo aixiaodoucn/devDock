@@ -42,6 +42,7 @@ import AiLauncher from './components/AiLauncher.vue';
 import AppUpdater from './components/AppUpdater.vue';
 import EnvironmentCheck from './components/EnvironmentCheck.vue';
 import BuildHistory from './components/BuildHistory.vue';
+import type { BackendPageSnapshot } from './types';
 import BackendWorkbench from './components/BackendWorkbench.vue';
 import { api, desktop } from './api';
 import { applyTheme } from './theme';
@@ -75,6 +76,7 @@ import type {
 } from './types';
 const sidebar = useSidebarResize();
 const config = ref<AppConfig>(defaultConfig());
+const backendPageCache = new Map<string, BackendPageSnapshot>();
 const selectedId = ref('');
 const page = ref<'project' | 'settings' | 'help' | 'history'>('project');
 type SettingsTarget = 'mcp' | 'tools' | 'commands' | 'project-scm';
@@ -1084,6 +1086,7 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
           </div>
         </template>
         <BackendWorkbench
+          :page-cache="backendPageCache"
           v-else-if="project.type === 'backend'"
           @open-project-scm="openSettings('project-scm')"
           :key="project.id"
