@@ -845,10 +845,16 @@ async function loadModules() {
   await perform(MODULE_LOAD_LABEL, async (currentToken) => {
     const devId = scmProjectId(draft.value.scmDevelopmentProjectId);
     const testId = testProjectId();
-    const [dev, test] = await Promise.all([
-      api.scmProjectModules(devId),
-      testId ? api.scmProjectModules(testId) : Promise.resolve([]),
-    ]);
+    const dev = await api.scmProjectModules(devId);
+    // 开发模块返回前可能已切换项目，此时跳过旧项目的测试查询。
+    if (!valid(currentToken)) return;
+    const test =
+      testId && dev.length
+        ? await api.scmProjectModules(
+            testId,
+            dev.map(({ moduleName, gitId }) => ({ moduleName, gitId })),
+          )
+        : [];
     loaded = await refreshRepositories(currentToken, false, { devId, testId, dev, test });
   });
   // 保存必须在 perform 释放 activity 锁后触发，父配置回执才表示保存成功。

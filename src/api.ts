@@ -275,8 +275,14 @@ export const api = {
   scmRemoveProjectModule(projectId: string, moduleId: string, revision: string) {
     return native<string>('scm_remove_project_module', { projectId, moduleId, revision });
   },
-  scmProjectModules(projectId: string) {
-    return native<ScmModule[]>('scm_project_modules', { projectId });
+  scmProjectModules(
+    projectId: string,
+    moduleFilter?: { moduleName: string; gitId?: string | null }[],
+  ) {
+    return native<ScmModule[]>(
+      'scm_project_modules',
+      moduleFilter === undefined ? { projectId } : { projectId, moduleFilter },
+    );
   },
   checkEnvironment(project: Project, settings: Settings) {
     return native<EnvironmentReport>('check_environment', {

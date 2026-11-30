@@ -336,6 +336,14 @@ describe('后端 Git 与 SCM 桌面接口', () => {
       password: 'synthetic-password',
       remember: false,
     });
+  });
+  it('按需向桌面命令传递开发模块筛选条件', async () => {
+    const moduleFilter = [{ moduleName: 'service', gitId: '42' }, { moduleName: 'extra' }];
+    await api.scmProjectModules('456', moduleFilter);
+    expect(invoke).toHaveBeenLastCalledWith('scm_project_modules', {
+      projectId: '456',
+      moduleFilter,
+    });
     await api.scmProjectModules('123');
     expect(invoke).toHaveBeenLastCalledWith('scm_project_modules', { projectId: '123' });
   });

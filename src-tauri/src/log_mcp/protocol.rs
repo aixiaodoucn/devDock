@@ -643,6 +643,14 @@ where
                         _ if name == UPDATE && e.starts_with("Conflict:") => {
                             "项目版本冲突，请重新读取表单并核对变更"
                         }
+                        // 解析器使用已校验的模块名和仓库 ID 构造此诊断。
+                        message
+                            if name == MODULES
+                                && message
+                                    .starts_with("Parse: SCM 模块名称与仓库 ID 映射不一致：") =>
+                        {
+                            message
+                        }
                         _ if name == MODULES => "读取模块失败，请检查项目 SCM 登录和访问权限",
                         _ if name == OPTIONS => "读取表单失败，请检查项目 SCM 登录和权限",
                         _ if name == GIT_STATE => "无法读取计划状态，请核对项目与计划 ID",

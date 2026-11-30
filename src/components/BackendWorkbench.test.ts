@@ -268,7 +268,9 @@ it.each([false, true])('保存修改时锁定开发项目并忽略过期回执�
     } else {
       expect(api.scmProjects).toHaveBeenCalledOnce();
       expect(api.scmProjectModules).toHaveBeenCalledWith('123');
-      expect(api.scmProjectModules).toHaveBeenCalledWith('456');
+      expect(api.scmProjectModules).toHaveBeenCalledWith('456', [
+        { moduleName: 'service', gitId: '42' },
+      ]);
     }
   } finally {
     panel.close();
@@ -462,10 +464,14 @@ it('等 SCM 返回后只检查匹配的开发仓库，刷新沿用这个范围',
   try {
     click(panel.root, '加载模块');
     await flush();
-    expect(api.scmProjectModules).toHaveBeenCalledWith('123');
+    expect(api.scmProjectModules).toHaveBeenCalledExactlyOnceWith('123');
     expect(api.backendRepositoryStatuses).not.toHaveBeenCalled();
-    resolve(modules);
+    resolve([...modules, { ...modules[0], moduleName: 'extra', gitId: null }]);
     await flush();
+    expect(api.scmProjectModules).toHaveBeenLastCalledWith('456', [
+      { moduleName: 'service', gitId: '42' },
+      { moduleName: 'extra', gitId: null },
+    ]);
     expect(api.backendRepositoryStatuses).toHaveBeenCalledExactlyOnceWith([repository]);
     expect(api.backendRepositoryRemoteUrls).not.toHaveBeenCalled();
     click(panel.root, '刷新仓库');
@@ -484,6 +490,7 @@ it('开发模块为空时不执行任何仓库检查', async () => {
   try {
     click(panel.root, '加载模块');
     await flush();
+    expect(api.scmProjectModules).toHaveBeenCalledExactlyOnceWith('123');
     expect(api.backendRepositoryStatuses).not.toHaveBeenCalled();
     expect(api.backendRepositoryRemoteUrls).not.toHaveBeenCalled();
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(0);
@@ -553,6 +560,7 @@ it.each(['SCM', 'remote'] as const)('切换项目后丢弃尚未返回的 %s 加
   const initial = fixture();
   initial.subProjects[0].scmGitId = '';
   const modules = await api.scmProjectModules('123');
+  vi.mocked(api.scmProjectModules).mockClear();
   let completeLoad!: () => void;
   if (phase === 'SCM') {
     vi.mocked(api.scmProjectModules).mockImplementationOnce(
@@ -577,7 +585,10 @@ it.each(['SCM', 'remote'] as const)('切换项目后丢弃尚未返回的 %s 加
     completeLoad();
     await flush();
     expect(api.backendRepositoryStatuses).not.toHaveBeenCalled();
-    if (phase === 'SCM') expect(api.backendRepositoryRemoteUrls).not.toHaveBeenCalled();
+    if (phase === 'SCM') {
+      expect(api.scmProjectModules).toHaveBeenCalledExactlyOnceWith('123');
+      expect(api.backendRepositoryRemoteUrls).not.toHaveBeenCalled();
+    }
     expect(panel.save).not.toHaveBeenCalled();
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(0);
   } finally {
@@ -994,7 +1005,9 @@ it('填写测试 ID 但模块为空时不能按开发-only应用', async () => {
   try {
     click(panel.root, '加载模块');
     await flush();
-    expect(api.scmProjectModules).toHaveBeenCalledWith('456');
+    expect(api.scmProjectModules).toHaveBeenCalledWith('456', [
+      { moduleName: 'service', gitId: '42' },
+    ]);
     expect(panel.save).toHaveBeenCalledOnce();
     expect(panel.save.mock.calls[0][0].subProjects[0].testBranch).toBe('');
     expect(panel.root.textContent).toContain('唯一测试分支');

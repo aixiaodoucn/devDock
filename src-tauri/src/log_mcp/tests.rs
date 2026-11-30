@@ -604,6 +604,40 @@ fn project_tools_route_to_the_selected_channel_and_allow_time_for_approval() {
 }
 
 #[test]
+fn project_modules_only_exposes_its_mapping_mismatch() {
+    let mismatch = "Parse: SCM 模块名称与仓库 ID 映射不一致：api (12, 34)";
+    let modules = "scm_project_modules";
+    let redacted = "项目 SCM｜读取模块失败，请检查项目 SCM 登录和访问权限";
+    sqlpad_test_runtime().block_on(async {
+        for (tool, error, expected) in [
+            (
+                modules,
+                mismatch,
+                "项目 SCM｜Parse: SCM 模块名称与仓库 ID 映射不一致：api (12, 34)",
+            ),
+            (modules, "Parse: private detail", redacted),
+            (
+                modules,
+                "private: Parse: SCM 模块名称与仓库 ID 映射不一致：api",
+                redacted,
+            ),
+            (
+                "scm_project_options",
+                mismatch,
+                "项目 SCM｜读取表单失败，请检查项目 SCM 登录和权限",
+            ),
+        ] {
+            let reply = db_call(tool, json!({"projectId":"1"}), |_, _| async {
+                Err(error.into())
+            })
+            .await;
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(reply["result"]["content"][0]["text"], expected);
+        }
+    });
+}
+
+#[test]
 fn project_write_errors_only_report_known_outcomes() {
     let args = json!({"projectId":"1","moduleId":"2","revision":"a".repeat(64)});
     sqlpad_test_runtime().block_on(async {

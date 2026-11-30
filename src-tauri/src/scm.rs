@@ -1,8 +1,8 @@
 //! SCM 项目读取与创建协议适配；Cookie 和登录凭据始终留在 Rust 内。
 
 mod log_runtime;
-pub mod project_create;
 pub mod prodlog;
+pub mod project_create;
 pub use log_runtime::LogRuntime;
 
 use reqwest::{
@@ -572,6 +572,14 @@ impl Runtime {
     }
 
     pub async fn project_modules(&self, project_id: String) -> Result<Vec<ScmModule>> {
+        self.scoped_project_modules(project_id, None).await
+    }
+
+    pub async fn scoped_project_modules(
+        &self,
+        project_id: String,
+        filter: Option<Vec<ModuleFilter>>,
+    ) -> Result<Vec<ScmModule>> {
         if !numeric_id(&project_id) {
             return Err("InvalidInput: SCM 项目 ID 必须为数字".into());
         }
@@ -589,7 +597,7 @@ impl Runtime {
                 )
                 .await?;
             let repos = session.get("/kpi/gitmode/list", &[]).await?;
-            parse_modules(&html, &parse_repositories(&repos)?)
+            parse_modules_scoped(&html, &parse_repositories(&repos)?, filter.as_deref())
         }
         .await;
         if let Err(ref error) = result {
@@ -794,13 +802,30 @@ fn sanitize_remote(value: &str) -> Result<String> {
     Err(invalid())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleFilter {
+    module_name: String,
+    git_id: Option<String>,
+}
+
+#[cfg(test)]
 fn parse_modules(html: &str, repositories: &[Repository]) -> Result<Vec<ScmModule>> {
+    parse_modules_scoped(html, repositories, None)
+}
+
+fn parse_modules_scoped(
+    html: &str,
+    repositories: &[Repository],
+    filter: Option<&[ModuleFilter]>,
+) -> Result<Vec<ScmModule>> {
     check_html(html)?;
     let document = Html::parse_document(html);
     let branch_pattern =
         regex::Regex::new(r"分支\s*[:：]\s*([^\s]+)").expect("static branch regex");
     let mut modules = Vec::new();
     let mut seen = HashSet::new();
+    let mut skipped_identifiable = false;
     for container in document.select(&selector(".modelist")) {
         // 页面包含供“添加模块”克隆的隐藏模板，不能当作已关联模块解析。
         if container.value().attr("id") == Some("mode_template")
@@ -811,11 +836,30 @@ fn parse_modules(html: &str, repositories: &[Repository]) -> Result<Vec<ScmModul
         {
             continue;
         }
-        let Some(module) = container.select(&selector(".subpro[id]")).next() else {
+        let name = container
+            .select(&selector(".subpro[id]"))
+            .next()
+            .and_then(|module| module.value().attr("id"))
+            .unwrap_or_default()
+            .trim();
+        let git_ids: HashSet<_> = container
+            .select(&selector("a[href]"))
+            .filter_map(|a| query_id(a.value().attr("href")?, "g_pid"))
+            .collect();
+        // 先按任一标识确定是否参与对比，避免无关测试模块的异常阻断开发项目。
+        if filter.is_some_and(|items| {
+            !items.iter().any(|item| {
+                item.module_name == name
+                    || item.git_id.as_ref().is_some_and(|id| git_ids.contains(id))
+            })
+        }) {
+            skipped_identifiable |= !name.is_empty() || !git_ids.is_empty();
+            continue;
+        }
+        if name.is_empty() {
             return Err("Parse: SCM 模块缺少名称".into());
-        };
-        let name = module.value().attr("id").unwrap_or_default().trim();
-        if name.is_empty() || !seen.insert(name.to_string()) {
+        }
+        if !seen.insert(name.to_string()) {
             return Err("Parse: SCM 模块名称缺失或重复".into());
         }
         let branch = container
@@ -826,10 +870,6 @@ fn parse_modules(html: &str, repositories: &[Repository]) -> Result<Vec<ScmModul
                     .map(|capture| capture[1].to_string())
             })
             .ok_or_else(|| "Parse: SCM 模块缺少分支信息".to_string())?;
-        let git_ids: HashSet<_> = container
-            .select(&selector("a[href]"))
-            .filter_map(|a| query_id(a.value().attr("href")?, "g_pid"))
-            .collect();
         if git_ids.len() > 1 {
             return Err("Parse: SCM 模块存在冲突的仓库 ID".into());
         }
@@ -841,7 +881,24 @@ fn parse_modules(html: &str, repositories: &[Repository]) -> Result<Vec<ScmModul
         if by_id.is_some_and(|repo| repo.name != name)
             || by_name.is_some_and(|repo| git_id.as_ref().is_some_and(|id| &repo.id != id))
         {
-            return Err("Parse: SCM 模块名称与仓库 ID 映射不一致".into());
+            // 诊断仅展示模块标识和数字 ID，不将页面片段或远程地址带入 MCP。
+            let display_name = |value: &str| {
+                if value.chars().count() <= 128
+                    && value
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "._-/".contains(c))
+                {
+                    value.to_owned()
+                } else {
+                    "名称含特殊字符或过长，已隐藏".to_owned()
+                }
+            };
+            return Err(format!(
+                "Parse: SCM 模块名称与仓库 ID 映射不一致：页面模块「{}」（g_pid={}）；仓库目录：该 ID 对应「{}」，同名仓库 ID={}",
+                display_name(name), git_id.as_deref().unwrap_or("未找到"),
+                by_id.map(|repo| display_name(&repo.name)).unwrap_or_else(|| "未找到".into()),
+                by_name.map(|repo| repo.id.as_str()).unwrap_or("未找到"),
+            ));
         }
         let repo = by_id.or(by_name);
         modules.push(ScmModule {
@@ -851,7 +908,7 @@ fn parse_modules(html: &str, repositories: &[Repository]) -> Result<Vec<ScmModul
             branch,
         });
     }
-    if modules.is_empty() {
+    if modules.is_empty() && !skipped_identifiable {
         return Err("Parse: SCM 项目页未找到模块结构".into());
     }
     Ok(modules)
@@ -870,6 +927,29 @@ mod tests {
       <tr><td>example-api</td><td>git@example.invalid:group/api.git</td><td>7</td></tr></table>"#;
     const MODULES: &str = r#"<div class='modelist'><div class='subpro' id='example-api'></div>
       <div class='message'>分支: feature/example-12</div><a href='/kpi/log?g_pid=7'>日志</a></div>"#;
+
+    #[test]
+    fn comparison_validates_only_development_modules() {
+        let repos = parse_repositories(REPOS).unwrap();
+        let filter = [ModuleFilter {
+            module_name: "example-api".into(),
+            git_id: Some("7".into()),
+        }];
+        let unrelated = MODULES
+            .replace("example-api", "test-only")
+            .replace("g_pid=7", "g_pid=340")
+            .replace("分支:", "");
+        let scoped = |html: &str| parse_modules_scoped(html, &repos, Some(&filter));
+        assert_eq!(scoped(&format!("{unrelated}{MODULES}")).unwrap().len(), 1);
+        assert!(scoped(&unrelated).unwrap().is_empty());
+        assert!(scoped("<div>unexpected</div>").is_err());
+        for matched in [
+            MODULES.replace("example-api", "wrong-name"),
+            MODULES.replace("g_pid=7", "g_pid=340"),
+        ] {
+            assert!(scoped(&matched).unwrap_err().contains("映射不一致"));
+        }
+    }
 
     #[test]
     fn ignores_hidden_module_template_and_tolerates_missing_repository_address() {
@@ -1506,7 +1586,12 @@ mod tests {
     #[test]
     fn rejects_conflicting_module_mapping_and_preserves_full_branch() {
         let repos = parse_repositories(REPOS).unwrap();
-        assert!(parse_modules(&MODULES.replace("g_pid=7", "g_pid=8"), &repos).is_err());
+        for (html, expected) in [
+            (MODULES.replace("g_pid=7", "g_pid=8"), "页面模块「example-api」（g_pid=8）；仓库目录：该 ID 对应「未找到」，同名仓库 ID=7"),
+            (MODULES.replace("example-api", "old-api"), "页面模块「old-api」（g_pid=7）；仓库目录：该 ID 对应「example-api」，同名仓库 ID=未找到"),
+        ] {
+            assert_eq!(parse_modules(&html, &repos).unwrap_err(), format!("Parse: SCM 模块名称与仓库 ID 映射不一致：{expected}"));
+        }
         assert_eq!(
             parse_modules(
                 &MODULES.replace("feature/example-12", "release/example/deep-token_12.3"),

@@ -440,9 +440,12 @@ async fn scm_project_modules(
     app: AppHandle,
     window: tauri::WebviewWindow,
     project_id: String,
+    module_filter: Option<Vec<scm::ModuleFilter>>,
 ) -> Result<Vec<scm::ScmModule>> {
     ensure_backend_window(&window)?;
-    scm::project_modules(&app, project_id).await
+    app.state::<scm::Runtime>()
+        .scoped_project_modules(project_id, module_filter)
+        .await
 }
 #[tauri::command]
 async fn check_environment(
