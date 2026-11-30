@@ -42,7 +42,7 @@ Dev Dock 桌面端提供可选的本机 HTTP MCP 服务。它不调用模型、�
 MCP 与弹框共用同一队列：
 
 1. `scm_deploy_prepare` 只读准备。例如 `{"projectId":"9081","batches":[[{"moduleName":"pos-job-center-api","action":"maven"}],[{"moduleName":"pos-job-center","action":"compile-release"},{"moduleName":"product-admin","action":"compile-release"}]]}`。可选动作：`compile`、`release`、`compile-release`、`maven`；仅支持页面明确提供的操作。最多 32 个模块，每批最多 4 个。
-2. `scm_deploy_execute` 接收 `planId`，必须先在 DevDock 主窗口确认，然后返回 `taskId`。同批模块并行，全部成功才开始下一批；失败不自动重试。Maven 固定日志不能唯一标识一次发布，在弹框中人工核实后再继续。
+2. `scm_deploy_execute` 接收 `planId`，开发版 `devDock-dev` 直接执行已预检的计划并返回 `taskId`，正式版仍需在主窗口确认。仅向受信任客户端开放开发版服务。同批模块并行，全部成功才开始下一批；失败不自动重试。Maven 固定日志不能唯一标识一次发布，在弹框中人工核实后再继续。
 3. `scm_deploy_status` 接收 `taskId`，查看各模块的阶段、状态和日志列表地址（如有）。
 4. `scm_export_task_log` 例：`{"taskId":"<任务 ID>","moduleName":"pos-job-center","stage":"release"}`。阶段为 `compile`、`release` 或 `maven`。返回本机私有临时文件的 `filePath`，不返回 Cookie 或日志正文。普通任务可按本次运行标识补读；Maven 仅导出运行时采集的快照。每阶段保留最近约 128 KiB，内置脱敏不能替代人工审阅。可在失败行复制地址或导出分析提示，再按需交给本机 AI 客户端。
 
@@ -54,10 +54,11 @@ MCP 与弹框共用同一队列：
 
 ## 生产数据库 · SQLPad
 
-在「连接与权限」中登录生产 SQLPad，选中已由数据库管理员限制为只读的 MySQL 或 PostgreSQL 连接，再启用本机 MCP。SQLPad 不复用 SCM 凭据，不需要先登录日志 SCM。登录时可勾选「在此设备上记住登录」（默认关闭）：本机私有存储保存 SQLPad 站点、登录邮箱、会话 Cookie 和已确认的只读连接，不保存密码。重启后打开连接设置会验证会话，并在连接仍对当前账号可见且名称、驱动未变时恢复选择；免审批授权不会恢复。退出 SQLPad 会清除已记住的会话。已注册的客户端重连即可发现以下工具：
+在「连接与权限」中登录生产 SQLPad，勾选允许 MCP 访问的 MySQL 或 PostgreSQL 连接，并从中指定一个默认连接。请先确认每个连接在数据库端都只有只读权限。可以清空选择以停止数据库查询。旧版已选连接会迁移为唯一允许连接和默认连接。移除默认连接且仍保留其他连接时，必须明确指定新默认连接才能保存。SQLPad 不复用 SCM 凭据，不需要先登录日志 SCM。登录时可勾选「在此设备上记住登录」（默认关闭）：本机私有存储保存 SQLPad 站点、登录邮箱、会话 Cookie 和已确认的只读连接，不保存密码。重启后打开连接设置会验证会话，并在连接仍对当前账号可见且名称、驱动未变时恢复选择；免审批授权不会恢复。退出 SQLPad 会清除已记住的会话。已注册的客户端重连即可发现以下工具：
 
+- `prod_db_list_connections`：无参数，只返回已授权连接的 `id`、`name` 和 `isDefault`，不列出账号可见但未授权的连接。
 - `prod_db_describe_table`：提供 `table`，可选 `schema`，按列顺序返回表的所有列名和数据类型，不读业务行。
-- `prod_db_query_readonly`：提供 `table`，普通明细查询还需指定 `columns`（1 至 10 个，忽略大小写后不能重复），可选 `schema` 和 `limit`（正整数，省略时生成的 SQL 不加 `LIMIT`）。如需过滤，可沿用 `filter: {column,value}` 做单列等值匹配，或传非空数组 `filters`，各项按 AND 组合。每项必填 `column` 和 `value`，可选 `op`，取值为 `eq`、`ne`、`gt`、`gte`、`lt`、`lte`，默认 `eq`。`filter` 和 `filters` 互斥。不接受自由 SQL、跨表关联或模型指定的连接 ID。显式指定 `limit` 时，返回行数达到该值仍可能有更多匹配行。
+- `prod_db_query_readonly`：提供 `table`，普通明细查询还需指定 `columns`（1 至 10 个，忽略大小写后不能重复），可选 `schema` 和 `limit`（正整数，省略时生成的 SQL 不加 `LIMIT`）。如需过滤，可沿用 `filter: {column,value}` 做单列等值匹配，或传非空数组 `filters`，各项按 AND 组合。每项必填 `column` 和 `value`，可选 `op`，取值为 `eq`、`ne`、`gt`、`gte`、`lt`、`lte`，默认 `eq`。`filter` 和 `filters` 互斥。不接受自由 SQL 或跨表关联。显式指定 `limit` 时，返回行数达到该值仍可能有更多匹配行。
 
 分组或聚合时可省略 `columns`。`groupBy` 是非空列名数组，忽略大小写后不能重复。单独传 `groupBy` 会返回不同的分组键组合。若显式传 `columns`，其列名集合必须等于 `groupBy`。`aggregates` 是非空数组，每项必填 `fn` 和输出别名 `alias`。`fn` 支持 `count`、`sum`、`avg`、`min`、`max`。仅 `count` 可省略 `column`，此时按 `COUNT(*)` 统计行数。`column` 与 `alias` 均为标识符。输出别名与其他别名、分组键不能重名（忽略大小写）。分组键与聚合列合计最多 10 列。
 
@@ -74,9 +75,11 @@ MCP 与弹框共用同一队列：
 }
 ```
 
-两个工具的结果都受传输容量限制。结果过大时请求会报错；SQLPad 标记 `incomplete: true` 时返回 `DB_INCOMPLETE` 错误，不返回部分数据。
+表结构和数据查询都接受可选 `connectionId`：不传则使用桌面设置的默认连接；传入则只查询该授权连接，不更改默认库。显式 ID 未授权或已撤销时直接报错；省略 ID 且没有默认库时也会报错，不猜测或回退。成功结果会标出实际的 `connectionId` 和 `connectionName`。比如先调用 `prod_db_list_connections` 找到订单库的 ID，再以 `{"connectionId":"<订单库 ID>","table":"example_orders"}` 调用 `prod_db_describe_table`。
 
-例如：“在已选生产 SQLPad 只读连接上查看 `example_orders` 的表结构，不读取业务行。”默认情况下，Dev Dock 主窗口会展示站点、连接名和实际生成的 SQL；只有本次确认才会执行，拒绝或 60 秒未确认不会执行。如在「连接与权限 → SQLPad 登录」主动开启当前连接免审批，这两个工具会直接执行并照常记录；切换连接、退出登录或重启应用后需重新开启。此开关不改变 AI 客户端自己的授权设置。查询结果会进入发起请求的 AI 会话，应先确认所选列允许分享。SQLPad 可能依照站点配置留存查询审计或缓存。登录过期需要重新登录；请求发出后若执行状态未知，不要自动重试。测试数据库不走此通道。
+两个查询工具的结果都受传输容量限制。结果过大时请求会报错；SQLPad 标记 `incomplete: true` 时返回 `DB_INCOMPLETE` 错误，不返回部分数据。
+
+例如：“在已选生产 SQLPad 只读连接上查看 `example_orders` 的表结构，不读取业务行。”默认情况下，Dev Dock 主窗口会展示站点、连接名和实际生成的 SQL；只有本次确认才会执行，拒绝或 60 秒未确认不会执行。无论一个或多个库，如在「连接与权限 → SQLPad 登录」主动勾选「已选库免审批」，这两个工具会直接执行并照常记录；切换连接、退出登录或重启应用后需重新开启。此开关不改变 AI 客户端自己的授权设置。查询结果会进入发起请求的 AI 会话，应先确认所选列允许分享。SQLPad 可能依照站点配置留存查询审计或缓存。登录过期需要重新登录；请求发出后若执行状态未知，不要自动重试。测试数据库不走此通道。
 
 在 **偏好设置 → MCP 服务 → 执行记录** 可设置本机 SQLPad 历史保留条数（1–10000，默认 100）。列表只加载摘要，展开单条时才读取实际 SQL 和结果。可删除单条或清空全部；降低上限时立即淘汰较早记录，清空不会重置保留设置。旧版历史首次访问时自动迁移，成功后删除旧文件。结果只包含工具允许返回的列，不保存登录凭据或上游原始响应。SQL 中的筛选值和返回的业务数据会以明文保存在本机应用数据目录。未通过审批的请求不会执行，也不会写入执行记录。
 

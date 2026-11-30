@@ -41,7 +41,7 @@ fn loopback_protocol_and_guards() {
             let result = &reply["result"][key];
             assert!(!result.is_null());
             if method == "tools/list" {
-                assert_eq!(result.as_array().unwrap().len(), 17);
+                assert_eq!(result.as_array().unwrap().len(), 18);
             } else if method == "tools/call" {
                 let payload: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(payload["environment"], "production");
@@ -133,6 +133,7 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
         ("resolve_log_target", "scm", "SCM"),
         ("search_prod_logs", "scm", "SCM"),
         ("scan_prod_logs", "scm", "SCM"),
+        ("prod_db_list_connections", "sqlpad", "SQLPad"),
         ("prod_db_describe_table", "sqlpad", "SQLPad"),
         ("prod_db_query_readonly", "sqlpad", "SQLPad"),
         ("scm_project_options", "scm-project", "项目 SCM"),
@@ -176,6 +177,17 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
                 assert_eq!(fields[key]["items"]["pattern"], "^[0-9]{1,20}$");
             }
             assert!(fields["changes"]["properties"].get("modules").is_none());
+        }
+        if name == "prod_db_list_connections" {
+            assert_eq!(tool["inputSchema"]["properties"], json!({}));
+            assert_eq!(tool["inputSchema"]["required"], json!([]));
+        }
+        if matches!(name, "prod_db_describe_table" | "prod_db_query_readonly") {
+            assert_eq!(
+                tool["inputSchema"]["properties"]["connectionId"]["type"],
+                "string"
+            );
+            assert_eq!(tool["inputSchema"]["required"], json!(["table"]));
         }
         if name == "prod_db_query_readonly" {
             let properties = &tool["inputSchema"]["properties"];
@@ -304,6 +316,8 @@ fn sqlpad_calls_use_approved_shapes_and_a_separate_timeout() {
     sqlpad_test_runtime().block_on(async {
     for (name, args) in [
         ("prod_db_describe_table", json!({"table":"orders"})),
+        ("prod_db_describe_table", json!({"table":"orders","connectionId":"db-2"})),
+        ("prod_db_query_readonly", json!({"table":"orders","columns":["id"],"connectionId":"db-2"})),
         ("prod_db_query_readonly", json!({"table":"orders", "groupBy":["status"]})),
         ("prod_db_query_readonly", json!({"table":"orders", "aggregates":[{"fn":"count","alias":"n"}]})),
         ("prod_db_query_readonly", json!({"table":"orders", "groupBy":["region","status"], "columns":["status","region"], "aggregates":[{"fn":"sum","column":"amount","alias":"total"}]})),
@@ -323,6 +337,34 @@ fn sqlpad_calls_use_approved_shapes_and_a_separate_timeout() {
         assert_eq!(timed_out["result"]["isError"], true);
         assert!(timed_out["result"]["content"][0]["text"].as_str().unwrap().contains("勿自动重试"));
     }
+    });
+}
+
+#[test]
+fn sqlpad_lists_only_public_connection_fields_and_rejects_arguments() {
+    sqlpad_test_runtime().block_on(async {
+        let tool = "prod_db_list_connections";
+        for params in [json!({"name":tool}), json!({"name":tool,"arguments":{}})] {
+            let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+            let reply = protocol::rpc(&serde_json::to_vec(&msg).unwrap(), 500, &|name, args| async move {
+                assert_eq!(name, tool);
+                assert_eq!(args, json!({}));
+                Ok(json!({"cookie":"private", "connections":[{"id":"one","name":"主库","isDefault":true,"driver":"private"},{"id":"two","name":"归档","isDefault":false}]}))
+            }).await;
+            let body: Value = serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            let public: Value = serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(public, json!({"connections":[{"id":"one","name":"主库","isDefault":true},{"id":"two","name":"归档","isDefault":false}]}));
+        }
+        for args in [json!({"connectionId":"one"}), Value::Null, json!([])] {
+            let reply = db_call(tool, args, |_, _| async { panic!("无效参数不得派发") }).await;
+            assert_eq!(reply["error"]["code"], -32602);
+        }
+        let reply = db_call(tool, json!({}), |_, _| async { Ok(json!({"connections":[{"id":"private"}]})) }).await;
+        assert_eq!(reply["error"]["code"], -32603);
+        assert!(!reply.to_string().contains("private"));
+        let reply = db_call(tool, json!({}), |_, _| async { Err("private".into()) }).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!reply.to_string().contains("private"));
     });
 }
 
@@ -353,7 +395,9 @@ fn sqlpad_rejects_invalid_parameters_before_dispatch() {
     sqlpad_test_runtime().block_on(async {
         for (key, value) in [
             ("sql", json!("SELECT 1")),
-            ("connectionId", json!("other")),
+            ("connectionId", Value::Null),
+            ("connectionId", json!(" ")),
+            ("connectionId", json!(42)),
             ("table", json!("public.orders")),
             ("schema", Value::Null),
             ("columns", json!([])),
@@ -453,6 +497,9 @@ fn sqlpad_callback_errors_expose_only_fixed_categories() {
             assert_eq!(reply["result"]["isError"], true);
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("生产环境 · SQLPad"));
+            if code == "DB_NO_CONNECTION" {
+                assert!(text.contains("prod_db_list_connections") && text.contains("默认连接"));
+            }
             if code.contains("private") {
                 assert!(!text.contains("private") && !text.contains("DB_UNKNOWN"));
             } else {

@@ -30,6 +30,15 @@ pub(crate) struct Connection {
     driver: String,
 }
 
+// 授权与编译共用驱动白名单，不能将无法生成只读 SQL 的连接交给 MCP。
+fn driver_quote(driver: &str) -> Option<char> {
+    match driver {
+        "mysql" | "mysql2" => Some('`'),
+        "postgres" | "postgresql" => Some('"'),
+        _ => None,
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
@@ -38,6 +47,7 @@ pub(crate) struct Status {
     username: Option<String>,
     connections: Vec<Connection>,
     selected_id: Option<String>,
+    allowed_ids: Vec<String>,
     auto_approve: bool,
     remembered: bool,
     warning: Option<String>,
@@ -48,7 +58,8 @@ struct Session {
     client: Client,
     jar: Arc<credentials::Jar>,
     saved: Option<String>,
-    pending_connection: Option<Connection>,
+    pending_connections: Vec<Connection>,
+    pending_default: Option<String>,
     root: Url,
     status: Status,
 }
@@ -65,7 +76,7 @@ impl Runtime {
         if self.ready().await {
             return Ok(true);
         }
-        Ok(self.status().await?.selected_id.is_some())
+        Ok(!self.status().await?.allowed_ids.is_empty())
     }
 
     async fn status(&self) -> Result<Status> {
@@ -132,14 +143,18 @@ impl Runtime {
     }
 
     async fn persist(&self, s: &mut Session) {
-        let selected = s
+        let allowed: Vec<_> = s
             .status
-            .connections
+            .allowed_ids
             .iter()
-            .find(|c| Some(&c.id) == s.status.selected_id.as_ref());
-        let snapshot = s
-            .jar
-            .snapshot(&s.root, s.status.username.as_deref(), selected);
+            .filter_map(|id| s.status.connections.iter().find(|c| &c.id == id).cloned())
+            .collect();
+        let snapshot = s.jar.snapshot(
+            &s.root,
+            s.status.username.as_deref(),
+            allowed,
+            s.status.selected_id.clone(),
+        );
         if let Ok(value) = snapshot {
             if s.saved.as_ref() == Some(&value) {
                 return;
@@ -241,18 +256,70 @@ impl Session {
             jar,
             client,
             saved: None,
-            pending_connection: None,
+            pending_connections: vec![],
+            pending_default: None,
         })
     }
 
-    fn select(&mut self, id: Option<String>) {
+    // 每次授权变更都使已准备的查询及临时免审批失效。
+    fn replace_grant(&mut self, allowed: Vec<String>, id: Option<String>) {
+        self.status.allowed_ids = allowed;
         self.generation = uuid::Uuid::new_v4();
         self.status.selected_id = id;
         self.status.auto_approve = false;
     }
 
-    fn set_auto_approve(&mut self, id: &str, enabled: bool) -> Result<()> {
-        if self.status.selected_id.as_deref() != Some(id) {
+    fn switch_default(&mut self, id: String) -> Result<()> {
+        if !self.status.allowed_ids.contains(&id) {
+            return Err("目标库未获授权，请刷新连接列表".into());
+        }
+        if self.status.selected_id.as_ref() != Some(&id) {
+            self.replace_grant(self.status.allowed_ids.clone(), Some(id));
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, ids: Vec<String>, default: Option<String>) -> Result<()> {
+        let mut seen = HashSet::new();
+        if ids.iter().any(|id| {
+            !seen.insert(id)
+                || !self
+                    .status
+                    .connections
+                    .iter()
+                    .any(|c| &c.id == id && driver_quote(&c.driver).is_some())
+        }) || !default
+            .as_ref()
+            .map_or(ids.is_empty(), |id| ids.contains(id))
+        {
+            return Err("请选择可见的授权连接，并指定其中一个作为默认库".into());
+        }
+        self.replace_grant(ids, default);
+        Ok(())
+    }
+
+    // 保存用户刚确认的目录快照：同一 ID 换名称或驱动后不能静默重新授权。
+    fn configure_after_refresh(
+        &mut self,
+        previous: &[Connection],
+        ids: Vec<String>,
+        default: Option<String>,
+    ) -> Result<()> {
+        if ids.iter().any(|id| {
+            let old = previous.iter().find(|c| &c.id == id);
+            old.is_none() || old != self.status.connections.iter().find(|c| &c.id == id)
+        }) {
+            return Err("连接目录已变更，请刷新后重新确认授权".into());
+        }
+        self.configure(ids, default)
+    }
+
+    fn set_auto_approve(&mut self, id: &str, allowed_ids: &[String], enabled: bool) -> Result<()> {
+        // 仅允许为桌面端刚核对的完整授权集合开启，过期的勾选不能扩大范围。
+        if allowed_ids.is_empty()
+            || allowed_ids != self.status.allowed_ids
+            || self.status.selected_id.as_deref() != Some(id)
+        {
             return Err("请选择当前账号可见的连接".into());
         }
         // 切换授权即作废已准备但尚未发送的请求，防止旧授权被重新使用。
@@ -282,7 +349,7 @@ impl Session {
         self.update_connections(connections)
     }
 
-    fn update_connections(&mut self, connections: Vec<Connection>) -> Result<()> {
+    fn update_connections(&mut self, mut connections: Vec<Connection>) -> Result<()> {
         let mut ids = HashSet::new();
         if connections
             .iter()
@@ -290,17 +357,36 @@ impl Session {
         {
             return Err(INVALID_RESPONSE.into());
         }
+        connections.retain(|c| driver_quote(&c.driver).is_some());
         // 本机保存的连接只是候选；必须与当前会话刚获取的 ID、名称和驱动一致才恢复。
-        if let Some(saved) = self.pending_connection.take() {
-            if connections.contains(&saved) {
-                self.select(Some(saved.id));
-            }
-        } else if let Some(id) = &self.status.selected_id {
-            let old = self.status.connections.iter().find(|item| &item.id == id);
-            let current = connections.iter().find(|item| &item.id == id);
-            if current.is_none() || old != current {
-                self.select(None);
-            }
+        let (candidates, default) = if !self.pending_connections.is_empty() {
+            (
+                std::mem::take(&mut self.pending_connections),
+                self.pending_default.take(),
+            )
+        } else {
+            let old = self
+                .status
+                .allowed_ids
+                .iter()
+                .filter_map(|id| {
+                    self.status
+                        .connections
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .cloned()
+                })
+                .collect();
+            (old, self.status.selected_id.clone())
+        };
+        let allowed: Vec<_> = candidates
+            .into_iter()
+            .filter(|c| connections.contains(c))
+            .map(|c| c.id)
+            .collect();
+        let default = default.filter(|id| allowed.contains(id));
+        if allowed != self.status.allowed_ids || default != self.status.selected_id {
+            self.replace_grant(allowed, default);
         }
         self.status.connections = connections;
         Ok(())
@@ -368,9 +454,26 @@ pub(crate) async fn sqlpad_select_connection(
     runtime: State<'_, Runtime>,
     connection_id: String,
 ) -> Result<Status> {
+    sqlpad_set_connections(
+        window,
+        runtime,
+        vec![connection_id.clone()],
+        Some(connection_id),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sqlpad_set_connections(
+    window: WebviewWindow,
+    runtime: State<'_, Runtime>,
+    allowed_ids: Vec<String>,
+    default_id: Option<String>,
+) -> Result<Status> {
     ensure_backend_window(&window)?;
     let mut slot = runtime.session.lock().await;
     let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
+    let previous = session.status.connections.clone();
     if let Err(e) = session.refresh().await {
         if e == AUTH_REQUIRED {
             *slot = None;
@@ -380,15 +483,25 @@ pub(crate) async fn sqlpad_select_connection(
         }
         return Err(e);
     }
-    if !session
-        .status
-        .connections
-        .iter()
-        .any(|c| c.id == connection_id)
-    {
-        return Err("请选择当前账号可见的连接".into());
+    let configured = session.configure_after_refresh(&previous, allowed_ids, default_id);
+    // 即使调用方提交了过期选项，也不能留下刷新前的持久化授权。
+    if session.status.remembered {
+        runtime.persist(session).await;
     }
-    session.select(Some(connection_id));
+    configured?;
+    Ok(session.status.clone())
+}
+
+#[tauri::command]
+pub(crate) async fn sqlpad_set_default_connection(
+    window: WebviewWindow,
+    runtime: State<'_, Runtime>,
+    connection_id: String,
+) -> Result<Status> {
+    ensure_backend_window(&window)?;
+    let mut slot = runtime.session.lock().await;
+    let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
+    session.switch_default(connection_id)?;
     if session.status.remembered {
         runtime.persist(session).await;
     }
@@ -400,12 +513,13 @@ pub(crate) async fn sqlpad_set_auto_approve(
     window: WebviewWindow,
     runtime: State<'_, Runtime>,
     connection_id: String,
+    allowed_ids: Vec<String>,
     enabled: bool,
 ) -> Result<Status> {
     ensure_backend_window(&window)?;
     let mut slot = runtime.session.lock().await;
     let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
-    session.set_auto_approve(&connection_id, enabled)?;
+    session.set_auto_approve(&connection_id, &allowed_ids, enabled)?;
     Ok(session.status.clone())
 }
 
@@ -439,10 +553,62 @@ mod tests {
                 Default::default(),
             )
             .unwrap();
-            session.select(Some("selected".into()));
+            session.replace_grant(vec!["selected".into()], Some("selected".into()));
             *runtime.session.lock().await = Some(session);
             assert!(runtime.restore_ready().await.unwrap());
         });
+    }
+
+    #[test]
+    fn save_rejects_changed_descriptors_for_new_and_existing_grants() {
+        let mut s = Session::new(
+            root_url("https://fixture.invalid").unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        let previous: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| Connection {
+                id: id.into(),
+                name: id.into(),
+                driver: "mysql".into(),
+            })
+            .collect();
+        s.update_connections(previous.clone()).unwrap();
+        s.configure(vec!["a".into()], Some("a".into())).unwrap();
+        s.set_auto_approve("a", &["a".into()], true).unwrap();
+        let mut changed = previous.clone();
+        changed[0].name = "replacement".into();
+        changed[1].driver = "postgres".into();
+        s.update_connections(changed).unwrap();
+        for id in ["a", "b"] {
+            assert!(s
+                .configure_after_refresh(&previous, vec![id.into()], Some(id.into()))
+                .is_err());
+            assert!(s.status.allowed_ids.is_empty());
+            assert!(!s.status.auto_approve);
+        }
+    }
+
+    #[test]
+    fn unsupported_driver_cannot_be_granted_or_restored() {
+        let mut s = Session::new(
+            root_url("https://fixture.invalid").unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        let unsupported = Connection {
+            id: "id".into(),
+            name: "db".into(),
+            driver: "other".into(),
+        };
+        s.pending_connections = vec![unsupported.clone()];
+        s.pending_default = Some(unsupported.id.clone());
+        s.update_connections(vec![unsupported]).unwrap();
+        assert!(s.status.connections.is_empty());
+        assert!(s.status.allowed_ids.is_empty());
+        assert!(s.status.selected_id.is_none());
+        assert!(s.configure(vec!["id".into()], Some("id".into())).is_err());
     }
 
     #[test]
@@ -487,7 +653,8 @@ mod tests {
             let mut session = Session {
                 jar: Default::default(),
                 saved: None,
-                pending_connection: None,
+                pending_connections: vec![],
+                pending_default: None,
                 generation: uuid::Uuid::new_v4(),
                 client: Client::builder()
                     .no_proxy()
@@ -500,7 +667,8 @@ mod tests {
             session.refresh().await.unwrap();
             assert_eq!(session.status.connections[0].id, "test");
             assert!(session.status.selected_id.is_none());
-            session.pending_connection = Some(session.status.connections[0].clone());
+            session.pending_connections = session.status.connections.clone();
+            session.pending_default = Some("test".into());
             let runtime = Runtime::default();
             *runtime.session.lock().await = Some(session);
             assert!(runtime.restore_ready().await.unwrap());

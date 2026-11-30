@@ -8,6 +8,7 @@ pub(crate) struct Prepared {
     pub(crate) connection: String,
     pub(crate) preview: String,
     pub(crate) auto_approve: bool,
+    connection_name: String,
     generation: uuid::Uuid,
     pub(super) replay: history::Replay,
     fields: Vec<String>,
@@ -116,13 +117,10 @@ fn projection(args: &Value, quote: impl Fn(&str) -> String) -> Result<Projection
 }
 
 fn compile(driver: &str, tool: &str, args: &Value) -> Result<(String, Vec<String>, Option<u64>)> {
-    let quote = match driver {
-        "mysql" | "mysql2" => '`',
-        "postgres" | "postgresql" => '"',
-        _ => return Err("DB_DRIVER".into()),
-    };
+    let quote = driver_quote(driver).ok_or("DB_DRIVER")?;
     let q = |s: &str| format!("{quote}{s}{quote}");
     let map = args.as_object().ok_or(BAD)?;
+    connection_arg(args)?;
     let table = args["table"].as_str().filter(|s| ident(s)).ok_or(BAD)?;
     let schema = map
         .get("schema")
@@ -131,7 +129,7 @@ fn compile(driver: &str, tool: &str, args: &Value) -> Result<(String, Vec<String
     if tool == "prod_db_describe_table" {
         if map
             .keys()
-            .any(|k| !matches!(k.as_str(), "table" | "schema"))
+            .any(|k| !matches!(k.as_str(), "table" | "schema" | "connectionId"))
         {
             return Err(BAD.into());
         }
@@ -150,6 +148,7 @@ fn compile(driver: &str, tool: &str, args: &Value) -> Result<(String, Vec<String
             !matches!(
                 k.as_str(),
                 "table"
+                    | "connectionId"
                     | "schema"
                     | "columns"
                     | "limit"
@@ -237,11 +236,27 @@ fn compile(driver: &str, tool: &str, args: &Value) -> Result<(String, Vec<String
     ))
 }
 
+fn connection_arg(args: &Value) -> Result<Option<&str>> {
+    args.get("connectionId")
+        .map(|v| {
+            v.as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| BAD.to_owned())
+        })
+        .transpose()
+}
+
 pub(crate) fn valid_query_args(tool: &str, args: &Value) -> bool {
     compile("postgres", tool, args).is_ok()
 }
 
-fn bounded_result(body: &Value, fields: &[String], limit: Option<u64>) -> Result<Value> {
+fn bounded_result(
+    body: &Value,
+    fields: &[String],
+    limit: Option<u64>,
+    connection_id: &str,
+    connection_name: &str,
+) -> Result<Value> {
     let result = body.get("queryResult").ok_or("DB_FORMAT")?;
     let rows = result["rows"].as_array().ok_or("DB_FORMAT")?;
     if result["incomplete"] == true {
@@ -265,7 +280,7 @@ fn bounded_result(body: &Value, fields: &[String], limit: Option<u64>) -> Result
         }
         output.push(item);
     }
-    let projected = json!({"columns":fields,"rows":output,"rowCount":rows.len(),"limit":limit,"limitReached":Some(rows.len() as u64)==limit,"incomplete":result["incomplete"].as_bool()});
+    let projected = json!({"connectionId": connection_id, "connectionName": connection_name, "columns":fields,"rows":output,"rowCount":rows.len(),"limit":limit,"limitReached":Some(rows.len() as u64)==limit,"incomplete":result["incomplete"].as_bool()});
     if serde_json::to_vec(&projected)
         .map_err(|_| "DB_FORMAT")?
         .len()
@@ -282,26 +297,48 @@ impl Runtime {
             .lock()
             .await
             .as_ref()
-            .is_some_and(|s| s.status.selected_id.is_some())
+            .is_some_and(|s| !s.status.allowed_ids.is_empty())
     }
     pub(crate) async fn prepare(&self, tool: &str, args: &Value) -> Result<Prepared> {
+        self.prepare_bound(tool, args, connection_arg(args)?).await
+    }
+
+    // MCP 只获取本次已授权的库，不返回上游目录、驱动或会话信息。
+    pub(crate) async fn list_allowed_connections(&self) -> Result<Value> {
         let slot = self.session.lock().await;
         let s = slot.as_ref().ok_or(AUTH_REQUIRED)?;
+        let connections: Vec<_> = s.status.connections.iter().filter(|c| s.status.allowed_ids.contains(&c.id)).map(|c| json!({"id":c.id,"name":c.name,"isDefault":s.status.selected_id.as_ref()==Some(&c.id)})).collect();
+        Ok(json!({"connections":connections}))
+    }
+
+    async fn prepare_bound(
+        &self,
+        tool: &str,
+        args: &Value,
+        bound: Option<&str>,
+    ) -> Result<Prepared> {
+        let slot = self.session.lock().await;
+        let s = slot.as_ref().ok_or(AUTH_REQUIRED)?;
+        let id = bound
+            .or(s.status.selected_id.as_deref())
+            .ok_or("DB_NO_CONNECTION")?;
         let connection = s
             .status
             .connections
             .iter()
-            .find(|c| Some(&c.id) == s.status.selected_id.as_ref())
+            .find(|c| c.id == id && s.status.allowed_ids.contains(&c.id))
             .ok_or("DB_NO_CONNECTION")?;
         let (preview, fields, limit) = compile(&connection.driver, tool, args)?;
         Ok(Prepared {
             connection: format!(
-                "{} · {}",
+                "{} · {} [{}]",
                 s.root.origin().ascii_serialization(),
-                connection.name
+                connection.name,
+                connection.id
             ),
             preview,
             auto_approve: s.status.auto_approve,
+            connection_name: connection.name.clone(),
             generation: s.generation,
             replay: history::Replay {
                 origin: s.root.origin().ascii_serialization(),
@@ -319,8 +356,11 @@ impl Runtime {
         replay: &history::Replay,
         sql: &str,
     ) -> Result<Prepared> {
+        if connection_arg(&replay.args)?.is_some_and(|id| id != replay.connection_id) {
+            return Err(STALE.into());
+        }
         let mut prepared = self
-            .prepare(tool, &replay.args)
+            .prepare_bound(tool, &replay.args, Some(&replay.connection_id))
             .await
             .map_err(|e| crate::log_mcp::sqlpad_error(&e))?;
         // 历史重跑必须保持当时的 SQL，不把旧记录的默认 LIMIT 扩大为全量查询。
@@ -347,7 +387,7 @@ impl Runtime {
         let mut slot = self.session.lock().await;
         let s = slot.as_mut().ok_or(AUTH_REQUIRED)?;
         if s.generation != p.generation
-            || s.status.selected_id.as_ref() != Some(&p.replay.connection_id)
+            || !s.status.allowed_ids.contains(&p.replay.connection_id)
             || !s
                 .status
                 .connections
@@ -370,7 +410,13 @@ impl Runtime {
                 if s.status.remembered {
                     self.persist(s).await;
                 }
-                bounded_result(&data, &p.fields, p.limit)
+                bounded_result(
+                    &data,
+                    &p.fields,
+                    p.limit,
+                    &p.replay.connection_id,
+                    &p.connection_name,
+                )
             }
             Err(e) if e == AUTH_REQUIRED => {
                 *slot = None;
@@ -421,13 +467,15 @@ mod tests {
                 session: Mutex::new(Some(Session {
                     jar: Default::default(),
                     saved: None,
-                    pending_connection: None,
+                    pending_connections: vec![],
+                    pending_default: None,
                     client: Client::builder().no_proxy().build().unwrap(),
                     generation: uuid::Uuid::new_v4(),
                     root,
                     status: Status {
                         connected: true,
                         selected_id: Some("fixture".into()),
+                        allowed_ids: vec!["fixture".into()],
                         connections: vec![Connection {
                             id: "fixture".into(),
                             name: "example".into(),
@@ -463,8 +511,12 @@ mod tests {
             {
                 let mut slot = db.session.lock().await;
                 let session = slot.as_mut().unwrap();
-                assert!(session.set_auto_approve("different", true).is_err());
-                session.set_auto_approve("fixture", true).unwrap();
+                assert!(session
+                    .set_auto_approve("different", &["different".into()], true)
+                    .is_err());
+                session
+                    .set_auto_approve("fixture", &["fixture".into()], true)
+                    .unwrap();
             }
             let granted = db.prepare(tool, &args).await.unwrap();
             assert!(granted.auto_approve);
@@ -473,18 +525,129 @@ mod tests {
                 .await
                 .as_mut()
                 .unwrap()
-                .select(Some("fixture".into()));
+                .configure(vec!["fixture".into()], Some("fixture".into()))
+                .unwrap();
             assert!(!db.prepare(tool, &args).await.unwrap().auto_approve);
             assert_eq!(db.execute(granted).await.unwrap_err(), STALE);
             assert_eq!(db.execute(stale).await.unwrap_err(), STALE);
+            // 改为多库并设另一个默认库；历史重跑仍应向原来的库发送 SQL。
+            {
+                let mut slot = db.session.lock().await;
+                let s = slot.as_mut().unwrap();
+                s.status.connections.push(Connection {
+                    id: "other".into(),
+                    name: "Other".into(),
+                    driver: "postgres".into(),
+                });
+                s.configure(vec!["fixture".into(), "other".into()], Some("other".into()))
+                    .unwrap();
+            }
             let result = db
                 .execute(db.prepare_rerun(tool, &original, &sql).await.unwrap())
                 .await
                 .unwrap();
             assert_eq!(result["rows"], json!([{"label":"sample"}]));
             assert_eq!(result["rowCount"], 1);
+            assert_eq!(result["connectionId"], "fixture");
+            assert_eq!(result["connectionName"], "example");
         });
         service.join().unwrap();
+    }
+    #[test]
+    fn multi_db_binds_authorized_target_and_invalidates_prepared_grants() {
+        tauri::async_runtime::block_on(async {
+            let mut s = Session::new(
+                root_url("https://fixture.invalid").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+            let catalog: Vec<_> = ["a", "b", "hidden"]
+                .into_iter()
+                .map(|id| Connection {
+                    id: id.into(),
+                    name: "Same".into(),
+                    driver: "mysql".into(),
+                })
+                .collect();
+            s.update_connections(catalog.clone()).unwrap();
+            for (ids, default) in [
+                (vec!["a"], Some("b")),
+                (vec!["a", "a"], Some("a")),
+                (vec!["unknown"], Some("unknown")),
+                (vec!["b"], None),
+            ] {
+                assert!(s
+                    .configure(
+                        ids.into_iter().map(str::to_owned).collect(),
+                        default.map(str::to_owned)
+                    )
+                    .is_err());
+            }
+            s.configure(vec!["a".into()], Some("a".into())).unwrap();
+            s.set_auto_approve("a", &["a".into()], true).unwrap();
+            let db = Runtime::default();
+            *db.session.lock().await = Some(s);
+            let tool = "prod_db_describe_table";
+            let args = json!({"table":"demo"});
+            let single = db.prepare(tool, &args).await.unwrap();
+            assert!(single.auto_approve);
+            {
+                let mut slot = db.session.lock().await;
+                let s = slot.as_mut().unwrap();
+                s.configure(vec!["a".into(), "b".into()], Some("a".into()))
+                    .unwrap();
+                assert!(s.set_auto_approve("a", &["a".into()], true).is_err());
+            }
+            assert_eq!(db.execute(single).await.unwrap_err(), STALE);
+            assert_eq!(
+                db.list_allowed_connections().await.unwrap(),
+                json!({"connections":[{"id":"a","name":"Same","isDefault":true},{"id":"b","name":"Same","isDefault":false}]})
+            );
+            let default = db.prepare(tool, &args).await.unwrap();
+            assert_eq!(default.replay.connection_id, "a");
+            assert!(!default.auto_approve);
+            let explicit = json!({"table":"demo","connectionId":"b"});
+            let other = db.prepare(tool, &explicit).await.unwrap();
+            assert_ne!(other.connection, default.connection);
+            assert_eq!(other.replay.connection_id, "b");
+            assert!(!other.auto_approve);
+            let approved_ids = vec!["a".into(), "b".into()];
+            db.session
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .set_auto_approve("a", &approved_ids, true)
+                .unwrap();
+            assert!(db.prepare(tool, &args).await.unwrap().auto_approve);
+            let other = db.prepare(tool, &explicit).await.unwrap();
+            assert!(other.auto_approve);
+            for id in [
+                json!("hidden"),
+                json!("missing"),
+                json!(" "),
+                Value::Null,
+                json!(1),
+            ] {
+                assert!(db
+                    .prepare(tool, &json!({"table":"demo","connectionId":id}))
+                    .await
+                    .is_err());
+            }
+            // 相同 ID 的名称变化属于撤权，而不是原地替换可执行目标。
+            let mut changed = catalog;
+            changed[1].name = "replacement".into();
+            db.session
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .update_connections(changed)
+                .unwrap();
+            assert_eq!(db.execute(other).await.unwrap_err(), STALE);
+            assert!(db.prepare(tool, &explicit).await.is_err());
+            assert!(!db.prepare(tool, &args).await.unwrap().auto_approve);
+        });
     }
     #[test]
     fn unlimited_queries_keep_all_rows_and_reject_upstream_truncation() {
@@ -512,13 +675,13 @@ mod tests {
         let limit = compile("mysql", tool, &json!({"table":"demo", "columns":fields}))
             .unwrap()
             .2;
-        let result = bounded_result(&body, &fields, limit).unwrap();
+        let result = bounded_result(&body, &fields, limit, "fixture", "example").unwrap();
         assert_eq!(result["rows"], body["queryResult"]["rows"]);
         assert_eq!(result["limit"], Value::Null);
         assert_eq!(result["limitReached"], false);
         body["queryResult"]["incomplete"] = json!(true);
         assert_eq!(
-            bounded_result(&body, &fields, limit).unwrap_err(),
+            bounded_result(&body, &fields, limit, "fixture", "example").unwrap_err(),
             "DB_INCOMPLETE"
         );
     }
@@ -529,7 +692,7 @@ mod tests {
         let args = json!({"table":"orders","groupBy":["status"],"aggregates":[{"fn":"count","alias":"n"},{"fn":"sum","column":"amount","alias":"total"}],"filter":{"column":"region","value":"east"},"limit":5});
         let (sql, fields, limit) = compile("mysql", tool, &args).unwrap();
         assert_eq!(sql,"SELECT `status`, COUNT(*) AS `n`, SUM(`amount`) AS `total` FROM `orders` WHERE `region` = 'east' GROUP BY `status` LIMIT 5");
-        let result = bounded_result(&json!({"queryResult":{"rows":[{"status":"paid","n":12,"total":90,"other":"private"}]}}), &fields, limit).unwrap();
+        let result = bounded_result(&json!({"queryResult":{"rows":[{"status":"paid","n":12,"total":90,"other":"private"}]}}), &fields, limit, "fixture", "example").unwrap();
         assert_eq!(
             result["rows"][0],
             json!({"status":"paid","n":12,"total":90})

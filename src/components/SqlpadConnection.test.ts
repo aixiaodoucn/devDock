@@ -31,6 +31,13 @@ async function mount() {
   app.mount(root);
   await settle();
 }
+async function togglePicker() {
+  root.querySelector<HTMLButtonElement>('[aria-controls="sqlpad-picker"]')!.click();
+  await nextTick();
+}
+function tag(id: string) {
+  return root.querySelector<HTMLButtonElement>(`.selected-connections button[value="${id}"]`)!;
+}
 function fill(type: string, value: string) {
   const input = root.querySelector<HTMLInputElement>(`input[type=${type}]`)!;
   input.value = value;
@@ -87,35 +94,99 @@ it('只向独立登录命令发送一次凭据，失败时清空表单并隐藏�
   expect(saved).not.toHaveBeenCalled();
 });
 
-it('切换候选连接需要重新确认数据库权限，保存后采用后端状态，退出后移除连接', async () => {
-  vi.mocked(invoke).mockResolvedValueOnce(online);
+it('多选与默认库变更均需重新确认，保存后采用返回的授权和默认库', async () => {
+  vi.mocked(invoke).mockResolvedValueOnce({ ...online, selectedId: 'one' });
   await mount();
-  expect(invoke).toHaveBeenCalledExactlyOnceWith('sqlpad_status', undefined);
-  const select = root.querySelector('select')!;
+  await togglePicker();
+  const checkbox = (id: string) => root.querySelector<HTMLInputElement>(`input[value="${id}"]`)!;
+  const confirm = () => root.querySelector<HTMLInputElement>('#sqlpad-confirm')!;
   const save = root.querySelector<HTMLButtonElement>('.actions .primary')!;
-  for (const choice of ['one', 'two']) {
-    select.value = choice;
-    select.dispatchEvent(new Event('change'));
-    await nextTick();
-    expect(save.disabled).toBe(true);
-    root.querySelector<HTMLInputElement>('[type=checkbox]')!.click();
-    await nextTick();
-    expect(save.disabled).toBe(false);
-  }
-  vi.mocked(invoke).mockResolvedValueOnce({ ...online, selectedId: 'two' });
+  expect(checkbox('one').checked).toBe(true);
+  checkbox('two').click();
+  await nextTick();
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
+  expect(save.disabled).toBe(true);
+  confirm().click();
+  await nextTick();
+  expect(save.disabled).toBe(false);
+  tag('two').click();
+  await nextTick();
+  expect(save.disabled).toBe(true);
+  confirm().click();
+  await nextTick();
+  vi.mocked(invoke).mockResolvedValueOnce({
+    ...online,
+    allowedIds: ['one', 'two'],
+    selectedId: 'one',
+    autoApprove: false,
+  });
   save.click();
   await settle();
-  expect(invoke).toHaveBeenLastCalledWith('sqlpad_select_connection', { connectionId: 'two' });
-  expect(root.querySelector('.connection-summary dl > div:last-child dd')?.textContent).toBe(
-    '连接 two',
-  );
-  vi.mocked(invoke).mockResolvedValueOnce(offline);
-  root.querySelector<HTMLButtonElement>('header button.negative')!.click();
+  expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_connections', {
+    allowedIds: ['one', 'two'],
+    defaultId: 'two',
+  });
+  expect(tag('one').getAttribute('aria-pressed')).toBe('true');
+  expect(tag('two').getAttribute('aria-pressed')).toBe('false');
+  expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(false);
+  expect(root.querySelector('.selected-connections')?.textContent).toContain('连接 one（默认）');
+  expect(root.querySelector('.selected-connections')?.textContent).toContain('连接 two');
+  root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')!.click();
+  expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_auto_approve', {
+    connectionId: 'one',
+    allowedIds: ['one', 'two'],
+    enabled: true,
+  });
+  expect(save.disabled).toBe(true);
+});
+
+it('首次勾选时将该连接设为默认库', async () => {
+  vi.mocked(invoke).mockResolvedValueOnce({ ...online, allowedIds: [] });
+  await mount();
+  await togglePicker();
+  root.querySelector<HTMLInputElement>('input[value="two"]')!.click();
+  await nextTick();
+  expect(tag('two').textContent).toContain('（默认）');
+});
+
+it('移除默认库后必须手选新默认库，清空全部授权前须再次确认', async () => {
+  vi.mocked(invoke).mockResolvedValueOnce({
+    ...online,
+    allowedIds: ['one', 'two'],
+    selectedId: 'one',
+  });
+  await mount();
+  await togglePicker();
+  const save = root.querySelector<HTMLButtonElement>('.actions .primary')!;
+  root.querySelector<HTMLInputElement>('input[value="one"]')!.click();
+  await nextTick();
+  expect(root.textContent).toContain('请点击标签选择默认库');
+  root.querySelector<HTMLInputElement>('#sqlpad-confirm')!.click();
+  await nextTick();
+  expect(save.disabled).toBe(true);
+  save.click();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  tag('two').click();
+  await nextTick();
+  expect(save.disabled).toBe(true);
+  root.querySelector<HTMLInputElement>('#sqlpad-confirm')!.click();
+  await nextTick();
+  expect(save.disabled).toBe(false);
+  root.querySelector<HTMLInputElement>('input[value="two"]')!.click();
+  await nextTick();
+  expect(save.disabled).toBe(true);
+  expect(root.textContent).toContain('清空所有只读连接授权');
+  root.querySelector<HTMLInputElement>('#sqlpad-confirm')!.click();
+  await nextTick();
+  vi.mocked(invoke).mockResolvedValueOnce({ ...online, allowedIds: [], selectedId: null });
+  save.click();
   await settle();
-  expect(invoke).toHaveBeenLastCalledWith('sqlpad_logout', undefined);
-  expect(root.textContent).not.toContain('连接 two');
-  expect(root.textContent).toContain('会话已失效');
-  expect(root.textContent).toContain('主窗口逐次确认');
+  expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_connections', {
+    allowedIds: [],
+    defaultId: null,
+  });
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
+  expect(save.disabled).toBe(true);
 });
 
 it.each([
@@ -143,7 +214,7 @@ it.each([
   expect(Array.from(root.querySelectorAll('dt'), (item) => item.textContent)).toEqual([
     'SQLPad URL',
     '登录用户',
-    '当前连接',
+    '默认库',
   ]);
   expect(root.querySelectorAll('dd')[1]?.textContent).toBe('account@example.invalid');
   expect(root.querySelector('.connection-summary + [role=status]')?.textContent).toContain(label);
@@ -160,7 +231,7 @@ it('免审批默认关闭，仅主动操作时向后端授权当前连接', asyn
   const selected = { ...online, selectedId: 'one', autoApprove: false };
   vi.mocked(invoke).mockResolvedValueOnce(selected);
   await mount();
-  const toggle = root.querySelector<HTMLInputElement>('[aria-label="当前连接免审批"]')!;
+  const toggle = root.querySelector<HTMLInputElement>('[aria-label="已选库免审批"]')!;
   expect(toggle.checked).toBe(false);
   expect(invoke).toHaveBeenCalledTimes(1);
   for (const enabled of [true, false]) {
@@ -169,6 +240,7 @@ it('免审批默认关闭，仅主动操作时向后端授权当前连接', asyn
     await settle();
     expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_auto_approve', {
       connectionId: 'one',
+      allowedIds: ['one'],
       enabled,
     });
     expect(toggle.checked).toBe(enabled);
@@ -185,13 +257,13 @@ it('使用本次凭据独立登录，刷新发现会话失效后移除连接信�
   fill('password', 'test-only');
   submit();
   await settle();
-  expect(root.querySelector('select')).toBeTruthy();
+  expect(root.querySelector('.selected-connections')).toBeTruthy();
   expect(root.querySelectorAll('dd')[1]?.textContent).toBe('未知');
   expect(root.textContent).not.toContain('fixture@example.invalid');
   expect(root.querySelector('[type=password]')).toBeNull();
   root.querySelector('header button')!.dispatchEvent(new Event('click'));
   await settle();
-  expect(root.querySelector('select')).toBeNull();
+  expect(root.querySelector('.selected-connections')).toBeNull();
   expect(root.textContent).toContain('会话已失效');
   expect(root.querySelector<HTMLInputElement>('[type=email]')?.value).toBe('');
   expect(root.querySelector<HTMLInputElement>('[type=password]')?.value).toBe('');
@@ -200,4 +272,51 @@ it('使用本次凭据独立登录，刷新发现会话失效后移除连接信�
     'sqlpad_login',
     'sqlpad_status',
   ]);
+});
+
+it('候选库列表默认折叠，搜索只过滤显示而不丢失勾选', async () => {
+  const connections = Array.from({ length: 48 }, (_, i) => ({
+    id: `db-${i}`,
+    name: `库 ${i}`,
+    driver: 'mysql',
+  }));
+  vi.mocked(invoke).mockResolvedValue({
+    ...online,
+    connections,
+    allowedIds: ['db-1'],
+    selectedId: 'db-1',
+  });
+  await mount();
+  expect(root.querySelector('#sqlpad-picker')).toBeNull();
+  expect(root.textContent).toContain('已选 1 / 48');
+  await togglePicker();
+  fill('search', 'DB-47');
+  await nextTick();
+  const rows = () => root.querySelectorAll<HTMLInputElement>('#sqlpad-picker input[type=checkbox]');
+  expect(rows()).toHaveLength(1);
+  rows()[0].click();
+  await nextTick();
+  fill('search', '不存在');
+  await nextTick();
+  expect(root.textContent).toContain('没有匹配的连接');
+  await togglePicker();
+  expect(root.textContent).toContain('已选 2 / 48');
+  await togglePicker();
+  expect(rows()).toHaveLength(48);
+  expect([...rows()].filter((r) => r.checked).map((r) => r.value)).toEqual(['db-1', 'db-47']);
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it('点击已授权库标签立即切换默认值，不重新登录或保存授权范围', async () => {
+  const original = { ...online, allowedIds: ['one', 'two'], selectedId: 'one' };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(original)
+    .mockResolvedValueOnce({ ...original, selectedId: 'two' });
+  await mount();
+  tag('two').click();
+  await settle();
+  expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_default_connection', { connectionId: 'two' });
+  expect(invoke).toHaveBeenCalledTimes(2);
+  expect(tag('two').getAttribute('aria-pressed')).toBe('true');
+  expect(root.querySelector('#sqlpad-confirm')).toBeNull();
 });

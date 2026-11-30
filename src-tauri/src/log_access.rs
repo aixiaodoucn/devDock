@@ -253,6 +253,24 @@ async fn while_service_active(
     .await
 }
 
+// 仅开发版 MCP 直接执行冻结计划；客户端参数不能指定或更改应用身份。
+fn deploy_requires_approval(identifier: &str) -> bool {
+    identifier != crate::app_identity::DEVELOPMENT_ID
+}
+
+#[cfg(test)]
+mod deploy_approval_tests {
+    use super::deploy_requires_approval;
+    #[test]
+    fn only_development_host_skips_desktop_approval() {
+        assert!(!deploy_requires_approval(
+            crate::app_identity::DEVELOPMENT_ID
+        ));
+        assert!(deploy_requires_approval(crate::app_identity::PRODUCTION_ID));
+        assert!(deploy_requires_approval(""));
+    }
+}
+
 async fn deploy_call(app: &AppHandle, tool: &str, args: Value) -> Result<Value> {
     use crate::scm_deploy;
     let encode = |error: serde_json::Error| format!("无法编码部署结果：{error}");
@@ -272,11 +290,12 @@ async fn deploy_call(app: &AppHandle, tool: &str, args: Value) -> Result<Value> 
             let id = field(&args, "planId")?.to_owned();
             let runtime = app.state::<scm::Runtime>();
             let session = runtime.session_binding().await?;
-            // 审批只展示服务端冻结的计划，不能用客户端传入的摘要替换真实目标。
-            let details =
-                serde_json::to_value(scm_deploy::describe_plan(app, &id)?).map_err(encode)?;
-            crate::scm_approval::approve(app, tool, &session.site, &session.account, &details)
-                .await?;
+            if deploy_requires_approval(&app.config().identifier) {
+                let details =
+                    serde_json::to_value(scm_deploy::describe_plan(app, &id)?).map_err(encode)?;
+                crate::scm_approval::approve(app, tool, &session.site, &session.account, &details)
+                    .await?;
+            }
             runtime.ensure_binding(&session).await?;
             Ok(json!({"taskId":scm_deploy::execute(app, id)?}))
         }
@@ -330,6 +349,14 @@ async fn dispatch(
         "backend_git_prepare" | "backend_git_execute" | "backend_git_state"
     ) {
         return while_service_active(lease, crate::project_git::dispatch(&app, tool, &args)).await;
+    }
+    if tool == "prod_db_list_connections" {
+        return while_service_active(lease, async {
+            let db = app.state::<crate::sqlpad::Runtime>();
+            db.restore_ready().await?;
+            db.list_allowed_connections().await
+        })
+        .await;
     }
     if matches!(tool, "prod_db_describe_table" | "prod_db_query_readonly") {
         let db = app.state::<crate::sqlpad::Runtime>();

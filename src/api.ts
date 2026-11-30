@@ -175,11 +175,14 @@ export const api = {
   sqlpadLogin(baseUrl: string, email: string, password: string, remember: boolean) {
     return native<SqlpadStatus>('sqlpad_login', { baseUrl, email, password, remember });
   },
-  sqlpadSetAutoApprove(connectionId: string, enabled: boolean) {
-    return native<SqlpadStatus>('sqlpad_set_auto_approve', { connectionId, enabled });
+  sqlpadSetAutoApprove(connectionId: string, allowedIds: string[], enabled: boolean) {
+    return native<SqlpadStatus>('sqlpad_set_auto_approve', { connectionId, allowedIds, enabled });
   },
-  sqlpadSelectConnection(connectionId: string) {
-    return native<SqlpadStatus>('sqlpad_select_connection', { connectionId });
+  sqlpadSetDefaultConnection(connectionId: string) {
+    return native<SqlpadStatus>('sqlpad_set_default_connection', { connectionId });
+  },
+  sqlpadSetConnections(allowedIds: string[], defaultId: string | null) {
+    return native<SqlpadStatus>('sqlpad_set_connections', { allowedIds, defaultId });
   },
   sqlpadLogout() {
     return native<SqlpadStatus>('sqlpad_logout');

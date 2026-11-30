@@ -37,14 +37,19 @@ struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    connection: Option<Connection>,
+    connection: Option<Connection>, // 旧版本单库格式
+    #[serde(default)]
+    allowed: Option<Vec<Connection>>,
+    #[serde(default)]
+    default_id: Option<String>,
 }
 impl Jar {
     pub(super) fn snapshot(
         &self,
         root: &Url,
         username: Option<&str>,
-        connection: Option<&Connection>,
+        allowed: Vec<Connection>,
+        default_id: Option<String>,
     ) -> Result<String> {
         let store = self.0.read().map_err(|_| WARNING)?;
         let mut cookies: Vec<_> = store.iter_unexpired().cloned().collect();
@@ -57,7 +62,9 @@ impl Jar {
         serde_json::to_string(&Saved {
             root: root.to_string(),
             username: username.map(str::to_owned),
-            connection: connection.cloned(),
+            connection: None,
+            allowed: Some(allowed),
+            default_id,
             cookies,
         })
         .map_err(|_| WARNING.into())
@@ -73,7 +80,13 @@ impl Jar {
         }
         let mut session = Session::new(root, Self(RwLock::new(store)))?;
         session.status.username = saved.username;
-        session.pending_connection = saved.connection;
+        if let Some(allowed) = saved.allowed {
+            session.pending_connections = allowed;
+            session.pending_default = saved.default_id;
+        } else if let Some(old) = saved.connection {
+            session.pending_default = Some(old.id.clone());
+            session.pending_connections.push(old);
+        }
         Ok(session)
     }
 }
@@ -114,7 +127,12 @@ mod tests {
             driver: "mysql".into(),
         };
         let saved = jar
-            .snapshot(&site, Some("user@example.invalid"), Some(&conn))
+            .snapshot(
+                &site,
+                Some("user@example.invalid"),
+                vec![conn.clone()],
+                Some(conn.id.clone()),
+            )
             .unwrap();
         let mut session = Jar::restore(&saved).unwrap();
         assert_eq!(
@@ -139,6 +157,47 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_single_grant_and_revalidates_multi_db_snapshots() {
+        let root = root_url("https://fixture.invalid").unwrap();
+        let jar = Jar::default();
+        let cookie = header::HeaderValue::from_static("session=test; Path=/; Secure");
+        jar.set_cookies(&mut [&cookie].into_iter(), &root);
+        let catalog: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| Connection {
+                id: id.into(),
+                name: id.into(),
+                driver: "mysql".into(),
+            })
+            .collect();
+        let snapshot = jar
+            .snapshot(&root, None, catalog.clone(), Some("b".into()))
+            .unwrap();
+        let mut old: Value = serde_json::from_str(&snapshot).unwrap();
+        let map = old.as_object_mut().unwrap();
+        map.remove("allowed");
+        map.remove("default_id");
+        map.insert(
+            "connection".into(),
+            serde_json::to_value(&catalog[0]).unwrap(),
+        );
+        let mut legacy = Jar::restore(&old.to_string()).unwrap();
+        assert!(legacy.status.allowed_ids.is_empty());
+        legacy.update_connections(catalog.clone()).unwrap();
+        assert_eq!(legacy.status.allowed_ids, ["a"]);
+        assert_eq!(legacy.status.selected_id.as_deref(), Some("a"));
+        let mut multi = Jar::restore(&snapshot).unwrap();
+        assert!(multi.status.allowed_ids.is_empty());
+        multi.update_connections(catalog.clone()).unwrap();
+        assert_eq!(multi.status.allowed_ids, ["a", "b"]);
+        assert_eq!(multi.status.selected_id.as_deref(), Some("b"));
+        multi.update_connections(vec![catalog[0].clone()]).unwrap();
+        assert_eq!(multi.status.allowed_ids, ["a"]);
+        assert!(multi.status.selected_id.is_none());
+        assert!(!multi.status.auto_approve);
+    }
+
+    #[test]
     fn round_trip_preserves_scope_and_excludes_expired_cookies() {
         let root = root_url("https://fixture.invalid").unwrap();
         let jar = Jar::default();
@@ -146,10 +205,10 @@ mod tests {
             header::HeaderValue::from_static("session=fixture; Path=/api; Secure; HttpOnly");
         let expired = header::HeaderValue::from_static("expired=no; Path=/; Max-Age=0");
         jar.set_cookies(&mut [&cookie, &expired].into_iter(), &root);
-        let value = jar.snapshot(&root, None, None).unwrap();
+        let value = jar.snapshot(&root, None, vec![], None).unwrap();
         assert!(!value.contains("expired=no"));
         let session = Jar::restore(&value).unwrap();
-        assert!(session.status.username.is_none() && session.pending_connection.is_none());
+        assert!(session.status.username.is_none() && session.pending_connections.is_empty());
         let (site, restored) = (session.root, session.jar);
         assert_eq!(site, root);
         assert!(restored.cookies(&site).is_none());

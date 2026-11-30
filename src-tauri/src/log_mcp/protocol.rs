@@ -4,6 +4,7 @@ pub(super) const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"
 const RESOLVE: &str = "resolve_log_target";
 const SEARCH: &str = "search_prod_logs";
 const SCAN: &str = "scan_prod_logs";
+const LIST_CONNECTIONS: &str = "prod_db_list_connections";
 const DESCRIBE: &str = "prod_db_describe_table";
 const QUERY: &str = "prod_db_query_readonly";
 
@@ -46,13 +47,13 @@ fn channel(name: &str) -> (&'static str, &'static str) {
         OPTIONS | MODULES | CREATE | UPDATE | REMOVE | DEPLOY_PREPARE | DEPLOY_EXECUTE
         | DEPLOY_STATUS | EXPORT_LOG => ("scm-project", "project"),
         GIT_PREPARE | GIT_EXECUTE | GIT_STATE => ("backend-git", "local"),
-        DESCRIBE | QUERY => ("sqlpad", "production"),
+        LIST_CONNECTIONS | DESCRIBE | QUERY => ("sqlpad", "production"),
         _ => ("scm", "production"),
     }
 }
 
 fn is_sqlpad(name: &str) -> bool {
-    matches!(name, DESCRIBE | QUERY)
+    matches!(name, LIST_CONNECTIONS | DESCRIBE | QUERY)
 }
 
 const SEARCH_FIELDS: [&str; 4] = ["moduleId", "targetId", "logId", "keyword"];
@@ -84,9 +85,11 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
                 format!("项目 SCM。使用偏好设置中登录的项目 SCM 站点。{description}")
             } else if matches!(name, GIT_PREPARE | GIT_EXECUTE | GIT_STATE) {
                 format!("后端项目 Git。仅针对显式指定的工作台项目。{description}")
+            } else if name == LIST_CONNECTIONS {
+                format!("生产环境 · SQLPad。{description}")
             } else if is_sqlpad(name) {
                 format!(
-                    "生产环境 · SQLPad。使用桌面端选择的连接，默认逐次桌面审批；桌面用户可为当前连接开启免审批。{description}"
+                    "生产环境 · SQLPad。仅使用桌面端已授权的连接，省略 connectionId 时使用默认连接。审批由桌面端控制。{description}"
                 )
             } else {
                 format!(
@@ -134,9 +137,18 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
         &["moduleId", "logId", "keyword"], scan_properties,
         "用 Dev Dock 扫描当前仓库的完整 wf 日志，按桌面设置的实例范围统计“请求超时”的行数。只返回计数，并说明有无实例未扫完。",
     );
+    let connections = entry(
+        LIST_CONNECTIONS,
+        "列出已授权数据库连接",
+        "列出已授权连接的 ID、名称及默认标记。",
+        &[],
+        json!({}),
+        "查看可查询的数据库连接及默认连接。",
+    );
     let ident = |description: &str| json!({"type":"string", "pattern":"^[A-Za-z_][A-Za-z0-9_]{0,62}$", "description":description});
     let mut db_properties =
         json!({"table":ident("单个表名，不含 schema 前缀。"), "schema":ident("可选的模式名称。")});
+    db_properties["connectionId"] = json!({"type":"string","minLength":1,"pattern":r"\S","description":"已授权连接的 ID，可从 prod_db_list_connections 获取；省略时使用默认连接。"});
     let describe = entry(
         DESCRIBE,
         "查看表结构",
@@ -267,7 +279,7 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
     let deploy_execute = entry(
         DEPLOY_EXECUTE,
         "执行测试编译部署计划",
-        "桌面用户逐次确认完整计划后才执行；超时或断线请核对状态，勿自动重试。",
+        "开发版 devDock-dev 直接执行已预检的计划，不弹桌面审批；正式版仍需桌面逐次确认。超时或断线请核对状态，勿自动重试。",
         &["planId"],
         json!({"planId":text("准备步骤返回的计划 ID。",1,FIELD_LIMIT)}),
         "执行已核对的测试部署计划。",
@@ -285,6 +297,7 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
         resolve,
         search,
         scan,
+        connections,
         describe,
         query,
         options,
@@ -517,6 +530,9 @@ pub(super) fn valid_args(name: &str, args: &Value, match_limit: usize) -> bool {
     if matches!(name, OPTIONS | MODULES | CREATE | UPDATE | REMOVE) {
         return valid_project_args(name, args);
     }
+    if name == LIST_CONNECTIONS {
+        return args.as_object().is_some_and(|map| map.is_empty());
+    }
     if is_sqlpad(name) {
         // 协议和 SQL 生成使用同一套参数白名单。
         return crate::sqlpad::valid_query_args(name, args);
@@ -570,6 +586,21 @@ impl io::Write for LimitedWriter {
         Ok(())
     }
 }
+fn public_connections(value: &Value) -> Option<Value> {
+    let connections = value["connections"]
+        .as_array()?
+        .iter()
+        .map(|item| {
+            Some(json!({
+                "id": item["id"].as_str()?,
+                "name": item["name"].as_str()?,
+                "isDefault": item["isDefault"].as_bool()?,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(json!({"connections": connections}))
+}
+
 fn encode(value: &Value) -> Option<Vec<u8>> {
     let mut writer = LimitedWriter(Vec::new());
     serde_json::to_writer(&mut writer, value).ok()?;
@@ -630,6 +661,7 @@ where
                 Some(RESOLVE) => RESOLVE,
                 Some(SEARCH) => SEARCH,
                 Some(SCAN) => SCAN,
+                Some(LIST_CONNECTIONS) => LIST_CONNECTIONS,
                 Some(DESCRIBE) => DESCRIBE,
                 Some(QUERY) => QUERY,
                 Some(OPTIONS) => OPTIONS,
@@ -646,10 +678,13 @@ where
                 Some(EXPORT_LOG) => EXPORT_LOG,
                 _ => return invalid(),
             };
-            if !valid_args(name, &params["arguments"], match_limit) {
+            let mut args = match params.get("arguments") {
+                None if name == LIST_CONNECTIONS => json!({}),
+                _ => params["arguments"].clone(),
+            };
+            if !valid_args(name, &args, match_limit) {
                 return invalid();
             }
-            let mut args = params["arguments"].clone();
             if name == SEARCH && args.get("maxLines").is_none() {
                 args["maxLines"] = json!(20.min(match_limit));
             }
@@ -665,8 +700,14 @@ where
             .await
             {
                 Ok(Ok(mut value)) => {
-                    // 标记查询通道，不从域名推断部署环境，也不改变原有结果结构。
-                    if let Some(result) = value.as_object_mut() {
+                    if name == LIST_CONNECTIONS {
+                        // 仅序列化已授权列表的公开字段，避免透传桌面连接配置。
+                        let Some(public) = public_connections(&value) else {
+                            return error(id, -32603, "Invalid connection list");
+                        };
+                        value = public;
+                    } else if let Some(result) = value.as_object_mut() {
+                        // 标记查询通道，不从域名推断部署环境。
                         let (source, environment) = channel(name);
                         result.insert("environment".into(), json!(environment));
                         result.insert("source".into(), json!(source));
@@ -826,7 +867,7 @@ pub(crate) fn sqlpad_error(message: &str) -> &'static str {
         "DB_INVALID" => "DB_INVALID：参数不符合只读查询规则",
         "DB_DRIVER" => "DB_DRIVER：当前连接的驱动不受支持",
         "DB_STALE" => "DB_STALE：会话或连接已变更，请重新确认连接",
-        "DB_NO_CONNECTION" => "DB_NO_CONNECTION：请先在桌面端选择连接",
+        "DB_NO_CONNECTION" => "DB_NO_CONNECTION：请调用 prod_db_list_connections 查看已授权连接并指定 connectionId，或在桌面端设置默认连接",
         "DB_UNKNOWN" => "DB_UNKNOWN：请求已发出但执行状态未知，请勿自动重试",
         "DB_RESPONSE_LIMIT" => "DB_RESPONSE_LIMIT：响应超出大小限制",
         "DB_INCOMPLETE" => "DB_INCOMPLETE：SQLPad 标记结果不完整，请缩小查询范围",

@@ -1222,6 +1222,8 @@ pub fn run() {
             sqlpad::sqlpad_status,
             sqlpad::sqlpad_login,
             sqlpad::sqlpad_select_connection,
+            sqlpad::sqlpad_set_connections,
+            sqlpad::sqlpad_set_default_connection,
             sqlpad::sqlpad_set_auto_approve,
             sqlpad::sqlpad_logout,
             log_scm_status,

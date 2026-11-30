@@ -163,6 +163,7 @@ export interface SqlpadStatus {
   warning: string | null;
   baseUrl: string;
   connections: { id: string; name: string; driver: string }[];
+  allowedIds: string[];
   selectedId: string | null;
   autoApprove: boolean;
 }
