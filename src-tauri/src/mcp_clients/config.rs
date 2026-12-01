@@ -125,14 +125,21 @@ struct CodexConfig {
     #[serde(default)]
     mcp_servers: Servers,
 }
-fn owned(reg: &Registration) -> Result<Option<bool>, ()> {
+enum Ownership {
+    Missing,
+    Owned,
+    Other,
+    CodexHttp,
+}
+
+fn ownership(reg: &Registration) -> Result<Ownership, ()> {
     let contents = read(&reg.config)?;
     let servers = match reg.client {
         Client::Claude => {
             let Object(config): Object<ClaudeConfig> =
                 serde_json::from_str(contents.as_deref().unwrap_or("{}")).map_err(|_| ())?;
             if config.projects.values().any(|p| p.0.servers.0.is_some()) {
-                return Ok(Some(false));
+                return Ok(Ownership::Other);
             }
             if let Some(project) = read(&reg.home.join(".mcp.json"))? {
                 if serde_json::from_str::<Object<ClaudeProject>>(&project)
@@ -142,24 +149,54 @@ fn owned(reg: &Registration) -> Result<Option<bool>, ()> {
                     .0
                     .is_some()
                 {
-                    return Ok(Some(false));
+                    return Ok(Ownership::Other);
                 }
             }
             config.servers
         }
         Client::Codex => {
-            toml::from_str::<CodexConfig>(contents.as_deref().unwrap_or(""))
-                .map_err(|_| ())?
-                .mcp_servers
+            let contents = contents.as_deref().unwrap_or("");
+            match toml::from_str::<CodexConfig>(contents) {
+                Ok(config) => config.mcp_servers,
+                Err(_) => {
+                    // HTTP 条目不是本应用管理的 stdio 配置；仅识别类型，从不读取或回显凭据。
+                    let config = toml::from_str::<toml::Table>(contents).map_err(|_| ())?;
+                    let entry = config
+                        .get("mcp_servers")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|servers| servers.get(NAME))
+                        .and_then(toml::Value::as_table)
+                        .ok_or(())?;
+                    let http = !entry.contains_key("command")
+                        && entry
+                            .get("url")
+                            .and_then(toml::Value::as_str)
+                            .and_then(|url| reqwest::Url::parse(url).ok())
+                            .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+                    return if http {
+                        Ok(Ownership::CodexHttp)
+                    } else {
+                        Err(())
+                    };
+                }
+            }
         }
     };
-    Ok(servers.0.map(|v| v.matches(reg)))
+    Ok(match servers.0 {
+        Some(server) if server.matches(reg) => Ownership::Owned,
+        Some(_) => Ownership::Other,
+        None => Ownership::Missing,
+    })
 }
 pub(super) fn inspect(reg: &Registration) -> ClientStatus {
-    match owned(reg) {
-        Ok(Some(true)) => reply("configured", "已配置当前应用的用户级 stdio 服务。"),
-        Ok(Some(false)) => reply("conflict", "同名项属于其他配置或作用域，未修改。"),
-        Ok(None) => reply("available", "客户端可用，尚未配置当前服务。"),
+    match ownership(reg) {
+        Ok(Ownership::Owned) => reply("configured", "已配置当前应用的用户级 stdio 服务。"),
+        Ok(Ownership::Other) => reply("conflict", "同名项属于其他配置或作用域，未修改。"),
+        Ok(Ownership::Missing) => reply("available", "客户端可用，尚未配置当前服务。"),
+        Ok(Ownership::CodexHttp) => reply(
+            "conflict",
+            "Codex 已有同名 HTTP 配置，DevDock 不会覆盖。若要改用 stdio，请先在 Codex 中移除旧条目，再刷新并注册。",
+        ),
         Err(()) => uncertain(),
     }
 }

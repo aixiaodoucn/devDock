@@ -48,6 +48,21 @@ fn ownership_is_exact_and_bad_files_fail_closed() {
     }
 }
 #[test]
+fn same_name_codex_http_registration_is_reported_but_never_changed() {
+    let (_dir, reg) = fixture(Client::Codex);
+    let data = format!(
+        "[mcp_servers.{NAME}]\nurl='http://127.0.0.1:12345/mcp'\n[mcp_servers.{NAME}.tools.example]\napproval_mode='always'\n"
+    );
+    fs::write(&reg.config, &data).unwrap();
+    for action in [Action::Status, Action::Connect, Action::Disconnect] {
+        let result = reg.perform(action);
+        assert_eq!(result.state, "conflict");
+        assert!(result.message.contains("同名 HTTP"));
+        assert!(!result.message.contains("12345"));
+        assert_eq!(fs::read_to_string(&reg.config).unwrap(), data);
+    }
+}
+#[test]
 fn project_or_local_registration_is_not_ours() {
     let (_dir, reg) = fixture(Client::Claude);
     fs::write(
