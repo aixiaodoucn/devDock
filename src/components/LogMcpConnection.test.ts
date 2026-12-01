@@ -12,8 +12,6 @@ vi.mock('../api', () => ({
   },
   api: {
     logMcpStatus: vi.fn(),
-    logMcpRawStatus: vi.fn(async () => false),
-    logMcpSetRaw: vi.fn(async (enabled: boolean) => enabled),
     logMcpMatchLimit: vi.fn(async () => 500),
     logMcpSetMatchLimit: vi.fn(async (limit: number) => limit),
     logMcpScanScope: vi.fn(),
@@ -32,21 +30,15 @@ const running = { enabled: true, endpoint: 'http://127.0.0.1:49152/mcp' };
 const token = 'fixture-token-only';
 const root = document.createElement('div');
 let app: ReturnType<typeof createApp>;
-const connected = ref(false);
 const revision = ref(0);
-async function refreshLogin(isConnected = connected.value) {
-  connected.value = isConnected;
+async function refreshLogin() {
   revision.value++;
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
-async function mount(isConnected = true) {
-  connected.value = isConnected;
+async function mount() {
   app = createApp({
     render: () =>
-      h('div', [
-        env.desktop && h(ScmLogOptions, { connected: connected.value, key: revision.value }),
-        h(LogMcpConnection),
-      ]),
+      h('div', [env.desktop && h(ScmLogOptions, { key: revision.value }), h(LogMcpConnection)]),
   });
   app.mount(root);
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -66,7 +58,7 @@ beforeEach(() => {
     state: client === 'claude' ? 'available' : 'configured',
     message: `${client} 状态说明`,
   }));
-  vi.mocked(api.logMcpScanScope).mockResolvedValue('first');
+  vi.mocked(api.logMcpScanScope).mockResolvedValue('all');
   vi.mocked(api.logMcpStatus).mockResolvedValue(stopped);
   vi.mocked(api.logMcpEnable).mockResolvedValue(running);
   vi.mocked(api.logMcpDisable).mockResolvedValue(stopped);
@@ -78,8 +70,7 @@ afterEach(() => {
 
 it('授权说明可见；启停使用本次地址，隐藏时从 DOM 移除令牌', async () => {
   await mount();
-  expect(root.textContent).toMatch(/所有已保存映射的后端仓库/);
-  expect(root.textContent).toMatch(/项目 SCM 登录.*主窗口逐次批准/);
+  expect(root.textContent).toContain('登录有效时自动恢复，手动停用后不再自动启动');
   await click('启用');
   expect(root.textContent).toContain(running.endpoint);
   expect(root.innerHTML).not.toContain(token);
@@ -113,7 +104,6 @@ it('独立查询和刷新服务与注册状态，按客户端注册或断开', a
   vi.mocked(api.mcpClientConnect).mockResolvedValue({ state: 'configured', message: '注册完成' });
   vi.mocked(api.mcpClientDisconnect).mockResolvedValue({ state: 'available', message: '断开完成' });
   await mount();
-  expect(root.textContent).toContain('将桥接凭据保存在本机，供 stdio 客户端读取');
   expect(root.textContent).toContain('已停用');
   expect(root.textContent).toContain('codex 状态说明');
   await click('注册 Claude Code');
@@ -164,21 +154,21 @@ it('读取匹配行数上限，仅允许保存范围内的整数并显示后端�
 });
 
 it('切换范围时等待后端确认后再勾选', async () => {
-  let confirm!: (scope: 'all') => void;
+  let confirm!: (scope: 'first') => void;
   vi.mocked(api.logMcpSetScanScope).mockReturnValueOnce(
     new Promise((resolve) => (confirm = resolve)),
   );
   await mount();
   const first = root.querySelector<HTMLInputElement>('input[value="first"]')!;
   const all = root.querySelector<HTMLInputElement>('input[value="all"]')!;
-  expect(first.checked).toBe(true);
-  all.click();
-  await nextTick();
-  expect(api.logMcpSetScanScope).toHaveBeenCalledExactlyOnceWith('all');
-  expect(root.querySelector('input:checked')).toBeNull();
-  confirm('all');
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   expect(all.checked).toBe(true);
+  first.click();
+  await nextTick();
+  expect(api.logMcpSetScanScope).toHaveBeenCalledExactlyOnceWith('first');
+  expect(root.querySelector('input:checked')).toBeNull();
+  confirm('first');
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  expect(first.checked).toBe(true);
 });
 
 it('读取或更新失败均显示未知范围，刷新后恢复实际值', async () => {
@@ -199,66 +189,11 @@ it('读取或更新失败均显示未知范围，刷新后恢复实际值', asyn
   expect(root.querySelector('[role="alert"]')).toBeNull();
 });
 
-const rawCheckbox = () =>
-  root.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="允许返回日志原文"]')!;
-
-it('未登录时提示登录，登录后可在服务停用时确认或撤销原文授权', async () => {
-  await mount(false);
-  expect(api.logMcpRawStatus).not.toHaveBeenCalled();
-  expect(root.textContent).toContain('请先登录日志 SCM');
-  expect(rawCheckbox().disabled).toBe(true);
-  await refreshLogin(true);
-  expect(rawCheckbox().disabled).toBe(false);
-  rawCheckbox().click();
-  await nextTick();
-  const confirmation = root.querySelector('dialog[open]')!;
-  expect(confirmation.textContent).toMatch(/匹配行.*模型服务.*历史记录/);
-  expect(confirmation.textContent).toMatch(/记住.*授权/);
-  expect(root.textContent).toContain('实例范围跨重启保留');
-  await click('取消');
-  expect(rawCheckbox().checked).toBe(false);
-  expect(api.logMcpSetRaw).not.toHaveBeenCalled();
-  rawCheckbox().click();
-  await nextTick();
-  await click('确认开启');
-  expect(api.logMcpSetRaw).toHaveBeenCalledWith(true);
-  expect(rawCheckbox().checked).toBe(true);
-  rawCheckbox().click();
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  expect(api.logMcpSetRaw).toHaveBeenLastCalledWith(false);
-  expect(api.logMcpEnable).not.toHaveBeenCalled();
-  expect(rawCheckbox().checked).toBe(false);
-});
-
-it('刷新登录状态恢复偏好，服务启停不重新读取，退出登录清除授权显示', async () => {
-  vi.mocked(api.logMcpStatus).mockResolvedValue(running);
-  vi.mocked(api.logMcpRawStatus).mockResolvedValue(true);
+it('日志默认允许返回原文，不显示授权开关或确认框', async () => {
   await mount();
-  expect(rawCheckbox().checked).toBe(true);
-  vi.mocked(api.logMcpSetRaw).mockRejectedValueOnce(new Error('fixture'));
-  rawCheckbox().click();
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  expect(rawCheckbox().disabled).toBe(true);
-  expect(rawCheckbox().checked).toBe(false);
-  vi.mocked(api.logMcpRawStatus).mockRejectedValueOnce(new Error('fixture'));
-  await refreshLogin();
-  expect(root.textContent).toContain('原文状态未知');
-  await refreshLogin();
-  expect(rawCheckbox().checked).toBe(true);
-  const reads = vi.mocked(api.logMcpRawStatus).mock.calls.length;
-  await click('停用');
-  expect(rawCheckbox().disabled).toBe(false);
-  expect(rawCheckbox().checked).toBe(true);
-  await click('启用');
-  expect(rawCheckbox().checked).toBe(true);
-  expect(api.logMcpSetRaw).toHaveBeenCalledTimes(1);
-  expect(api.logMcpRawStatus).toHaveBeenCalledTimes(reads);
-  await refreshLogin(false);
-  expect(rawCheckbox().disabled).toBe(true);
-  expect(rawCheckbox().checked).toBe(false);
-  vi.mocked(api.logMcpRawStatus).mockResolvedValue(false);
-  await refreshLogin(true);
-  expect(rawCheckbox().checked).toBe(false);
+  expect(root.querySelector('#log-raw-checkbox')).toBeNull();
+  expect(root.querySelector('#raw-confirm-title')).toBeNull();
+  expect(root.textContent).toContain('日志原文可能进入客户端历史记录');
 });
 
 it('浏览器预览不读取原生状态或凭据', async () => {

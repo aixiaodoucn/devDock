@@ -264,7 +264,8 @@ it('使用本次凭据独立登录，刷新发现会话失效后移除连接信�
   root.querySelector('header button')!.dispatchEvent(new Event('click'));
   await settle();
   expect(root.querySelector('.selected-connections')).toBeNull();
-  expect(root.textContent).toContain('会话已失效');
+  expect(root.textContent).toContain('未登录');
+  expect(root.textContent).not.toContain('尚未登录或会话已失效');
   expect(root.querySelector<HTMLInputElement>('[type=email]')?.value).toBe('');
   expect(root.querySelector<HTMLInputElement>('[type=password]')?.value).toBe('');
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([

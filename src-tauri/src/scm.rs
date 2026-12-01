@@ -452,8 +452,8 @@ pub async fn status(app: &AppHandle) -> Result<Status> {
 pub async fn logout(app: &AppHandle) -> Result<Status> {
     app.state::<Runtime>().logout().await
 }
-pub async fn projects(app: &AppHandle) -> Result<Vec<ScmProject>> {
-    app.state::<Runtime>().projects().await
+pub async fn projects(app: &AppHandle, project_name: Option<&str>) -> Result<Vec<ScmProject>> {
+    app.state::<Runtime>().projects(project_name).await
 }
 pub async fn project_modules(app: &AppHandle, project_id: String) -> Result<Vec<ScmModule>> {
     app.state::<Runtime>().project_modules(project_id).await
@@ -515,6 +515,33 @@ impl Runtime {
         Ok(self.finish_login(&mut state, session, remember).await)
     }
 
+    pub(crate) async fn connected_snapshot(&self) -> Option<bool> {
+        let state = self.state.try_lock().ok()?;
+        if state.session.is_none() && state.message.is_some() {
+            return None;
+        }
+        let loaded = state.loaded;
+        let mut session = state.session.clone();
+        drop(state);
+        if !loaded {
+            // 首次展开只在临时状态中恢复凭据，避免影响后续的正式登录与恢复。
+            let mut snapshot = RuntimeState::default();
+            self.restore(&mut snapshot).await.ok()?;
+            if snapshot.message.is_some() {
+                return None;
+            }
+            session = snapshot.session;
+        }
+        let Some(session) = session else {
+            return Some(false);
+        };
+        match self.page.verify(&session).await {
+            Ok(()) => Some(true),
+            Err(error) if error.starts_with("SessionExpired:") => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub async fn status(&self) -> Result<Status> {
         let mut state = self.state.lock().await;
         self.restore(&mut state).await?;
@@ -553,21 +580,21 @@ impl Runtime {
         })
     }
 
-    pub async fn projects(&self) -> Result<Vec<ScmProject>> {
+    pub async fn projects(&self, project_name: Option<&str>) -> Result<Vec<ScmProject>> {
         let mut state = self.state.lock().await;
         self.restore(&mut state).await?;
         let session = state
             .session
             .as_mut()
             .ok_or_else(|| SESSION_EXPIRED.to_string())?;
-        // 对应站点“当前负责人 / 全部”，默认无参数列表会遗漏待处理项目。
+        // 只取筛选后的首页；项目名交由 SCM 查询，不依赖页面的翻页结构。
         let result = session
             .get(
-                "/kpi/project/list",
+                LoginPage::Projects.path(),
                 &[
                     ("author", session.username.as_str()),
                     ("show", "1"),
-                    ("project_name", ""),
+                    ("project_name", project_name.unwrap_or_default().trim()),
                 ],
             )
             .await
@@ -1032,14 +1059,20 @@ mod tests {
     }
 
     #[test]
-    fn project_list_requests_all_states_for_current_account() {
+    fn project_list_requests_first_page_with_optional_name_for_current_account() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
-        for username in ["synthetic-user", "synthetic+user@example.invalid"] {
+        let username = "synthetic+user@example.invalid";
+        for project_name in [None, Some("  测试 & A+B  ")] {
+            let expected_name = project_name.unwrap_or_default().trim();
+            let expected_id = if expected_name.is_empty() {
+                "101"
+            } else {
+                "207"
+            };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-            let expected_username = username.to_owned();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -1063,18 +1096,16 @@ mod tests {
                 assert_eq!(url.path(), "/kpi/project/list");
                 let query: std::collections::HashMap<_, _> =
                     url.query_pairs().into_owned().collect();
-                let all_for_user = query.get("show").map(String::as_str) == Some("1")
-                    && query.get("author").map(String::as_str) == Some(expected_username.as_str())
-                    && query.get("project_name").map(String::as_str) == Some("");
-                // 模拟真实站点：省略筛选只返回两个测试环境，当前账号+全部返回七项。
-                let start = if all_for_user { 0 } else { 5 };
-                let rows = (start..7).map(|index| {
-                    let state = if index < 5 { "待处理" } else { "测试环境" };
-                    format!("<tr><td>{}</td><td>Synthetic project {index}</td><td>{state}</td></tr>", 101 + index)
-                }).collect::<String>();
-                let html = format!("<table><tr><th>项目ID</th><th>项目名称</th><th>项目状态</th></tr>{rows}</table>");
+                assert_eq!(query.len(), 3);
+                assert_eq!(query.get("show").map(String::as_str), Some("1"));
+                assert_eq!(query.get("author").map(String::as_str), Some(username));
+                assert_eq!(
+                    query.get("project_name").map(String::as_str),
+                    Some(expected_name)
+                );
+                // 默认列表与搜索结果均带有翻页链接，客户端应只消费本次响应。
+                let html = format!("<table><tr><th>项目ID</th><th>项目名称</th><th>项目状态</th></tr><tr><td>{expected_id}</td><td>项目</td><td>待处理</td></tr></table><a href='?page=2'>下一页</a>");
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).unwrap();
-                query
             });
             // 测试会话仅连接 loopback；公开登录入口仍要求 HTTPS。
             let mut session = new_session(LoginPage::Projects, base, username.into()).unwrap();
@@ -1093,18 +1124,11 @@ mod tests {
                 }),
                 credentials: store.clone(),
             };
-            let projects = tauri::async_runtime::block_on(runtime.projects()).unwrap();
-            let query = server.join().unwrap();
-            assert_eq!(projects.len(), 7);
-            assert_eq!(
-                projects
-                    .iter()
-                    .filter(|project| project.status.as_deref() == Some("待处理"))
-                    .count(),
-                5
-            );
-            assert_eq!(query.get("author").map(String::as_str), Some(username));
-            assert_eq!(query.get("show").map(String::as_str), Some("1"));
+            let result = tauri::async_runtime::block_on(runtime.projects(project_name));
+            server.join().unwrap();
+            let projects = result.unwrap();
+            assert_eq!(projects.len(), 1);
+            assert_eq!(projects[0].id, expected_id);
             assert_eq!(store.counts(), (0, 0, 0));
         }
     }
@@ -1611,6 +1635,32 @@ mod tests {
             "release/example/deep-token_12.3"
         );
         assert!(parse_modules("<div>unexpected</div>", &repos).is_err());
+    }
+
+    #[test]
+    fn quick_panel_checks_unloaded_credentials_without_mutating_runtime() {
+        tauri::async_runtime::block_on(async {
+            for fail in [false, true] {
+                let store = Arc::new(FakeCredentialStore {
+                    fail,
+                    ..Default::default()
+                });
+                let runtime = Runtime {
+                    page: LoginPage::Projects,
+                    state: Mutex::new(RuntimeState::default()),
+                    credentials: store.clone(),
+                };
+                assert_eq!(runtime.connected_snapshot().await, (!fail).then_some(false));
+                let state = runtime.state.lock().await;
+                assert!(!state.loaded);
+                assert_eq!(runtime.connected_snapshot().await, None);
+                assert_eq!(store.counts(), (1, 0, 0));
+                drop(state);
+                runtime.status().await.unwrap();
+                assert_eq!(runtime.connected_snapshot().await, (!fail).then_some(false));
+                assert_eq!(store.counts(), (2, 0, 0));
+            }
+        });
     }
 
     #[test]

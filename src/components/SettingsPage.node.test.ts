@@ -28,7 +28,6 @@ vi.mock('../api', () => ({
     logScmLogout: vi.fn(),
     mcpToolCatalog: vi.fn().mockResolvedValue([]),
     logMcpScanScope: vi.fn().mockResolvedValue('first'),
-    logMcpRawStatus: vi.fn().mockResolvedValue(false),
     logMcpStatus: vi.fn(),
     logMcpToken: vi.fn(),
     mcpClientStatus: vi.fn(),
@@ -705,9 +704,6 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
     expect(api.logMcpToken).not.toHaveBeenCalled();
     const login = panel.root.querySelector<HTMLElement>('[aria-label="日志 SCM 登录"]')!;
     expect(login).toBeTruthy();
-    const rawCheckbox = () => login.querySelector<HTMLInputElement>('#log-raw-checkbox')!;
-    expect(rawCheckbox().disabled).toBe(true);
-    expect(api.logMcpRawStatus).not.toHaveBeenCalled();
     const cards = panel.root.querySelectorAll('#mcp-connections-panel section[aria-label]');
     expect([...cards].map((card) => card.getAttribute('aria-label'))).toEqual([
       '项目 SCM 登录',
@@ -716,9 +712,8 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
       '本机 MCP 服务',
     ]);
     expect(login.querySelector('input[value="all"]')).toBeTruthy();
-    expect(
-      login.querySelector('input[type="checkbox"][aria-label="允许返回日志原文"]'),
-    ).toBeTruthy();
+    expect(login.querySelector('input[type="checkbox"][aria-label="允许返回日志原文"]')).toBeNull();
+    expect(panel.root.textContent).not.toContain('尚未登录或会话已失效');
     expect(panel.root.querySelector('[aria-label="本机 MCP 服务"] .query-options')).toBeNull();
     expect(panel.root.querySelector('[aria-label="生产 SQLPad 数据库"] form')).toBeTruthy();
     expect(api.sqlpadStatus).toHaveBeenCalledOnce();
@@ -731,7 +726,7 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
       const tokenButton = Array.from(panel.root.querySelectorAll('button')).find(
         (b) => b.textContent?.trim() === '显示令牌',
       );
-      // 换账号会重挂连接面板；等本机服务和原文授权状态均加载完再操作。
+      // 换账号会重挂连接面板；等本机服务状态加载完再操作。
       await vi.waitFor(() => expect(tokenButton?.disabled).toBe(false));
       tokenButton!.click();
       await flush();
@@ -746,8 +741,6 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
       await flush();
       expect(panel.root.textContent).not.toContain('fixture-session-token');
       expect(api.logMcpStatus).toHaveBeenCalledOnce();
-      expect(rawCheckbox().disabled).toBe(action === 'logout');
-      expect(api.logMcpRawStatus).toHaveBeenCalledOnce();
     }
     expect(api.logScmLogin).toHaveBeenCalledExactlyOnceWith(
       'https://example.invalid',

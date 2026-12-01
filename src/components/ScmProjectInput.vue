@@ -8,21 +8,57 @@ const props = defineProps<{
   label: string;
   id: string;
   disabled?: boolean;
+  searchProjects?: (name: string) => Promise<ScmProject[]>;
 }>();
-const emit = defineEmits<{ 'update:modelValue': [value: string] }>();
+const emit = defineEmits<{
+  'update:modelValue': [value: string];
+  selected: [project: ScmProject];
+  searchError: [reason: unknown];
+}>();
 const root = ref<HTMLLabelElement>();
 const list = ref<HTMLElement>();
 const open = ref(false);
 const query = ref('');
 const activeIndex = ref(-1);
 const listId = computed(() => `${props.id}-listbox`);
+// 项目名称仅用于回显，手动输入和模块加载始终使用原始 ID 或 URL。
+const selectedProject = computed(() =>
+  props.projects.find((project) => project.id === props.modelValue),
+);
+const remoteProjects = ref<ScmProject[]>([]);
+const searching = ref(false);
+watch([query, open, () => props.searchProjects], ([text, expanded, search], _, onCleanup) => {
+  remoteProjects.value = [];
+  searching.value = false;
+  const name = text.trim();
+  if (!expanded || !search || !name || /^https?:\/\//i.test(name)) return;
+  // 两个输入框独立查询；换词、关闭或卸载后，不再接收旧请求的结果。
+  let active = true;
+  searching.value = true;
+  const timer = setTimeout(async () => {
+    try {
+      const rows = await search(name);
+      if (active) remoteProjects.value = rows;
+    } catch (reason) {
+      if (active) emit('searchError', reason);
+    } finally {
+      if (active) searching.value = false;
+    }
+  }, 300);
+  onCleanup(() => {
+    active = false;
+    clearTimeout(timer);
+  });
+});
 const filteredProjects = computed(() => {
   const search = query.value.trim().toLocaleLowerCase();
-  return props.projects.filter(
+  const local = props.projects.filter(
     (project) =>
       project.id.toLocaleLowerCase().includes(search) ||
       project.name.toLocaleLowerCase().includes(search),
   );
+  const ids = new Set(local.map((project) => project.id));
+  return [...local, ...remoteProjects.value.filter((project) => !ids.has(project.id))];
 });
 const activeId = computed(() =>
   open.value && filteredProjects.value[activeIndex.value]
@@ -51,6 +87,7 @@ function onInput(event: Event) {
 }
 function select(project: ScmProject) {
   if (props.disabled) return;
+  emit('selected', project);
   emit('update:modelValue', project.id);
   close();
 }
@@ -118,13 +155,18 @@ onBeforeUnmount(() => {
 
 <template>
   <label ref="root" class="scm-project-input" :for="id">
-    <span>{{ label }}</span>
+    <span class="scm-project-label">
+      {{ label }}
+      <strong v-if="selectedProject?.name" class="scm-project-name" :title="selectedProject.name">
+        {{ selectedProject.name }}
+      </strong>
+    </span>
     <input
       :id="id"
       data-scm-project-input
       :value="modelValue"
       :disabled="disabled"
-      placeholder="项目 ID 或完整 URL"
+      placeholder="按项目名搜索，或输入 ID / 完整 URL"
       role="combobox"
       autocomplete="off"
       aria-autocomplete="list"
@@ -133,7 +175,7 @@ onBeforeUnmount(() => {
       :aria-controls="listId"
       :aria-activedescendant="activeId"
       @focus="showAll"
-      @click="showAll"
+      @click="!open && showAll()"
       @input="onInput"
       @keydown="onKeydown"
     />
@@ -162,7 +204,8 @@ onBeforeUnmount(() => {
         <span class="scm-project-id">{{ project.id }}</span>
         <span class="scm-project-name">{{ project.name }}</span>
       </div>
-      <div v-if="!filteredProjects.length" class="scm-project-empty" role="status">
+      <div v-if="searching" class="scm-project-empty" role="status">正在查询 SCM 项目…</div>
+      <div v-else-if="!filteredProjects.length" class="scm-project-empty" role="status">
         无匹配项目，仍可手动输入项目 ID 或完整 URL
       </div>
     </div>
@@ -177,6 +220,13 @@ onBeforeUnmount(() => {
   min-width: 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+.scm-project-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
 }
 .scm-project-input input {
   width: 100%;

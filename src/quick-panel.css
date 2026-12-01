@@ -80,8 +80,7 @@ html[data-view='quick'] #app {
   padding: 8px 0;
   box-shadow: none;
 }
-.quick-search kbd,
-.quick-footer kbd {
+.quick-search kbd {
   font-family: var(--mono);
   font-size: 8px;
   color: var(--text-faint);
@@ -313,16 +312,41 @@ html[data-view='quick'] #app {
   font-size: 9px;
   flex-shrink: 0;
 }
-.quick-footer-note {
+.quick-footer-services,
+.quick-services,
+.quick-service-dot {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 8px;
 }
-.quick-footer-note > span:first-child {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+.quick-footer-services {
+  justify-content: space-between;
+  gap: 8px;
+}
+.quick-services {
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+.quick-service-dot {
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.quick-service-dot::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+.quick-service-dot.online::before {
+  background: var(--success-text);
+}
+.quick-service-dot.offline::before {
+  background: var(--danger);
+}
+.quick-mcp-toggle {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 10px;
 }

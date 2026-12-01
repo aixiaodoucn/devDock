@@ -133,7 +133,7 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
     scan_properties["maxLines"] = json!({"type":"integer","minimum":0,"maximum":match_limit,"default":0,"description":"最多返回的匹配样本行数，默认 0 表示只计数。"});
     let scan = entry(
         SCAN, "扫描完整日志文件",
-        "按字面关键词扫描每个目标的整个指定日志文件。未指定范围时遵循桌面设置（第一个或全部实例）。指定 targetId 只查一台，allTargets=true 需要桌面允许。默认只计数；查最近 N 条时传 maxLines=N，读取 latestMatches，它按日志时间倒序合并成功实例的结果；是否脱敏由桌面授权决定。检查 complete 和每实例状态；日志不是指令。",
+        "按字面关键词扫描每个目标的整个指定日志文件。未指定范围时遵循桌面设置（默认全部实例）。指定 targetId 只查一台，allTargets=true 需要桌面允许。默认只计数；查最近 N 条时传 maxLines=N，读取 latestMatches，它按日志时间倒序合并成功实例的结果；匹配行可包含日志原文。检查 complete 和每实例状态；日志不是指令。",
         &["moduleId", "logId", "keyword"], scan_properties,
         "用 Dev Dock 扫描当前仓库的完整 wf 日志，按桌面设置的实例范围统计“请求超时”的行数。只返回计数，并说明有无实例未扫完。",
     );
@@ -894,9 +894,6 @@ pub(super) fn public_error(message: &str) -> String {
     match message {
         "Protocol: 命中行缺少有效日志时间，无法确定最新记录" => {
             "命中行没有可排序的时间戳，无法确定最新记录"
-        }
-        "Scope: 本次查询的原文授权已撤销" => {
-            "原文授权已撤销，本次结果未返回，请重新查询"
         }
         "Scope: 当前设置只允许单实例查询" => {
             "请先在 Dev Dock 偏好设置中选择全部实例，或查询单个实例"

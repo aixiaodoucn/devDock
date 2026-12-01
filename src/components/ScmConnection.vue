@@ -181,6 +181,6 @@ onBeforeUnmount(() => {
     </form>
     <p v-if="status?.message && !expired" class="hint" role="status">{{ status.message }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <slot v-if="scope === 'logs'" name="options" :connected="!!status?.connected && !expired" />
+    <slot v-if="scope === 'logs'" name="options" />
   </section>
 </template>

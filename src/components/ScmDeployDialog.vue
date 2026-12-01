@@ -261,54 +261,177 @@ onBeforeUnmount(() => {
         <small>测试 SCM 项目 {{ projectId }}</small>
         <h2 id="scm-deploy-title">编译部署</h2>
       </div>
-      <button class="button small" :disabled="busy" @click="emit('close')">关闭</button>
     </header>
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <p v-if="message" role="status">{{ message }}</p>
-    <div v-if="fallback">
-      <p>请先审阅日志和提示，确认后自行粘贴到 Claude Code。不会自动发送。</p>
-      <textarea readonly aria-label="分析文字" :value="fallback" /><button
-        class="button small"
-        @click="copyText(fallback)"
-      >
-        复制分析文字
-      </button>
-    </div>
-    <template v-if="taskId"
-      ><p>任务 {{ taskId }} · {{ task ? label(task.status) : '读取中' }}</p>
-      <section v-for="item in task?.items" :key="item.moduleName" class="job">
-        <strong>{{ item.moduleName }}</strong> · {{ label(item.stage || item.action) }} ·
-        {{ label(item.status) }}
-        <p v-if="item.message">{{ item.message }}</p>
-        <template v-if="!item.startFailed && ['failed', 'unverified'].includes(item.status)"
-          ><div v-if="item.logUrl" class="log">
-            <code>{{ item.logUrl }}</code
-            ><button
+    <div class="deploy-content">
+      <p v-if="error" class="error" role="alert">{{ error }}</p>
+      <p v-if="message" role="status">{{ message }}</p>
+      <div v-if="fallback">
+        <p>请先审阅日志和提示，确认后自行粘贴到 Claude Code。不会自动发送。</p>
+        <textarea readonly aria-label="分析文字" :value="fallback" /><button
+          class="button small"
+          @click="copyText(fallback)"
+        >
+          复制分析文字
+        </button>
+      </div>
+      <template v-if="taskId"
+        ><p>任务 {{ taskId }} · {{ task ? label(task.status) : '读取中' }}</p>
+        <section v-for="item in task?.items" :key="item.moduleName" class="job">
+          <strong>{{ item.moduleName }}</strong> · {{ label(item.stage || item.action) }} ·
+          {{ label(item.status) }}
+          <p v-if="item.message">{{ item.message }}</p>
+          <template v-if="!item.startFailed && ['failed', 'unverified'].includes(item.status)"
+            ><div v-if="item.logUrl" class="log">
+              <code>{{ item.logUrl }}</code
+              ><button
+                class="button small"
+                :disabled="busy"
+                @click="
+                  run(async () => {
+                    await invoke('scm_deploy_open_log', argsFor(item));
+                  })
+                "
+              >
+                打开日志</button
+              ><button class="button small" @click="copyText(item.logUrl)">复制地址</button>
+            </div>
+            <p v-else>没有可直接打开的 SCM 日志地址。</p>
+            <button class="button small" :disabled="busy" @click="analyze(item)">
+              导出并复制分析提示
+            </button></template
+          >
+          <div v-if="item.status === 'unverified'" class="controls">
+            <button class="button small" :disabled="busy" @click="confirmItem(item, true)">
+              核实 Maven 发布成功，继续</button
+            ><button class="button small" :disabled="busy" @click="confirmItem(item, false)">
+              确认失败
+            </button>
+          </div>
+        </section>
+      </template>
+      <template v-else>
+        <template v-if="!planId">
+          <div class="scope-controls">
+            <div class="scope-summary" aria-live="polite">
+              <strong>候选范围</strong>
+              <span>{{
+                developmentId && !showAll
+                  ? `开发 SCM ${developmentId} 涉及的模块`
+                  : `测试 SCM ${projectId} 的全部模块`
+              }}</span>
+            </div>
+            <label v-if="developmentId"
+              ><input type="checkbox" v-model="showAll" />显示全部测试模块</label
+            >
+            <button
+              v-if="latestId"
               class="button small"
               :disabled="busy"
               @click="
-                run(async () => {
-                  await invoke('scm_deploy_open_log', argsFor(item));
-                })
+                taskId = latestId;
+                refreshTask();
               "
             >
-              打开日志</button
-            ><button class="button small" @click="copyText(item.logUrl)">复制地址</button>
+              查看最近任务
+            </button>
           </div>
-          <p v-else>没有可直接打开的 SCM 日志地址。</p>
-          <button class="button small" :disabled="busy" @click="analyze(item)">
-            导出并复制分析提示
-          </button></template
+          <label
+            >选择模块 <input v-model="search" type="search" placeholder="搜索当前范围的模块"
+          /></label>
+          <div class="module-list">
+            <label
+              v-for="m in filtered"
+              :key="m.gitId"
+              :class="{ checked: selected.has(m.moduleName) }"
+              ><input
+                type="checkbox"
+                :checked="selected.has(m.moduleName)"
+                :disabled="busy || !actions(m).length"
+                @change="toggle(m)"
+              /><span>{{ m.moduleName }}</span>
+              <small :title="m.branch">{{ m.branch }}</small></label
+            >
+            <p v-if="!filtered.length">{{ busy ? '正在加载…' : '无匹配模块' }}</p>
+          </div></template
         >
-        <div v-if="item.status === 'unverified'" class="controls">
-          <button class="button small" :disabled="busy" @click="confirmItem(item, true)">
-            核实 Maven 发布成功，继续</button
-          ><button class="button small" :disabled="busy" @click="confirmItem(item, false)">
-            确认失败
-          </button>
-        </div>
-      </section>
-      <footer>
+        <h3>{{ planId ? '确认执行计划' : '安排执行批次' }}</h3>
+        <small>批次顺序执行，同批并行；失败后停止后续批次。</small>
+        <section v-for="(batch, index) in batches" :key="batch[0].moduleName" class="job">
+          <div class="controls">
+            <strong>第 {{ index + 1 }} 批</strong
+            ><template v-if="!planId"
+              ><button
+                class="button small"
+                :disabled="
+                  busy || !index || batches[index - 1].length + batch.length > MAX_BATCH_SIZE
+                "
+                @click="join(index)"
+              >
+                与上一批并行
+              </button></template
+            >
+          </div>
+          <div v-for="(step, row) in batch" :key="step.moduleName" class="step">
+            <div class="step-main">
+              <strong>{{ step.moduleName }}</strong>
+              <small class="step-ip">{{ byName.get(step.moduleName)?.environment }}</small
+              ><span v-if="planId">{{ label(step.action) }}</span
+              ><select
+                v-else
+                v-model="step.action"
+                :disabled="busy"
+                :aria-label="`${step.moduleName} 动作`"
+              >
+                <option v-for="a in actions(byName.get(step.moduleName))" :key="a" :value="a">
+                  {{ label(a) }}
+                </option></select
+              ><button
+                v-if="!planId"
+                class="button small"
+                :disabled="busy || batch.length === 1"
+                @click="split(index, row)"
+              >
+                {{ batch.length === 1 ? '已单独成批' : '单独成批' }}
+              </button>
+              <template v-if="!planId">
+                <button
+                  v-for="offset in [-1, 1] as const"
+                  :key="offset"
+                  class="button small order-icon"
+                  :aria-label="`${offset < 0 ? '上移' : '下移'} ${step.moduleName}`"
+                  :title="
+                    offset < 0
+                      ? row === 0
+                        ? '移入上一批'
+                        : '在本批上移'
+                      : row === batch.length - 1
+                        ? '移入下一批'
+                        : '在本批下移'
+                  "
+                  :disabled="busy || !destination(index, row, offset)"
+                  @click="moveModule(index, row, offset)"
+                >
+                  <component :is="offset < 0 ? ArrowUp : ArrowDown" :size="14" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  class="button small order-icon"
+                  :disabled="busy"
+                  :aria-label="`从本次计划移除 ${step.moduleName}`"
+                  title="从本次计划移除"
+                  @click="removeModule(step.moduleName)"
+                >
+                  <Trash2 :size="14" aria-hidden="true" />
+                </button>
+              </template>
+            </div>
+            <small class="step-branch">测试分支：{{ byName.get(step.moduleName)?.branch }}</small>
+          </div>
+        </section>
+      </template>
+    </div>
+    <footer>
+      <template v-if="taskId">
         <button class="button" :disabled="busy" @click="refreshTask">刷新状态</button
         ><button
           v-if="task && ['success', 'failed'].includes(task.status)"
@@ -318,127 +441,8 @@ onBeforeUnmount(() => {
         >
           新建计划
         </button>
-      </footer>
-    </template>
-    <template v-else>
-      <template v-if="!planId">
-        <div class="scope-controls">
-          <div class="scope-summary" aria-live="polite">
-            <strong>候选范围</strong>
-            <span>{{
-              developmentId && !showAll
-                ? `开发 SCM ${developmentId} 涉及的模块`
-                : `测试 SCM ${projectId} 的全部模块`
-            }}</span>
-          </div>
-          <label v-if="developmentId"
-            ><input type="checkbox" v-model="showAll" />显示全部测试模块</label
-          >
-          <button
-            v-if="latestId"
-            class="button small"
-            :disabled="busy"
-            @click="
-              taskId = latestId;
-              refreshTask();
-            "
-          >
-            查看最近任务
-          </button>
-        </div>
-        <label
-          >选择模块 <input v-model="search" type="search" placeholder="搜索当前范围的模块"
-        /></label>
-        <div class="module-list">
-          <label
-            v-for="m in filtered"
-            :key="m.gitId"
-            :class="{ checked: selected.has(m.moduleName) }"
-            ><input
-              type="checkbox"
-              :checked="selected.has(m.moduleName)"
-              :disabled="busy || !actions(m).length"
-              @change="toggle(m)"
-            /><span>{{ m.moduleName }}</span> <small :title="m.branch">{{ m.branch }}</small></label
-          >
-          <p v-if="!filtered.length">{{ busy ? '正在加载…' : '无匹配模块' }}</p>
-        </div></template
-      >
-      <h3>{{ planId ? '确认执行计划' : '安排执行批次' }}</h3>
-      <small>批次顺序执行，同批并行；失败后停止后续批次。</small>
-      <section v-for="(batch, index) in batches" :key="batch[0].moduleName" class="job">
-        <div class="controls">
-          <strong>第 {{ index + 1 }} 批</strong
-          ><template v-if="!planId"
-            ><button
-              class="button small"
-              :disabled="
-                busy || !index || batches[index - 1].length + batch.length > MAX_BATCH_SIZE
-              "
-              @click="join(index)"
-            >
-              与上一批并行
-            </button></template
-          >
-        </div>
-        <div v-for="(step, row) in batch" :key="step.moduleName" class="step">
-          <div class="step-main">
-            <strong>{{ step.moduleName }}</strong>
-            <small class="step-ip">{{ byName.get(step.moduleName)?.environment }}</small
-            ><span v-if="planId">{{ label(step.action) }}</span
-            ><select
-              v-else
-              v-model="step.action"
-              :disabled="busy"
-              :aria-label="`${step.moduleName} 动作`"
-            >
-              <option v-for="a in actions(byName.get(step.moduleName))" :key="a" :value="a">
-                {{ label(a) }}
-              </option></select
-            ><button
-              v-if="!planId"
-              class="button small"
-              :disabled="busy || batch.length === 1"
-              @click="split(index, row)"
-            >
-              {{ batch.length === 1 ? '已单独成批' : '单独成批' }}
-            </button>
-            <template v-if="!planId">
-              <button
-                v-for="offset in [-1, 1] as const"
-                :key="offset"
-                class="button small order-icon"
-                :aria-label="`${offset < 0 ? '上移' : '下移'} ${step.moduleName}`"
-                :title="
-                  offset < 0
-                    ? row === 0
-                      ? '移入上一批'
-                      : '在本批上移'
-                    : row === batch.length - 1
-                      ? '移入下一批'
-                      : '在本批下移'
-                "
-                :disabled="busy || !destination(index, row, offset)"
-                @click="moveModule(index, row, offset)"
-              >
-                <component :is="offset < 0 ? ArrowUp : ArrowDown" :size="14" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                class="button small order-icon"
-                :disabled="busy"
-                :aria-label="`从本次计划移除 ${step.moduleName}`"
-                title="从本次计划移除"
-                @click="removeModule(step.moduleName)"
-              >
-                <Trash2 :size="14" aria-hidden="true" />
-              </button>
-            </template>
-          </div>
-          <small class="step-branch">测试分支：{{ byName.get(step.moduleName)?.branch }}</small>
-        </div>
-      </section>
-      <footer>
+      </template>
+      <template v-else>
         <template v-if="planId"
           ><button class="button" :disabled="busy" @click="planId = ''">返回调整</button
           ><button class="button primary" :disabled="busy" @click="start">
@@ -447,21 +451,30 @@ onBeforeUnmount(() => {
         ><button v-else class="button primary" :disabled="busy || !batches.length" @click="prepare">
           下一步：核对部署计划
         </button>
-      </footer>
-    </template>
+      </template>
+      <button class="button small" :disabled="busy" @click="emit('close')">关闭</button>
+    </footer>
   </dialog>
 </template>
 <style scoped>
 .deploy-dialog {
   width: min(760px, 92vw);
   max-height: 88vh;
-  overflow: auto;
+  overflow: hidden;
   margin: auto;
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: 12px;
   color: var(--ink);
   background: var(--paper);
+}
+.deploy-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.deploy-content {
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 .deploy-dialog::backdrop {
   background: #0006;
@@ -481,7 +494,8 @@ onBeforeUnmount(() => {
 }
 .deploy-dialog footer {
   justify-content: flex-end;
-  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 .module-list {
   max-height: 180px;

@@ -25,21 +25,13 @@ const listenerLabels = {
   unknown: '本机监听状态未知',
 };
 const scanScope = ref('读取中');
-const rawPolicy = ref('读取中');
 async function readPolicy() {
-  const [scope, raw] = await Promise.allSettled([api.logMcpScanScope(), api.logMcpRawStatus()]);
-  scanScope.value =
-    scope.status === 'fulfilled' && (scope.value === 'first' || scope.value === 'all')
-      ? scope.value === 'all'
-        ? '全部实例'
-        : '第一个实例'
-      : '未知';
-  rawPolicy.value =
-    raw.status === 'fulfilled' && typeof raw.value === 'boolean'
-      ? raw.value
-        ? '已开启'
-        : '未开启'
-      : '未知';
+  try {
+    const scope = await api.logMcpScanScope();
+    scanScope.value = scope === 'all' ? '全部实例' : scope === 'first' ? '第一个实例' : '未知';
+  } catch {
+    scanScope.value = '未知';
+  }
 }
 const feedback = ref({ tool: '', message: '' });
 const groups = computed(() => {
@@ -130,7 +122,7 @@ onMounted(() => {
         <div class="detail">
           <p>{{ tool.description }}</p>
           <p v-if="source === 'scm'">
-            当前日志策略：全文件扫描默认范围 · {{ scanScope }}；返回日志原文 · {{ rawPolicy }}。
+            当前日志策略：全文件扫描默认范围 · {{ scanScope }}；默认允许返回日志原文。
           </p>
           <p v-else-if="source === 'scm-project'">
             使用「项目 SCM 登录」账号；创建、修改项目和解除模块关联需在主窗口逐次批准。

@@ -12,61 +12,21 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct Runtime(pub Mutex<Access>, std::sync::OnceLock<Result<()>>);
 
+impl Runtime {
+    pub(crate) fn enabled_snapshot(&self) -> Option<bool> {
+        Some(self.0.try_lock().ok()?.server.is_some())
+    }
+}
+
 #[derive(Default)]
 pub struct Access {
     scan_all: bool,
-    // 仅保存在当前服务内存。每次重新授权使用不同的标记，旧查询不能继承新授权。
-    raw_grant: Option<std::sync::Arc<()>>,
-    active_subject: Option<String>,
     server: Option<log_mcp::LogMcpServer>,
     service_lease: Option<tokio::sync::watch::Sender<()>>,
     cleanup_pending: bool,
     exiting: bool,
 }
 impl Access {
-    fn set_raw(&mut self, enabled: bool) -> Result<bool> {
-        if enabled {
-            if self.server.is_none() || self.exiting {
-                return Err("请先启用日志 MCP 服务".into());
-            }
-            self.raw_grant.get_or_insert_with(Default::default);
-        } else {
-            self.raw_grant = None;
-        }
-        Ok(enabled)
-    }
-
-    fn save_raw_preference(&mut self, dir: &Path, subject: &str, enabled: bool) -> Result<bool> {
-        // 先撤销内存授权，即使偏好保存失败，已在途的原文查询也不能继续交付。
-        if !enabled {
-            self.set_raw(false)?;
-        }
-        let mut prefs = Preferences::load(dir)?;
-        if enabled {
-            prefs.raw_subject = Some(subject.to_owned());
-        } else if prefs.raw_subject.as_deref() == Some(subject) {
-            prefs.raw_subject = None;
-        }
-        prefs.save(dir)?;
-        // 保存偏好不启动服务；只有运行中的同身份日志服务可以取得实时授权。
-        if enabled && self.active_subject.as_deref() == Some(subject) && self.server.is_some() {
-            self.set_raw(true)?;
-        }
-        Ok(enabled)
-    }
-
-    fn check_grant(&self, original: Option<&std::sync::Arc<()>>) -> Result<()> {
-        if original.is_some_and(|grant| {
-            !self
-                .raw_grant
-                .as_ref()
-                .is_some_and(|current| std::sync::Arc::ptr_eq(current, grant))
-        }) {
-            return Err("Scope: 本次查询的原文授权已撤销".into());
-        }
-        Ok(())
-    }
-
     fn publish(&mut self, server: log_mcp::LogMcpServer, store: &impl Store) -> Result<()> {
         // 写入失败时不发布监听句柄；即使凭据系统部分写入，旧记录也无法通过探测。
         self.cleanup_pending = true;
@@ -79,8 +39,6 @@ impl Access {
         Ok(())
     }
     async fn stop(&mut self, store: &impl Store) -> Result<()> {
-        self.raw_grant = None;
-        self.active_subject = None;
         self.service_lease.take();
         if let Some(server) = self.server.take() {
             server.shutdown().await;
@@ -366,7 +324,12 @@ async fn dispatch(
         }
         return crate::sqlpad::history::execute_recorded(&app, tool, prepared, None).await;
     }
-    let cfg = tasks::load(&app).map_err(|_| "无法读取工作台映射".to_owned())?;
+    // 日志默认可返回原文；停用服务或切换日志账号时，在途查询也必须失效。
+    while_service_active(lease, dispatch_logs(&app, tool, &args)).await
+}
+
+async fn dispatch_logs(app: &AppHandle, tool: &str, args: &Value) -> Result<Value> {
+    let cfg = tasks::load(app).map_err(|_| "无法读取工作台映射".to_owned())?;
     let repos = cfg
         .projects
         .iter()
@@ -376,7 +339,7 @@ async fn dispatch(
     let scm = app.state::<scm::LogRuntime>();
     match tool {
         "resolve_log_target" => {
-            let path = Path::new(field(&args, "repositoryPath")?);
+            let path = Path::new(field(args, "repositoryPath")?);
             if !path.is_absolute() {
                 return Err("请提供工作台中已配置的仓库绝对路径".into());
             }
@@ -411,11 +374,8 @@ async fn dispatch(
         }
         "search_prod_logs" | "scan_prod_logs" => {
             let runtime = app.state::<Runtime>();
-            let (scope, grant) = {
-                let access = runtime.0.lock().await;
-                (access.scan_all, access.raw_grant.clone())
-            };
-            let module = field(&args, "moduleId")?;
+            let scope = runtime.0.lock().await.scan_all;
+            let module = field(args, "moduleId")?;
             // 直接调用 search 也必须重新检查当前映射；删除配置后不能继续查询。
             let names = repos
                 .map(|r| r.scm_module_name.trim())
@@ -425,37 +385,35 @@ async fn dispatch(
                 return Err("模块不在当前已保存的后端仓库映射内".into());
             }
             if tool == "scan_prod_logs" {
-                let targets = scan_targets(scope, &args)?;
+                let targets = scan_targets(scope, args)?;
                 let result = scm
                     .scan_prodlog(
                         module.into(),
                         targets,
-                        field(&args, "logId")?.into(),
-                        field(&args, "keyword")?.into(),
+                        field(args, "logId")?.into(),
+                        field(args, "keyword")?.into(),
                         args.get("maxLines").and_then(Value::as_u64).unwrap_or(0) as usize,
                         args.get("archiveHour")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        grant.is_some(),
+                        true,
                     )
                     .await?;
-                runtime.0.lock().await.check_grant(grant.as_ref())?;
                 return serde_json::to_value(result).map_err(|_| "无法编码查询结果".into());
             }
             let result = scm
                 .search_prodlog(
                     module.into(),
-                    field(&args, "targetId")?.into(),
-                    field(&args, "logId")?.into(),
-                    field(&args, "keyword")?.into(),
+                    field(args, "targetId")?.into(),
+                    field(args, "logId")?.into(),
+                    field(args, "keyword")?.into(),
                     args.get("maxLines").and_then(Value::as_u64).unwrap_or(20) as usize,
                     args.get("archiveHour")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    grant.is_some(),
+                    true,
                 )
                 .await?;
-            runtime.0.lock().await.check_grant(grant.as_ref())?;
             serde_json::to_value(result).map_err(|_| "无法编码查询结果".into())
         }
         _ => Err("未知日志工具".into()),
@@ -540,36 +498,6 @@ pub async fn log_mcp_set_scan_scope(
     Ok(scope)
 }
 
-async fn current_log_subject(app: &AppHandle) -> Result<String> {
-    let (site, account) = app
-        .state::<scm::LogRuntime>()
-        .current_identity()
-        .await
-        .ok_or("请先登录日志 SCM")?;
-    Ok(preferences::subject(&site, &account))
-}
-
-#[tauri::command]
-pub async fn log_mcp_raw_status(app: AppHandle, window: WebviewWindow) -> Result<bool> {
-    ensure_backend_window(&window)?;
-    let runtime = app.state::<Runtime>();
-    let _guard = runtime.0.lock().await;
-    let subject = current_log_subject(&app).await?;
-    Ok(Preferences::load(&tasks::data_dir(&app)?)?
-        .raw_subject
-        .as_ref()
-        == Some(&subject))
-}
-
-#[tauri::command]
-pub async fn log_mcp_set_raw(app: AppHandle, window: WebviewWindow, enabled: bool) -> Result<bool> {
-    ensure_backend_window(&window)?;
-    let runtime = app.state::<Runtime>();
-    let mut access = runtime.0.lock().await;
-    let subject = current_log_subject(&app).await?;
-    access.save_raw_preference(&tasks::data_dir(&app)?, &subject, enabled)
-}
-
 #[tauri::command]
 pub async fn log_mcp_status(app: AppHandle, window: WebviewWindow) -> Result<Status> {
     ensure_backend_window(&window)?;
@@ -594,9 +522,42 @@ pub(crate) async fn restore_on_startup(app: AppHandle) -> Result<()> {
 #[tauri::command]
 pub async fn log_mcp_enable(app: AppHandle, window: WebviewWindow) -> Result<Status> {
     ensure_backend_window(&window)?;
+    set_mcp_enabled(&app, true).await
+}
+
+#[tauri::command]
+pub(crate) async fn quick_panel_set_mcp_enabled(
+    app: AppHandle,
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<bool> {
+    quick_panel_mcp_result(window.label(), set_mcp_enabled(&app, enabled)).await
+}
+
+async fn quick_panel_mcp_result(
+    label: &str,
+    change: impl std::future::Future<Output = Result<Status>>,
+) -> Result<bool> {
+    // 先校验调用窗口，再执行启停；快捷面板只接收运行状态。
+    if label != crate::tray::QUICK_PANEL {
+        return Err("请在托盘快捷面板切换 MCP 服务".into());
+    }
+    change
+        .await
+        .map(|status| status.enabled)
+        .map_err(|_| "切换 MCP 服务失败，请在主窗口检查连接状态".to_owned())
+}
+
+async fn set_mcp_enabled(app: &AppHandle, enabled: bool) -> Result<Status> {
     let runtime = app.state::<Runtime>();
     let mut guard = runtime.0.lock().await;
-    enable_locked(&app, &mut guard, false).await
+    if enabled {
+        return enable_locked(app, &mut guard, false).await;
+    }
+    // 用户显式停用也清理上一次异常退出留下的记录。
+    guard.cleanup_pending = true;
+    guard.disable_and_forget(app).await?;
+    Ok(status(None))
 }
 
 async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> Result<Status> {
@@ -604,7 +565,7 @@ async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> 
         return Err("工作台正在退出".into());
     }
     if guard.server.is_none() {
-        // 三种数据源共享传输但不共享会话。保留日志授权判定，仅在其他来源均不可用时检查项目 SCM。
+        // 三种数据源共享传输但不共享会话。仅在其他来源均不可用时检查项目 SCM。
         let runtime = app.state::<Runtime>();
         install_exit_hook(app, &runtime)?;
         let db = app.state::<crate::sqlpad::Runtime>();
@@ -613,20 +574,18 @@ async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> 
         } else {
             db.ready().await
         };
-        let subject = if !restoring
+        let log_ready = if !restoring
             && sql_ready
             && !app.state::<scm::LogRuntime>().has_live_session().await
         {
-            None
+            false
         } else {
             app.state::<scm::LogRuntime>()
                 .status()
                 .await
-                .ok()
-                .filter(|s| s.connected)
-                .and_then(|s| Some(preferences::subject(&s.base_url?, &s.username?)))
+                .is_ok_and(|s| s.connected)
         };
-        if subject.is_none()
+        if !log_ready
             && !sql_ready
             && !app
                 .state::<scm::Runtime>()
@@ -650,8 +609,6 @@ async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> 
         guard.publish(server, &LocalStore)?;
         guard.service_lease = Some(service);
         guard.scan_all = prefs.scan_all;
-        guard.set_raw(subject.is_some() && prefs.raw_subject == subject)?;
-        guard.active_subject = subject;
         if !restoring && !prefs.resume_service {
             if let Err(error) = Preferences::set_resume(&tasks::data_dir(app)?, true) {
                 guard.revoke().await?;
@@ -677,17 +634,48 @@ pub async fn log_mcp_token(app: AppHandle, window: WebviewWindow) -> Result<Stri
 #[tauri::command]
 pub async fn log_mcp_disable(app: AppHandle, window: WebviewWindow) -> Result<Status> {
     ensure_backend_window(&window)?;
-    let runtime = app.state::<Runtime>();
-    let mut guard = runtime.0.lock().await;
-    // 用户显式停用也清理上一次异常退出留下的记录。
-    guard.cleanup_pending = true;
-    guard.disable_and_forget(&app).await?;
-    Ok(status(None))
+    set_mcp_enabled(&app, false).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_panel_mcp_rejects_other_windows_before_changing_state() {
+        tauri::async_runtime::block_on(async {
+            for label in ["main", "quick-panel-other", ""] {
+                assert!(quick_panel_mcp_result(label, async {
+                    panic!("非法窗口不能启停 MCP")
+                })
+                .await
+                .is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn quick_panel_mcp_returns_only_enabled_and_redacts_service_errors() {
+        tauri::async_runtime::block_on(async {
+            for enabled in [true, false] {
+                let change = async {
+                    Ok(Status {
+                        enabled,
+                        endpoint: "private endpoint".into(),
+                    })
+                };
+                assert_eq!(
+                    quick_panel_mcp_result("quick-panel", change).await,
+                    Ok(enabled)
+                );
+            }
+            let error =
+                quick_panel_mcp_result("quick-panel", async { Err("private details".into()) })
+                    .await
+                    .unwrap_err();
+            assert!(!error.contains("private details"));
+        });
+    }
 
     #[test]
     fn old_service_cannot_dispatch_even_after_restart() {
@@ -722,37 +710,6 @@ mod tests {
             assert!(call.await.unwrap().is_err());
             assert!(reply.send(()).is_err());
         });
-    }
-
-    #[test]
-    fn raw_preference_is_account_scoped_and_does_not_start_service() {
-        let dir = tempfile::tempdir().unwrap();
-        let alice = preferences::subject("https://example.invalid", "alice");
-        let bob = preferences::subject("https://example.invalid", "bob");
-        let mut access = Access::default();
-        assert!(access
-            .save_raw_preference(dir.path(), &alice, true)
-            .unwrap());
-        assert!(access.server.is_none() && access.raw_grant.is_none());
-        assert_eq!(
-            Preferences::load(dir.path())
-                .unwrap()
-                .raw_subject
-                .as_deref(),
-            Some(alice.as_str())
-        );
-        assert!(!access.save_raw_preference(dir.path(), &bob, false).unwrap());
-        assert_eq!(
-            Preferences::load(dir.path())
-                .unwrap()
-                .raw_subject
-                .as_deref(),
-            Some(alice.as_str())
-        );
-        assert!(!access
-            .save_raw_preference(dir.path(), &alice, false)
-            .unwrap());
-        assert!(Preferences::load(dir.path()).unwrap().raw_subject.is_none());
     }
 
     #[test]
@@ -793,16 +750,8 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let port = server.port();
-                assert!(access.set_raw(true).is_err());
                 access.publish(server, &store).unwrap();
-                access.set_raw(true).unwrap();
-                let first_grant = access.raw_grant.clone();
-                access.set_raw(false).unwrap();
-                access.set_raw(true).unwrap();
-                assert!(access.check_grant(first_grant.as_ref()).is_err());
-                let second_grant = access.raw_grant.clone();
                 assert!(access.stop(&store).await.is_err());
-                assert!(access.check_grant(second_grant.as_ref()).is_err());
                 assert!(access.server.is_none() && access.cleanup_pending && store.stored.get());
                 assert!(
                     tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
@@ -816,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_scope_defaults_to_first_and_client_cannot_expand_it() {
+    fn scan_scope_respects_local_choice_and_client_cannot_expand_it() {
         use scm::prodlog::ScanTargets;
         assert!(matches!(
             scan_targets(false, &json!({})),
@@ -824,7 +773,7 @@ mod tests {
         ));
         assert!(scan_targets(false, &json!({"allTargets":true})).is_err());
         assert!(matches!(
-            scan_targets(true, &json!({})),
+            scan_targets(Preferences::default().scan_all, &json!({})),
             Ok(ScanTargets::All)
         ));
         assert!(

@@ -1,7 +1,5 @@
 use crate::scm::prodlog::{DEFAULT_MATCH_LIMIT, MAX_MATCHES};
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
@@ -18,7 +16,9 @@ pub(super) struct Preferences {
     #[serde(default)]
     pub(super) resume_service: bool,
     pub(super) scan_all: bool,
-    pub(super) raw_subject: Option<String>,
+    // 兼容旧偏好：读取时接受身份指纹，写回时不再保留。
+    #[serde(rename = "raw_subject", skip_serializing)]
+    legacy_raw_subject: Option<String>,
 }
 
 fn default_match_limit() -> usize {
@@ -30,21 +30,10 @@ impl Default for Preferences {
         Self {
             match_limit: DEFAULT_MATCH_LIMIT,
             resume_service: false,
-            scan_all: false,
-            raw_subject: None,
+            scan_all: true,
+            legacy_raw_subject: None,
         }
     }
-}
-
-pub(super) fn subject(base_url: &str, username: &str) -> String {
-    let base = base_url.trim();
-    let site = Url::parse(base).map_or_else(|_| base.to_owned(), |url| url.to_string());
-    let mut hash = Sha256::new();
-    // 长度前缀区分站点和账号边界；账号大小写沿用 SCM 登录语义。
-    hash.update((site.len() as u64).to_be_bytes());
-    hash.update(site.as_bytes());
-    hash.update(username.trim().as_bytes());
-    format!("{:x}", hash.finalize())
 }
 
 impl Preferences {
@@ -61,7 +50,7 @@ impl Preferences {
         if !(1..=MAX_MATCHES).contains(&self.match_limit) {
             return Err(format!("匹配行数上限必须在 1 至 {MAX_MATCHES} 之间"));
         }
-        if let Some(value) = &self.raw_subject {
+        if let Some(value) = &self.legacy_raw_subject {
             if value.len() != 64
                 || !value
                     .bytes()
@@ -112,46 +101,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fingerprint_tracks_normalized_site_and_case_sensitive_account() {
-        let value = subject(" HTTPS://EXAMPLE.INVALID:443/ ", " Alice ");
-        assert_eq!(value, subject("https://example.invalid", "Alice"));
-        assert_ne!(value, subject("https://example.invalid", "alice"));
-        assert_ne!(value, subject("https://example.invalid:8443", "Alice"));
-        assert_ne!(value, subject("https://other.invalid", "Alice"));
-    }
-
-    #[test]
-    fn persists_only_settings_and_replaces_them_on_revocation() {
+    fn fresh_install_scans_all_but_preserves_an_explicit_first_instance() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("app-data");
-        let defaults = Preferences::load(&dir).unwrap();
-        assert!(!defaults.scan_all && defaults.raw_subject.is_none());
-        let digest = subject("https://example.invalid", "test-user");
-        let prefs = Preferences {
-            match_limit: 600,
-            resume_service: true,
-            scan_all: true,
-            raw_subject: Some(digest.clone()),
-        };
-        prefs.save(&dir).unwrap();
+        let dir = root.path();
+        assert!(Preferences::load(dir).unwrap().scan_all);
+        // 旧版按账号保存的原文授权不再生效，但其他偏好必须保留。
+        fs::write(
+            dir.join(FILE_NAME),
+            r#"{"scan_all":false,"match_limit":600,"resume_service":true,"raw_subject":null}"#,
+        )
+        .unwrap();
+        let prefs = Preferences::load(dir).unwrap();
+        assert!(!prefs.scan_all && prefs.resume_service);
+        assert_eq!(prefs.match_limit, 600);
+        prefs.save(dir).unwrap();
         let disk: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
         assert_eq!(
             disk,
-            serde_json::json!({"match_limit":600,"resume_service":true,"scan_all": true, "raw_subject": digest})
+            serde_json::json!({"match_limit":600,"resume_service":true,"scan_all":false})
         );
-        assert_eq!(Preferences::load(&dir).unwrap(), prefs);
-        let invalid = Preferences {
-            match_limit: 600,
-            resume_service: false,
-            scan_all: false,
-            raw_subject: Some("plaintext".into()),
-        };
-        assert!(invalid.save(&dir).is_err());
-        assert_eq!(Preferences::load(&dir).unwrap(), prefs);
-        defaults.save(&dir).unwrap();
-        assert_eq!(Preferences::load(&dir).unwrap(), defaults);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]

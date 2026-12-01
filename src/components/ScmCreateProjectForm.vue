@@ -158,28 +158,35 @@ function removeModule(value: string) {
       </header>
       <div class="scroll-body">
         <fieldset :disabled="disabled">
-          <div class="fields">
-            <label>项目名称<input v-model.trim="form.name" name="name" autofocus required /></label>
-            <label
-              >分支后缀（可选）<input
-                v-model.trim="form.branchSuffix"
-                name="branchSuffix"
-                pattern="[A-Za-z0-9_.]+"
-                title="可使用英文字母、数字、下划线或点"
-            /></label>
-            <label
-              >项目类型<select v-model="form.projectType" name="projectType" required>
-                <option v-for="item in choices.types" :key="item.value" :value="item.value">
-                  {{ item.label }}
-                </option>
-              </select></label
-            >
-            <label
-              >项目详情（可选）<input v-model="form.details" name="details" type="text"
-            /></label>
-          </div>
+          <fieldset class="basics">
+            <legend>项目信息</legend>
+            <div class="fields">
+              <label
+                >项目名称<input v-model.trim="form.name" name="name" autofocus required
+              /></label>
+              <label
+                >分支后缀（可选）<input
+                  v-model.trim="form.branchSuffix"
+                  name="branchSuffix"
+                  pattern="[A-Za-z0-9_.]+"
+                  title="可使用英文字母、数字、下划线或点"
+              /></label>
+              <label
+                >项目类型<select v-model="form.projectType" name="projectType" required>
+                  <option v-for="item in choices.types" :key="item.value" :value="item.value">
+                    {{ item.label }}
+                  </option>
+                </select></label
+              >
+              <label
+                >项目详情（可选）<input v-model="form.details" name="details" type="text"
+              /></label>
+            </div>
+          </fieldset>
           <fieldset class="authors">
-            <legend>负责人（可多选）</legend>
+            <legend>
+              负责人 <small>可多选 · 已选 {{ authors.length }} 人</small>
+            </legend>
             <div
               ref="authorPicker"
               class="author-picker"
@@ -225,24 +232,25 @@ function removeModule(value: string) {
               </div>
             </div>
             <div class="module-tags" role="group" aria-label="已选负责人">
-              <strong>已选 {{ authors.length }} 人</strong>
               <button
                 v-for="id in authors"
                 :key="id"
                 type="button"
                 class="button small"
                 :aria-label="`移除负责人 ${id}`"
+                :title="authorLabels.get(id) || id"
                 @click="authors = authors.filter((value) => value !== id)"
               >
-                {{ authorLabels.get(id) || id }} <span aria-hidden="true">×</span>
+                <span class="author-name">{{ authorLabels.get(id) || id }}</span
+                ><span aria-hidden="true">×</span>
               </button>
             </div>
           </fieldset>
           <fieldset class="modules">
-            <legend>{{ edit ? '新增模块' : '项目模块' }}</legend>
+            <legend>项目模块</legend>
             <div v-if="edit" class="existing-modules" role="group" aria-label="已有模块">
               <strong>已有模块（{{ existingModules.size }}）</strong>
-              <p>解除关联立即生效；下方新增的模块在保存时关联。</p>
+              <p>解除关联经确认后立即生效，不会删除仓库。</p>
               <ul v-if="existingModules.size">
                 <li v-for="id in existingModules" :key="id">
                   <span>{{ moduleLabels.get(id) || id }}</span
@@ -257,6 +265,10 @@ function removeModule(value: string) {
                 </li>
               </ul>
               <span v-else>暂无已有模块</span>
+            </div>
+            <div class="addition-heading">
+              <strong>{{ edit ? '新增模块' : '选择模块' }}</strong
+              ><span>保存后关联</span>
             </div>
             <div class="module-columns">
               <div>
@@ -280,10 +292,12 @@ function removeModule(value: string) {
                   <span v-if="!filteredModules.length" role="status">没有匹配的模块</span>
                 </div>
               </div>
-              <div role="group" aria-label="已选模块">
-                <strong>已选模块（{{ form.modules.length }}）</strong>
+              <div class="pending-modules" role="group" aria-label="已选模块">
+                <strong>待关联（{{ form.modules.length }}）</strong>
                 <div class="module-tags">
-                  <span v-if="!form.modules.length">尚未选择模块</span>
+                  <span v-if="!form.modules.length" class="empty-selection"
+                    >从候选列表选择模块后，将显示在这里。</span
+                  >
                   <button
                     v-for="id in form.modules"
                     :key="id"
@@ -359,7 +373,7 @@ dialog::backdrop {
   background: color-mix(in srgb, var(--ink) 44%, transparent);
 }
 .project-dialog {
-  width: min(44rem, calc(100vw - 32px));
+  width: min(50rem, calc(100vw - 32px));
   padding: 0;
   max-height: none;
   overflow: hidden;
@@ -401,9 +415,36 @@ footer p {
   color: var(--danger);
   overflow-wrap: anywhere;
 }
-.authors {
-  margin-block: 12px;
+.scroll-body > fieldset > fieldset + fieldset {
+  margin-top: 20px;
 }
+legend small,
+.addition-heading span,
+.existing-modules p,
+.empty-selection {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+legend small {
+  margin-left: 6px;
+}
+.authors .module-tags:not(:empty) {
+  margin-top: 8px;
+}
+.authors .module-tags button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 20px;
+  background: var(--surface-subtle);
+}
+.author-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .author-picker {
   position: relative;
 }
@@ -451,9 +492,16 @@ footer p {
 .existing-modules li {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 10px;
   overflow-wrap: anywhere;
+}
+.existing-modules li + li {
+  border-top: 1px solid var(--line);
+}
+.existing-modules li button {
+  flex: none;
 }
 .authors .module-tags {
   align-items: center;
@@ -502,20 +550,39 @@ label {
   gap: 6px;
 }
 .existing-modules {
-  border-inline-start: 2px solid var(--line);
-  padding-inline-start: 10px;
   font-size: 12px;
 }
 .existing-modules p {
-  margin: 4px 0;
+  margin: 4px 0 8px;
 }
 .existing-modules ul {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 7px;
   list-style: none;
   margin: 0;
   padding: 0;
+}
+.addition-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 4px 0;
+  font-size: 13px;
+}
+.existing-modules + .addition-heading {
+  margin-top: 12px;
+}
+.pending-modules {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+}
+.pending-modules .module-tags {
+  flex-direction: column;
+  align-items: flex-start;
 }
 .module-columns {
   display: grid;
@@ -539,6 +606,7 @@ label {
   border-radius: 6px;
 }
 .module-list button {
+  overflow-wrap: anywhere;
   text-align: left;
   padding: 5px 8px;
   border: 0;

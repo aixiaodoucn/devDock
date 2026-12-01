@@ -700,6 +700,7 @@ dependencies = [
  "block2",
  "cookie_store",
  "dirs",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",

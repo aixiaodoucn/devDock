@@ -81,15 +81,61 @@ async fn bound_session(runtime: &Runtime, module: &DeployModule) -> Result<Sessi
     Ok(s)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeployPolicy {
+    blocked_projects: Vec<BlockedProject>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlockedProject {
+    host: String,
+    project_id: String,
+}
+
+fn check_local_policy(site: &Url, project_id: &str) -> Result<()> {
+    // 使用稳定的本机路径，使开发版与正式版共用规则，不随项目备份导出。
+    let path = dirs::config_dir()
+        .ok_or("无法定位本机 SCM 部署策略目录，已禁止部署")?
+        .join("DevDock/scm-deploy-policy.json");
+    check_policy_file(&path, site, project_id)
+}
+
+fn check_policy_file(path: &std::path::Path, site: &Url, project_id: &str) -> Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => return Ok(()),
+        Err(_) => return Err("无法读取本机 scm-deploy-policy.json，已禁止部署".into()),
+    };
+    let invalid = "本机 scm-deploy-policy.json 格式无效，已禁止部署";
+    let policy: DeployPolicy = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    for rule in policy.blocked_projects {
+        // 只接受主机名，不把含协议、端口或路径的误配置当成未命中。
+        let host = rule.host.trim_end_matches('.');
+        let url = Url::parse(&format!("https://{host}/")).map_err(|_| invalid)?;
+        if !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
+            || !numeric_id(&rule.project_id)
+        {
+            return Err(invalid.into());
+        }
+        if site
+            .host_str()
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case(host))
+            && project_id.trim_start_matches('0') == rule.project_id.trim_start_matches('0')
+        {
+            return Err("本机部署策略已禁止此 SCM 项目自动部署".into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn discover(runtime: &Runtime, project_id: &str) -> Result<Vec<DeployModule>> {
     if !numeric_id(project_id) {
         return Err("SCM 项目 ID 必须为数字".into());
     }
     let s = session(runtime).await?;
-    // 此项目走站点专用发布协议，不能误用普通测试项目的部署请求。
-    if project_id == "12401" && s.base.host_str() == Some("scm-test.mryitao.cn") {
-        return Err("此 SCM 项目使用专用发布协议，暂不支持自动部署".into());
-    }
+    check_local_policy(&s.base, project_id)?;
     let html = s
         .get(
             "/kpi/project/project",
@@ -312,6 +358,8 @@ fn number(v: &Value) -> Option<u64> {
 
 pub async fn start(runtime: &Runtime, m: &DeployModule, stage: Stage) -> Result<Run> {
     let s = bound_session(runtime, m).await?;
+    // 预检后规则仍可能修改，启动每个远端阶段前重新检查。
+    check_local_policy(&s.base, &m.project_id)?;
     let (path, param) = match stage {
         Stage::Compile if m.can_compile => (
             "/kpi/compile/start",
@@ -411,6 +459,33 @@ fn decode_chunk(data: Value, offset: u64) -> Result<LogChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_policy_blocks_only_matching_site_and_project_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let site = Url::parse("https://scm.example.invalid").unwrap();
+        let other = Url::parse("https://other.example.invalid").unwrap();
+        assert!(check_policy_file(&path, &site, "42").is_ok());
+        std::fs::write(
+            &path,
+            r#"{"blockedProjects":[{"host":"SCM.example.invalid","projectId":"42"}]}"#,
+        )
+        .unwrap();
+        assert!(check_policy_file(&path, &site, "42").is_err());
+        assert!(check_policy_file(&path, &site, "0042").is_err());
+        assert!(check_policy_file(&path, &other, "42").is_ok());
+        assert!(check_policy_file(&path, &site, "43").is_ok());
+        for invalid in [
+            "{",
+            r#"{"blockedProject":[]}"#,
+            r#"{"blockedProjects":[{"host":"scm.example.invalid/path","projectId":"42"}]}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(check_policy_file(&path, &other, "43").is_err());
+        }
+        assert!(check_policy_file(dir.path(), &site, "42").is_err());
+    }
+
     #[test]
     fn response_preserves_business_reason_not_raw_body() {
         assert_eq!(

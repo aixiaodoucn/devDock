@@ -846,6 +846,8 @@ it('开发与测试 SCM 选择候选后收起下拉且保留ID，普通输入不
     await flush();
     expect(fields[1].getAttribute('aria-expanded')).toBe('false');
     expect(fields[1].value).toBe('102');
+    expect(fields[1].labels?.[0].textContent).toContain('Synthetic testing');
+    expect(fields[0].labels?.[0].textContent).toContain('Synthetic development');
     expect(fields[0].value).toBe('101');
     expect(api.scmProjectModules).not.toHaveBeenCalled();
     expect(panel.save).not.toHaveBeenCalled();
@@ -881,6 +883,14 @@ it('待处理和测试项目全部进入开发及测试来源的共享候选列�
       options.forEach((option, index) =>
         expect(option.textContent).toContain(projects[index].name),
       );
+      field.value = projects[6].name;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      await flush();
+      expect(
+        [...list.querySelectorAll<HTMLElement>('[role="option"]')].map(
+          (option) => option.dataset.projectId,
+        ),
+      ).toEqual([projects[6].id]);
       field.blur();
       await flush();
     }
@@ -889,6 +899,28 @@ it('待处理和测试项目全部进入开发及测试来源的共享候选列�
   } finally {
     panel.close();
     panel.root.remove();
+  }
+});
+
+it('按名称向 SCM 查找首页之外的项目，选中后保留 ID 和名称', async () => {
+  vi.mocked(api.scmProjects)
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: '789', name: '第二页测试项目', status: null }]);
+  const panel = await mount();
+  try {
+    click(panel.root, '加载项目列表');
+    await flush();
+    input(panel.root, '#scm-test-project', '测试');
+    await vi.waitFor(() => expect(api.scmProjects).toHaveBeenLastCalledWith('测试'));
+    await flush();
+    panel.root.querySelector<HTMLElement>('[data-project-id="789"]')!.click();
+    await flush();
+    expect(panel.root.querySelector<HTMLInputElement>('#scm-test-project')!.value).toBe('789');
+    expect(panel.root.querySelector('label[for="scm-test-project"]')!.textContent).toContain(
+      '第二页测试项目',
+    );
+  } finally {
+    panel.close();
   }
 });
 
@@ -3083,6 +3115,39 @@ it.each([false, true])('开发推送仅包含选中可见仓库且不受合并�
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
   } finally {
     panel.close();
+  }
+});
+
+it.each(['success', 'paused'] as const)('推送预检定位确认区，并提示最终状态 %s', async (status) => {
+  const panel = await ready();
+  document.body.append(panel.root);
+  try {
+    click(panel.root, '推送开发分支到远程');
+    await flush();
+    expect(document.activeElement).toBe(panel.root.querySelector('.plan h4'));
+    expect(api.executeBackendGit).not.toHaveBeenCalled();
+    vi.mocked(api.backendGitState).mockResolvedValueOnce({
+      planId: 'plan',
+      taskId: 'task',
+      status,
+      repositories: [
+        {
+          repoId: 'repo',
+          status: status === 'success' ? 'success' : 'error',
+          message: '推送结果',
+          worktreePath: '',
+        },
+      ],
+    });
+    click(panel.root, '确认执行计划');
+    await flush();
+    expect(panel.notice).toHaveBeenCalledWith(
+      expect.stringContaining(status === 'success' ? '开发分支推送成功' : '开发分支推送失败'),
+      status !== 'success',
+    );
+  } finally {
+    panel.close();
+    panel.root.remove();
   }
 });
 

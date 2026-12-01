@@ -10,6 +10,8 @@ vi.mock('./api', () => ({
   desktop: true,
   api: {
     load: vi.fn(),
+    quickPanelStatuses: vi.fn(),
+    quickPanelSetMcpEnabled: vi.fn(),
     runAction: vi.fn(),
     showMain: vi.fn(),
     hideQuickPanel: vi.fn(),
@@ -93,6 +95,126 @@ describe('菜单栏快捷弹框', () => {
     vi.mocked(api.openProjectCommand).mockResolvedValue('task-2');
     vi.mocked(api.showMain).mockResolvedValue();
     vi.mocked(api.hideQuickPanel).mockResolvedValue();
+  });
+  it('每次展开刷新底部四个具名状态点，读取失败不影响项目', async () => {
+    vi.mocked(api.quickPanelStatuses)
+      .mockResolvedValueOnce({ mcp: true, projectScm: false, logScm: null, sqlpad: true })
+      .mockRejectedValueOnce(new Error('读取失败'));
+    const panel = await mount();
+    try {
+      const dots = () =>
+        Array.from(panel.root.querySelectorAll<HTMLElement>('.quick-footer [role="img"]'));
+      const open = () => handlers.get('quick-panel-opened')?.({ payload: null });
+      expect(api.quickPanelStatuses).not.toHaveBeenCalled();
+      open();
+      await flush();
+      expect(dots().map((dot) => dot.title)).toEqual([
+        '本机 MCP：已启用',
+        '项目 SCM：未登录',
+        '日志 SCM：状态未知',
+        'SQLPad：已登录',
+      ]);
+      expect(
+        dots().map((dot) => [dot.classList.contains('online'), dot.classList.contains('offline')]),
+      ).toEqual([
+        [true, false],
+        [false, true],
+        [false, false],
+        [true, false],
+      ]);
+      expect(dots().map((dot) => dot.textContent?.trim())).toEqual([
+        '本机 MCP',
+        '项目 SCM',
+        '日志 SCM',
+        'SQLPad',
+      ]);
+      expect(panel.root.querySelector('.quick-header .quick-services')).toBeNull();
+      expect(panel.root.textContent).not.toContain('本地运行 · 日志在对应工具查看');
+      open();
+      await flush();
+      expect(dots().every((dot) => dot.title.endsWith('状态未知'))).toBe(true);
+      expect(panel.root.querySelectorAll('.quick-project')).toHaveLength(2);
+    } finally {
+      panel.dispose();
+    }
+  });
+  it('托盘启停只修改 MCP，等待确认时禁止重复提交', async () => {
+    vi.mocked(api.quickPanelStatuses).mockResolvedValueOnce({
+      mcp: false,
+      projectScm: true,
+      logScm: false,
+      sqlpad: true,
+    });
+    let finish!: (enabled: boolean) => void;
+    vi.mocked(api.quickPanelSetMcpEnabled)
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce(false);
+    const panel = await mount();
+    try {
+      handlers.get('quick-panel-opened')?.({ payload: null });
+      await flush();
+      const toggle = panel.root.querySelector<HTMLButtonElement>('.quick-mcp-toggle')!;
+      expect(toggle.textContent?.trim()).toBe('启用 MCP');
+      toggle.click();
+      toggle.click();
+      await flush();
+      expect(toggle.disabled).toBe(true);
+      expect(api.quickPanelSetMcpEnabled).toHaveBeenCalledExactlyOnceWith(true);
+      finish(true);
+      await flush();
+      expect(toggle.textContent?.trim()).toBe('停用 MCP');
+      toggle.click();
+      await flush();
+      expect(api.quickPanelSetMcpEnabled).toHaveBeenLastCalledWith(false);
+      expect(toggle.textContent?.trim()).toBe('启用 MCP');
+      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(2);
+    } finally {
+      panel.dispose();
+    }
+  });
+  it('启停失败不误报服务状态，刷新后可以重试', async () => {
+    const offline = { mcp: false, projectScm: true, logScm: true, sqlpad: true };
+    vi.mocked(api.quickPanelStatuses)
+      .mockResolvedValueOnce({ ...offline })
+      .mockResolvedValueOnce({ ...offline });
+    vi.mocked(api.quickPanelSetMcpEnabled).mockRejectedValueOnce(new Error('内部信息'));
+    const panel = await mount();
+    try {
+      handlers.get('quick-panel-opened')?.({ payload: null });
+      await flush();
+      const button = panel.root.querySelector<HTMLButtonElement>('.quick-mcp-toggle')!;
+      button.click();
+      await flush();
+      expect(panel.root.querySelector('[role="alert"]')?.textContent).toContain('启用 MCP 失败');
+      expect(panel.root.textContent).not.toContain('内部信息');
+      expect(button.textContent?.trim()).toBe('刷新状态');
+      button.click();
+      await flush();
+      expect(button.textContent?.trim()).toBe('启用 MCP');
+      expect(api.quickPanelSetMcpEnabled).toHaveBeenCalledTimes(1);
+    } finally {
+      panel.dispose();
+    }
+  });
+  it('状态查询不阻塞项目列表，快速重开时忽略旧查询', async () => {
+    let finish!: (statuses: Awaited<ReturnType<typeof api.quickPanelStatuses>>) => void;
+    vi.mocked(api.quickPanelStatuses)
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce({ mcp: true, projectScm: true, logScm: true, sqlpad: true });
+    const panel = await mount();
+    try {
+      const open = () => handlers.get('quick-panel-opened')?.({ payload: null });
+      open();
+      await flush();
+      expect(panel.root.querySelector<HTMLButtonElement>('.quick-action')?.disabled).toBe(false);
+      open();
+      await flush();
+      finish({ mcp: false, projectScm: false, logScm: false, sqlpad: false });
+      await flush();
+      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(4);
+    } finally {
+      panel.dispose();
+    }
   });
   it('读取已配置项目，并按命令名称搜索和展开对应项目', async () => {
     const panel = await mount();

@@ -46,6 +46,7 @@ const waiting = ref('');
 const plan = ref<(BackendGitPlan & { continuedFrom?: string }) | null>(null);
 const planHeading = ref<HTMLElement | null>(null);
 const operation = ref<BackendGitOperation | null>(null);
+let pushPlanId: string | undefined;
 const canContinue = computed(() => {
   const current = operation.value;
   return (
@@ -400,7 +401,11 @@ function failure(reason: unknown) {
     error.value = 'SCM 会话已过期，请重新登录。';
   } else error.value = message;
 }
-async function perform(label: string, action: (token: number) => Promise<void>) {
+async function perform(
+  label: string,
+  action: (token: number) => Promise<void>,
+  errorTitle?: string,
+) {
   if (!desktop || locked.value) return;
   const token = generation;
   activity.value = label;
@@ -408,7 +413,10 @@ async function perform(label: string, action: (token: number) => Promise<void>) 
   try {
     await action(token);
   } catch (reason) {
-    if (valid(token)) failure(reason);
+    if (valid(token)) {
+      failure(reason);
+      if (errorTitle) emit('notice', `${errorTitle}：${error.value}`, true);
+    }
   } finally {
     if (valid(token)) activity.value = '';
   }
@@ -553,7 +561,19 @@ async function refreshState(planId: string) {
   try {
     const state = await api.backendGitState(planId);
     if (!valid(token) || sequence !== stateSequence || operation.value?.planId !== planId) return;
+    const previousStatus = operation.value.status;
     operation.value = state;
+    if (planId === pushPlanId && state.status !== previousStatus) {
+      const title =
+        state.status === 'success'
+          ? '开发分支推送成功'
+          : state.status === 'cancelled'
+            ? '开发分支推送已取消'
+            : state.status === 'paused'
+              ? '开发分支推送失败，批次已暂停'
+              : '';
+      if (title) emit('notice', `${title}：${operationSummary(state)}`, state.status !== 'success');
+    }
     ++historySequence;
     history.value = [...history.value.filter((item) => item.planId !== planId), state].filter(
       needsRecovery,
@@ -764,6 +784,10 @@ async function refreshProjects(token: number) {
   const result = await api.scmProjects();
   if (valid(token)) projects.value = result;
 }
+function rememberSelectedProject(project: ScmProject) {
+  // 保留首页以外的已选候选，以便收起下拉或返回工作台时仍能回显名称。
+  if (!projects.value.some((item) => item.id === project.id)) projects.value.push(project);
+}
 function loadProjects() {
   void perform('加载 SCM 项目', refreshProjects);
 }
@@ -913,16 +937,24 @@ function prepare(operationType: BackendGitPlan['operation']) {
   if (disabledReason(operationType)) return;
   const repositories = copy(selectedRepositories.value);
   plan.value = null;
-  void perform('获取远端并预检', async (token) => {
-    const result = await api.prepareBackendGit(
-      props.project.id,
-      repositories,
-      operationType,
-      operationType === 'push-dev' || (operationType === 'merge' && push.value),
-      false,
-    );
-    if (valid(token) && result.projectId === props.project.id) plan.value = result;
-  });
+  void perform(
+    '获取远端并预检',
+    async (token) => {
+      const result = await api.prepareBackendGit(
+        props.project.id,
+        repositories,
+        operationType,
+        operationType === 'push-dev' || (operationType === 'merge' && push.value),
+        false,
+      );
+      if (!valid(token) || result.projectId !== props.project.id) return;
+      plan.value = result;
+      // 预检不执行 Git 写操作，带用户到下方确认区完成第二步。
+      await nextTick();
+      if (valid(token) && plan.value?.planId === result.planId) planHeading.value?.focus();
+    },
+    operationType === 'push-dev' ? '开发分支推送预检失败' : undefined,
+  );
 }
 function prepareRemaining() {
   const current = operation.value;
@@ -939,28 +971,33 @@ function prepareRemaining() {
 function execute() {
   const confirmed = plan.value;
   if (!confirmed || dirty.value || locked.value) return;
-  void perform('执行 Git 计划', async (token) => {
-    const taskId = await api.executeBackendGit(confirmed.planId);
-    if (!valid(token)) return;
-    if (confirmed.continuedFrom) {
-      ++historySequence;
-      history.value = history.value.filter((item) => item.planId !== confirmed.continuedFrom);
-    }
-    operation.value = {
-      planId: confirmed.planId,
-      taskId,
-      status: 'running',
-      repositories: confirmed.repositories.map((item) => ({
-        repoId: item.repository.id,
-        status: 'pending',
-        message: '',
-        worktreePath: '',
-      })),
-    };
-    plan.value = null;
-    emit('task', taskId, gitActionLabels[confirmed.operation]);
-    await refreshState(confirmed.planId);
-  });
+  void perform(
+    '执行 Git 计划',
+    async (token) => {
+      const taskId = await api.executeBackendGit(confirmed.planId);
+      if (!valid(token)) return;
+      if (confirmed.continuedFrom) {
+        ++historySequence;
+        history.value = history.value.filter((item) => item.planId !== confirmed.continuedFrom);
+      }
+      pushPlanId = confirmed.operation === 'push-dev' ? confirmed.planId : undefined;
+      operation.value = {
+        planId: confirmed.planId,
+        taskId,
+        status: 'running',
+        repositories: confirmed.repositories.map((item) => ({
+          repoId: item.repository.id,
+          status: 'pending',
+          message: '',
+          worktreePath: '',
+        })),
+      };
+      plan.value = null;
+      emit('task', taskId, gitActionLabels[confirmed.operation]);
+      await refreshState(confirmed.planId);
+    },
+    confirmed.operation === 'push-dev' ? '无法启动开发分支推送' : undefined,
+  );
 }
 async function cancel() {
   if (!desktop || !operation.value || activity.value) return;
@@ -1165,20 +1202,26 @@ onBeforeUnmount(() => {
         @cancel="cancelProjectForm"
       />
       <fieldset :disabled="locked">
-        <div class="scm-projects">
+        <div :key="project.id" class="scm-projects">
           <ScmProjectInput
             id="scm-development-project"
             v-model="draft.scmDevelopmentProjectId"
             label="开发 SCM 项目 ID"
             :projects="projects"
+            :search-projects="connected ? api.scmProjects : undefined"
             :disabled="locked"
+            @selected="rememberSelectedProject"
+            @search-error="failure"
           />
           <ScmProjectInput
             id="scm-test-project"
             v-model="draft.scmTestProjectId"
             label="测试 SCM 项目 ID（可选）"
             :projects="projects"
+            :search-projects="connected ? api.scmProjects : undefined"
             :disabled="locked"
+            @selected="rememberSelectedProject"
+            @search-error="failure"
           />
         </div>
       </fieldset>

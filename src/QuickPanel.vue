@@ -12,7 +12,7 @@ import {
   AlertCircle,
   Square,
 } from 'lucide-vue-next';
-import { api, desktop } from './api';
+import { api, desktop, type QuickPanelStatuses } from './api';
 import { applyTheme } from './theme';
 import { stopMenuAction } from './actions';
 import { resolveAiTool } from './ai';
@@ -50,6 +50,61 @@ let activeTaskId = '';
 let initialized = false;
 let requestId = 0;
 let disposed = false;
+const STATUS_SOURCES = [
+  ['mcp', '本机 MCP', '已启用', '未启用'],
+  ['projectScm', '项目 SCM', '已登录', '未登录'],
+  ['logScm', '日志 SCM', '已登录', '未登录'],
+  ['sqlpad', 'SQLPad', '已登录', '未登录'],
+] as const;
+const services = ref<QuickPanelStatuses | null>(null);
+const statusDots = computed(() =>
+  STATUS_SOURCES.map(([key, name, online, offline]) => {
+    const value = services.value?.[key];
+    const state = value == null ? '状态未知' : value ? online : offline;
+    return { key, name, label: `${name}：${state}`, value };
+  }),
+);
+const changingMcp = ref(false);
+const readingServices = ref(false);
+const mcpError = ref('');
+const mcpButtonLabel = computed(() => {
+  if (changingMcp.value) return '处理中…';
+  if (readingServices.value) return '读取中…';
+  if (services.value?.mcp == null) return '刷新状态';
+  return services.value.mcp ? '停用 MCP' : '启用 MCP';
+});
+let statusRequest = 0;
+async function refreshServices() {
+  // 托盘窗口通常处于隐藏状态，只在展开时取快照，旧请求不得覆盖新状态。
+  if (changingMcp.value) return;
+  const request = ++statusRequest;
+  readingServices.value = true;
+  services.value = null;
+  const result = await api.quickPanelStatuses().catch(() => null);
+  if (!disposed && request === statusRequest) {
+    services.value = result;
+    readingServices.value = false;
+  }
+}
+async function changeMcp() {
+  if (!desktop || changingMcp.value || readingServices.value) return;
+  mcpError.value = '';
+  if (services.value?.mcp == null) return refreshServices();
+  const enabled = !services.value.mcp;
+  changingMcp.value = true;
+  try {
+    // 只在后端确认后更新圆点，不改变三个数据源的登录状态。
+    const confirmed = await api.quickPanelSetMcpEnabled(enabled);
+    if (!disposed) services.value.mcp = confirmed;
+  } catch {
+    if (!disposed) {
+      mcpError.value = `${enabled ? '启用' : '停用'} MCP 失败，请在偏好设置中检查服务状态。`;
+      services.value.mcp = null;
+    }
+  } finally {
+    changingMcp.value = false;
+  }
+}
 const unlisteners: UnlistenFn[] = [];
 const taskStates = new Map<string, TaskEvent>();
 const taskNotices = new Map<string, string>();
@@ -215,6 +270,8 @@ onMounted(async () => {
           'quick-panel-opened',
           () => {
             query.value = '';
+            mcpError.value = '';
+            void refreshServices();
             refresh(true);
           },
         ],
@@ -393,12 +450,30 @@ onUnmounted(() => {
           查看任务 <ArrowUpRight :size="11" />
         </button>
       </div>
-      <div class="quick-footer-note">
-        <span
-          ><span class="local-dot"></span
-          >{{ desktop ? '本地运行 · 日志在对应工具查看' : '浏览器预览 · 本地执行不可用' }}</span
-        ><span><kbd>Esc</kbd> 关闭</span>
+      <p v-if="mcpError" class="quick-status error" role="alert">{{ mcpError }}</p>
+      <div v-if="desktop" class="quick-footer-services">
+        <div class="quick-services" role="group" aria-label="服务连接状态">
+          <span
+            v-for="dot in statusDots"
+            :key="dot.key"
+            class="quick-service-dot"
+            :class="{ online: dot.value === true, offline: dot.value === false }"
+            role="img"
+            :title="dot.label"
+            :aria-label="dot.label"
+            >{{ dot.name }}</span
+          >
+        </div>
+        <button
+          type="button"
+          class="button small quick-mcp-toggle"
+          :disabled="changingMcp || readingServices"
+          @click="changeMcp"
+        >
+          {{ mcpButtonLabel }}
+        </button>
       </div>
+      <small v-else>浏览器预览 · 本地执行不可用</small>
     </footer>
   </div>
 </template>

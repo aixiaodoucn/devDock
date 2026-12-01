@@ -53,6 +53,7 @@ pub(crate) struct Status {
     warning: Option<String>,
 }
 
+#[derive(Clone)]
 struct Session {
     generation: uuid::Uuid,
     client: Client,
@@ -72,6 +73,31 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) async fn connected_snapshot(&self) -> Option<bool> {
+        let slot = self.session.try_lock().ok()?;
+        let mut session = slot.clone();
+        let loaded = self.restore_attempted.load(Ordering::Relaxed);
+        drop(slot);
+        if session.is_none() && !loaded {
+            if let Some(value) = credentials::load().await.ok()? {
+                session = match credentials::Jar::restore(&value) {
+                    Ok(session) => Some(session),
+                    Err(error) if error == AUTH_REQUIRED => return Some(false),
+                    Err(_) => return None,
+                };
+            }
+        }
+        let Some(mut session) = session else {
+            return Some(false);
+        };
+        // 在副本上刷新，避免托盘查询改动授权库或持久化会话。
+        match session.refresh().await {
+            Ok(()) => Some(session.status.connected),
+            Err(error) if error == AUTH_REQUIRED => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub(crate) async fn restore_ready(&self) -> Result<bool> {
         if self.ready().await {
             return Ok(true);
@@ -634,6 +660,7 @@ mod tests {
             for response in [
                 &success[..],
                 &success,
+                &success,
                 "302 Found\r\nLocation: /signin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ] {
                 let (mut stream, _) = server.accept().unwrap();
@@ -662,7 +689,10 @@ mod tests {
                     .build()
                     .unwrap(),
                 root,
-                status: Status::default(),
+                status: Status {
+                    connected: true,
+                    ..Default::default()
+                },
             };
             session.refresh().await.unwrap();
             assert_eq!(session.status.connections[0].id, "test");
@@ -671,12 +701,19 @@ mod tests {
             session.pending_default = Some("test".into());
             let runtime = Runtime::default();
             *runtime.session.lock().await = Some(session);
+            assert_eq!(runtime.connected_snapshot().await, Some(true));
+            assert!(runtime
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .status
+                .allowed_ids
+                .is_empty());
             assert!(runtime.restore_ready().await.unwrap());
-            let mut slot = runtime.session.lock().await;
-            assert_eq!(
-                slot.as_mut().unwrap().refresh().await.unwrap_err(),
-                AUTH_REQUIRED
-            );
+            assert_eq!(runtime.connected_snapshot().await, Some(false));
+            assert!(runtime.session.lock().await.is_some());
         });
         worker.join().unwrap();
     }

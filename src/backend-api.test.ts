@@ -137,7 +137,6 @@ describe('后端 Git 与 SCM 桌面接口', () => {
     for (const [request, command] of [
       [api.mcpToolCatalog, 'mcp_tool_catalog'],
       [api.logMcpStatus, 'log_mcp_status'],
-      [api.logMcpRawStatus, 'log_mcp_raw_status'],
       [api.logMcpEnable, 'log_mcp_enable'],
       [api.logMcpDisable, 'log_mcp_disable'],
       [api.logMcpToken, 'log_mcp_token'],
@@ -152,13 +151,6 @@ describe('后端 Git 与 SCM 桌面接口', () => {
     expect(invoke).toHaveBeenLastCalledWith('log_mcp_match_limit', undefined);
     await expect(api.logMcpSetMatchLimit(42)).resolves.toBe(42);
     expect(invoke).toHaveBeenLastCalledWith('log_mcp_set_match_limit', { limit: 42 });
-  });
-  it('原文授权按布尔参数写入并返回后端确认值', async () => {
-    for (const enabled of [true, false]) {
-      vi.mocked(invoke).mockResolvedValue(false);
-      await expect(api.logMcpSetRaw(enabled)).resolves.toBe(false);
-      expect(invoke).toHaveBeenLastCalledWith('log_mcp_set_raw', { enabled });
-    }
   });
   it('客户端命令传入客户端标识，通用模板无参并原样返回', async () => {
     const result = { state: 'available', message: '可注册' };

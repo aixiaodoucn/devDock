@@ -129,13 +129,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <p class="hint">
-      启用后会记住状态，下次打开 Dev Dock 时如登录会话仍有效会自动恢复；手动停用后不再自动启动。 SCM
-      日志适用于所有已保存映射的后端仓库。项目工具使用「项目 SCM
-      登录」的账号；创建、修改项目、解除模块关联或执行 Git 操作前，需在主窗口逐次批准。SQLPad
-      使用独立连接和审批，不受 SCM 日志原文开关控制。启用时，Dev Dock 将桥接凭据保存在本机，供 stdio
-      客户端读取。
-    </p>
+    <p class="hint">登录有效时自动恢复，手动停用后不再自动启动。</p>
     <h4>客户端注册</h4>
     <p class="hint">注册后仍需启用本机 MCP 服务，客户端才能调用工具。</p>
     <dl aria-live="polite">

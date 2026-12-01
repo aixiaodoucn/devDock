@@ -267,6 +267,8 @@ onMounted(() => {
 }
 .retention label {
   display: inline-flex;
+  flex-direction: row;
+  white-space: nowrap;
   align-items: center;
   gap: 6px;
 }

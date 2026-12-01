@@ -540,8 +540,8 @@ watch(
                 <ScmConnection ref="projectScm" scope="project" tabindex="-1" />
                 <div class="connection-accounts" role="group" aria-label="生产数据源登录">
                   <ScmConnection scope="logs" @change="logSessionRevision++">
-                    <template #options="{ connected }">
-                      <ScmLogOptions :key="logSessionRevision" :connected="connected" />
+                    <template #options>
+                      <ScmLogOptions :key="logSessionRevision" />
                     </template>
                   </ScmConnection>
                   <SqlpadConnection />

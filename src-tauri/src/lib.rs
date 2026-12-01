@@ -378,9 +378,10 @@ async fn log_scm_logout(app: AppHandle, window: tauri::WebviewWindow) -> Result<
 async fn scm_projects(
     app: AppHandle,
     window: tauri::WebviewWindow,
+    project_name: Option<String>,
 ) -> Result<Vec<scm::ScmProject>> {
     ensure_backend_window(&window)?;
-    scm::projects(&app).await
+    scm::projects(&app, project_name.as_deref()).await
 }
 #[tauri::command]
 async fn scm_create_project_options(
@@ -1199,8 +1200,6 @@ pub fn run() {
             mcp_clients::mcp_client_template,
             log_access::mcp_tool_catalog,
             log_access::log_mcp_status,
-            log_access::log_mcp_raw_status,
-            log_access::log_mcp_set_raw,
             log_access::log_mcp_scan_scope,
             log_access::log_mcp_set_scan_scope,
             log_access::log_mcp_match_limit,
@@ -1271,6 +1270,8 @@ pub fn run() {
             cancel_task,
             list_menus,
             recover_pending,
+            tray::quick_panel_statuses,
+            log_access::quick_panel_set_mcp_enabled,
             tray::show_main_window,
             tray::hide_quick_panel
         ])

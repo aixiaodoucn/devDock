@@ -127,9 +127,6 @@
     grid-column: 1 / -1;
   }
 }
-.source-login .auth-note {
-  grid-column: 1/-1;
-}
 .source-login .connection-summary {
   display: grid;
   gap: 12px;

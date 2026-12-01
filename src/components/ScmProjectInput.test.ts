@@ -82,6 +82,7 @@ it('选择末项写入 ID 并收起，点击输入框重新显示全部项目', 
   await nextTick();
   expect(panel.changed).toHaveBeenLastCalledWith('108');
   expect(panel.input.value).toBe('108');
+  expect(panel.input.labels?.[0].textContent).toContain(projects[7].name);
   expect(panel.list()).toBeNull();
   panel.input.click();
   await nextTick();
@@ -103,6 +104,17 @@ it('输入按 ID 或名称搜索，逐字输入保持焦点，未匹配 URL 原�
   expect(panel.props.modelValue).toBe(url);
   await panel.key('Enter');
   expect(panel.props.modelValue).toBe(url);
+});
+
+it('加载列表后为已保存的 ID 回显名称，编辑时使用原始 ID', async () => {
+  const panel = mount({ modelValue: '107', projects: [] });
+  expect(panel.input.value).toBe('107');
+  panel.props.projects = projects;
+  await nextTick();
+  expect(panel.input.labels?.[0].textContent).toContain('项目 7');
+  await panel.focus();
+  expect(panel.input.value).toBe('107');
+  expect(panel.changed).not.toHaveBeenCalled();
 });
 
 it('无候选仍支持手工项目 ID 和 URL', async () => {

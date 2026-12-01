@@ -39,6 +39,7 @@ import type {
 } from './types';
 import { defaultConfig, normalizeProjectPlatforms } from './types';
 
+export type QuickPanelStatuses = Record<'mcp' | 'projectScm' | 'logScm' | 'sqlpad', boolean | null>;
 export type LogMcpScanScope = 'first' | 'all';
 export const desktop = isTauri();
 // 浏览器预览使用独立本地存储；构建和外部程序调用始终只在桌面应用中执行。
@@ -190,12 +191,6 @@ export const api = {
   logMcpStatus() {
     return native<LogMcpStatus>('log_mcp_status');
   },
-  logMcpRawStatus() {
-    return native<boolean>('log_mcp_raw_status');
-  },
-  logMcpSetRaw(enabled: boolean) {
-    return native<boolean>('log_mcp_set_raw', { enabled });
-  },
   logMcpMatchLimit() {
     return native<number>('log_mcp_match_limit');
   },
@@ -247,8 +242,8 @@ export const api = {
   scmLogout() {
     return native<ScmStatus>('scm_logout');
   },
-  scmProjects() {
-    return native<ScmProject[]>('scm_projects');
+  scmProjects(projectName?: string) {
+    return native<ScmProject[]>('scm_projects', { projectName });
   },
   scmCreateProjectOptions() {
     return native<ScmCreateProjectOptions>('scm_create_project_options');
@@ -343,6 +338,12 @@ export const api = {
   },
   showMain(projectId?: string) {
     return native<void>('show_main_window', { projectId: projectId ?? null });
+  },
+  quickPanelSetMcpEnabled(enabled: boolean) {
+    return native<boolean>('quick_panel_set_mcp_enabled', { enabled });
+  },
+  quickPanelStatuses() {
+    return native<QuickPanelStatuses>('quick_panel_statuses');
   },
   hideQuickPanel() {
     return native<void>('hide_quick_panel');

@@ -300,7 +300,6 @@ onMounted(refresh);
             type="checkbox"
           />在此设备上记住登录（恢复选中的连接，免审批需重新开启）</label
         >
-        <p role="status" class="hint auth-note">尚未登录或会话已失效。</p>
         <div class="actions">
           <button type="submit" class="button small primary" :disabled="busy">登录 SQLPad</button>
         </div>

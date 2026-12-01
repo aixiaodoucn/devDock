@@ -7,7 +7,6 @@ const calls = vi.hoisted(() => ({
   mcpToolCatalog: vi.fn(),
   logMcpStatus: vi.fn(),
   logMcpScanScope: vi.fn(),
-  logMcpRawStatus: vi.fn(),
   logScmStatus: vi.fn(),
   logMcpToken: vi.fn(),
   mcpClientStatus: vi.fn(),

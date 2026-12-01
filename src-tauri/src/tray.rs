@@ -66,6 +66,73 @@ fn on_panel_main_thread(
 pub const TRAY_ID: &str = "dev-dock-tray";
 pub const QUICK_PANEL: &str = "quick-panel";
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuickPanelStatuses {
+    mcp: Option<bool>,
+    project_scm: Option<bool>,
+    log_scm: Option<bool>,
+    sqlpad: Option<bool>,
+}
+
+#[tauri::command]
+pub(crate) async fn quick_panel_statuses(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<QuickPanelStatuses> {
+    if window.label() != QUICK_PANEL {
+        return Err("请在托盘快捷面板读取状态".into());
+    }
+    let project = app.state::<crate::scm::Runtime>();
+    let log = app.state::<crate::scm::LogRuntime>();
+    let db = app.state::<crate::sqlpad::Runtime>();
+    let mcp = app.state::<crate::log_access::Runtime>().enabled_snapshot();
+    // 三个独立认证源并发验证，每项单独报告失败或超时。
+    let (project_scm, log_scm, sqlpad) = futures_util::future::join3(
+        bounded_status(project.connected_snapshot()),
+        bounded_status(log.connected_snapshot()),
+        bounded_status(db.connected_snapshot()),
+    )
+    .await;
+    Ok(QuickPanelStatuses {
+        mcp,
+        project_scm,
+        log_scm,
+        sqlpad,
+    })
+}
+
+async fn bounded_status(read: impl std::future::Future<Output = Option<bool>>) -> Option<bool> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn quick_panel_statuses_serializes_only_independent_flags() {
+        let mcp = crate::log_access::Runtime::default();
+        assert_eq!(mcp.enabled_snapshot(), Some(false));
+        let _busy = mcp.0.try_lock().unwrap();
+        let statuses = QuickPanelStatuses {
+            mcp: mcp.enabled_snapshot(),
+            project_scm: Some(true),
+            log_scm: Some(false),
+            sqlpad: None,
+        };
+        assert_eq!(
+            serde_json::to_value(statuses).unwrap(),
+            serde_json::json!({
+                "mcp": null, "projectScm": true, "logScm": false, "sqlpad": null
+            })
+        );
+    }
+}
+
 #[tauri::command]
 pub fn hide_quick_panel(app: AppHandle) -> Result<()> {
     #[cfg(target_os = "macos")]
