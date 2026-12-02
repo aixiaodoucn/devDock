@@ -125,7 +125,7 @@ onMounted(() => {
             当前日志策略：全文件扫描默认范围 · {{ scanScope }}；默认允许返回日志原文。
           </p>
           <p v-else-if="source === 'scm-project'">
-            使用「项目 SCM 登录」账号；创建、修改项目和解除模块关联需在主窗口逐次批准。
+            使用「项目 SCM 登录」账号。是否提示授权，由 MCP 客户端决定。
           </p>
           <p v-else-if="source === 'backend-git'">
             Git 预检和执行不弹桌面审批。请在客户端授权前核对项目、仓库、分支及是否推送。

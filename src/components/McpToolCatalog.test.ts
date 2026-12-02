@@ -89,7 +89,7 @@ it('项目 SCM 与 Git 有独立分组及授权提示，不显示日志策略', 
   mount();
   await settle();
   const groups = root.querySelectorAll('.group');
-  expect(groups[0].textContent).toMatch(/项目 SCM.*项目站点.*主窗口逐次批准/s);
+  expect(groups[0].textContent).toMatch(/项目 SCM.*项目站点.*由 MCP 客户端决定/s);
   expect(groups[1].textContent).toMatch(/后端项目 Git.*本机.*不弹桌面审批/s);
   expect(root.textContent).not.toContain('当前日志策略');
 });

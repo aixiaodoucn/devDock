@@ -248,7 +248,7 @@ impl Session {
     }
 }
 
-// Jar 区分每次登录；指纹检测同一 Jar 中的会话轮换，两者均不会进入审批事件。
+// Jar 区分每次登录；指纹检测同一 Jar 中的会话轮换，两者均不对外返回。
 #[derive(Clone)]
 pub(crate) struct SessionBinding {
     pub site: String,
@@ -271,7 +271,7 @@ impl SessionBinding {
         {
             Ok(())
         } else {
-            Err("项目 SCM 会话已变更，请重新发起审批".into())
+            Err("项目 SCM 会话已变更，请重新发起操作".into())
         }
     }
 }
@@ -329,7 +329,7 @@ mod tests {
     use super::*;
     pub(super) const FORM: &str = r#"<select id='user' multiple><option value='a'>甲</option><option value='b'>乙</option></select><select id='mode' multiple><option value='9'>模块</option></select><select id='project_type'><option value='1'>修复</option></select><select id='level'><option value='D'>D</option><option selected value='C'>C</option></select><select id='test-level'><option value='2'>正常</option></select>"#;
     #[test]
-    fn approval_is_bound_to_login_instance_not_just_account_and_site() {
+    fn session_binding_checks_login_instance_not_just_account_and_site() {
         let session = || {
             new_session(
                 LoginPage::Projects,

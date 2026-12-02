@@ -149,15 +149,6 @@ export interface SqlpadExecutionDetail {
   result: unknown;
   error: string | null;
 }
-export interface BackendGitPendingApproval {
-  requestId: string;
-  tool: 'backend_git_prepare' | 'backend_git_execute' | 'scm_deploy_execute';
-  site: string;
-  account: string;
-  arguments: Record<string, unknown>;
-  expiresAt: number;
-}
-
 export interface SqlpadPendingApproval {
   requestId: string;
   connection: string;

@@ -32,7 +32,6 @@ import {
   History,
   GitBranch as GitBranchIcon,
 } from 'lucide-vue-next';
-import BackendGitApproval from './components/BackendGitApproval.vue';
 import SqlpadApproval from './components/SqlpadApproval.vue';
 import ProjectDialog from './components/ProjectDialog.vue';
 import GitBranch from './components/GitBranch.vue';
@@ -1290,7 +1289,6 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
       "
     />
     <SqlpadApproval v-if="desktop" />
-    <BackendGitApproval v-if="desktop" />
     <ProjectDialog
       v-if="editing"
       :project="editing"

@@ -730,8 +730,7 @@ fn project_write_errors_only_report_known_outcomes() {
     let args = json!({"projectId":"1","moduleId":"2","revision":"a".repeat(64)});
     sqlpad_test_runtime().block_on(async {
         for (error, expected) in [
-            ("用户已拒绝本次项目操作请求", "未执行操作"),
-            ("项目操作审批已过期或取消", "未执行操作"),
+            ("项目 SCM 会话已变更，请重新发起操作", "重新核对后再发起操作"),
             ("Conflict: 项目已变化，请重新读取编辑选项", "重新读取表单"),
             ("SCM unknown private detail", "勿自动重试"),
         ] {
