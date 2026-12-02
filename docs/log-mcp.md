@@ -18,8 +18,10 @@ Dev Dock 桌面端提供可选的本机 HTTP MCP 服务。它不调用模型、�
 | `scm_update_project` | 按 `projectId` 和最新 `revision` 增量修改：`changes` 改字段，`addModuleIds` 添加关联，`removeModuleIds` 解除关联。可组合，未指定的内容保持原样。 |
 | `scm_remove_project_module` | 使用 `projectId`、`moduleId`、`revision` 解除一个已有模块的关联，不删除 SCM 项目、本地目录或 Git 仓库。 |
 | `backend_git_prepare` | 按 DevDock 本机后端项目名准备批量 Git 操作。预检可能 fetch，因此先确认仓库范围。 |
-| `backend_git_execute` | 指定同一 `projectName` 和预检返回的 `planId`，在主窗口核对仓库、分支和是否推送后执行。 |
-| `backend_git_state` | 按 `projectName` 和 `planId` 查看任务进度。若因合并冲突暂停，到后端工作台处理。 |
+| `backend_git_execute` | 指定同一 `projectName` 和预检返回的 `planId` 执行计划，不弹桌面审批。 |
+| `backend_git_state` | 按 `projectName` 和 `planId` 查看任务进度，获取暂停仓库的 `repoId`。 |
+| `backend_git_pom_conflicts` | 只读查看暂停合并的 POM 冲突块、可识别的两侧版本和快照 `revision`，供 AI 提供建议。 |
+| `backend_git_resolve_pom` | 用户确认后，使用同一 `revision` 提交逐块选择；仅允许原计划不推送时调用。 |
 
 **修改 SCM 项目：** 先用 `scm_project_options` 读取目标项目的版本和候选 ID，再调用一次 `scm_update_project`。例如，把模块 `8` 换成 `7`，不改项目其他内容：
 
@@ -33,11 +35,15 @@ Dev Dock 桌面端提供可选的本机 HTTP MCP 服务。它不调用模型、�
 
 例如：“把后端项目「订单服务」中 SCM 项目 `123` 涉及的仓库切换到开发分支，不推送。”客户端先以 `{"projectName":"订单服务","operation":"switch-dev","scmProjectId":"123"}` 请求预检，再用计划 ID 请求执行。**项目名指本机 DevDock 后端项目，SCM 项目 ID 指远端需求项目**，不是仓库路径或分支名。本机名称缺失或重名时不会猜测目标。其他批量操作包含切到测试或 master 分支、合并到测试分支、推送开发分支及拉取当前分支。
 
-创建项目、更新项目和解除模块关联会使用当前项目 SCM 登录会话直接执行。是否在调用前提示确认，由 Claude Code 等客户端的工具权限设置决定。Git 预检和执行仍需在 DevDock 主窗口逐次确认。若写入已发出但未收到明确结果，请先回 SCM 或查看批次状态核对，不要直接重试。
+创建项目、更新项目和解除模块关联会使用当前项目 SCM 登录会话直接执行。是否在调用前提示确认，由 Claude Code 等客户端的工具权限设置决定。开发版 `devDock-dev` 和正式版 `devDock` 的 Git 预检和执行同样由客户端授权，不弹 DevDock 审批。执行仍需预检返回的有效计划 ID。若写入已发出但未收到明确结果，请先回 SCM 或查看批次状态核对，不要直接重试。
+
+**用 AI 辅助解决 POM 冲突：** 合并暂停后先用 `backend_git_state` 找到 `repoId`，再用 `backend_git_pom_conflicts` 读取冲突。Claude Code 应先列出建议采用的一侧和对应版本，等用户确认后，才对同一 `projectName`、`planId`、`repositoryId` 和 `revision` 调用 `backend_git_resolve_pom`，一次为所有可处理的块提交 `{path, line, side}`，其中 `side` 是 `test` 或 `development`。不会整份覆盖 POM，也不会改动不在冲突块里的版本。处理请求被受理后，用 `backend_git_state` 查看结果；若冲突已解决，原批次会继续执行尚未处理的仓库。不推送，也不自动处理其他文件冲突。
+
+桌面后端工作台的「推送测试分支」独立于合并：选择测试 SCM 项目和仓库，预检后确认即可将已配置的本地测试分支推送到对应远端同名分支，不用切换当前分支。不是强制推送；远端领先或分叉会拒绝。
 
 ### 测试项目编译部署
 
-桌面后端工作台的「编译部署」使用测试 SCM 项目的模块，不要求绑定本地仓库。默认每个模块单独一批；「与上一批并行」合并批次。确认页显示本次预检锁定的分支和环境。保持 DevDock 运行即可关闭弹框；重新打开可查看最近任务。任务和日志不是跨重启的历史记录，退出前请核对仍在运行的远端操作。
+桌面后端工作台的「编译部署」使用测试 SCM 项目的模块，不要求绑定本地仓库。默认每个模块单独一批；「与上一批并行」合并批次。点击「开始编译部署」后，DevDock 先在后台预检并锁定分支和环境；预检通过后直接提交任务并显示执行状态，不再弹出确认页。保持 DevDock 运行即可关闭弹框；重新打开可查看最近任务。任务和日志不是跨重启的历史记录，退出前请核对仍在运行的远端操作。
 
 **本机部署例外：** 对于必须通过专用流程发布的项目，可在当前用户的系统配置目录（`dirs::config_dir()`）下创建 `DevDock/scm-deploy-policy.json`。macOS 完整路径为 `~/Library/Application Support/DevDock/scm-deploy-policy.json`。文件保存在仓库外，开发版和正式版共用。示例：
 
@@ -51,10 +57,10 @@ Dev Dock 桌面端提供可选的本机 HTTP MCP 服务。它不调用模型、�
 
 站点主机名与项目 ID 同时匹配时，DevDock 禁止该项目自动部署，不影响其他站点的同编号项目。文件不存在表示没有本机禁用规则；文件存在但无效时，DevDock 会阻止新部署，避免忽略保护。更改规则不会撤销已经启动的远端操作。
 
-MCP 与弹框共用同一队列。弹框里，失败模块会暂停后续批次；处理原因后可以重试该模块，也可以在 SCM 核实模块的全部计划操作已经完成后选择「人工确认已完成」。不想继续时可以取消部署：DevDock 停止本地队列并允许新建计划，不会撤回已发给 SCM 的操作，重跑前请核对 SCM 状态。
+MCP 与弹框共用同一队列。选择「编译并部署」时，弹框分别显示编译和部署状态；SCM 明确返回编译失败时，显示原因和可用的日志入口，不再继续轮询该阶段。点击「刷新状态」会请求正在轮询的模块立即重读 SCM 日志，不会重新提交编译或部署。普通编译或部署日志持续读取失败时，模块转为「待人工核实」，可打开该阶段的 SCM 日志入口；日志列表里的其他运行结果不会被用来自动判定本次成功。失败模块会暂停后续批次；处理原因后可以重试该模块，也可以在 SCM 核实模块的全部计划操作已经完成后选择「人工确认已完成」。不想继续时可以取消部署：DevDock 停止本地队列并允许新建计划，不会撤回已发给 SCM 的操作，重跑前请核对 SCM 状态。
 
 1. `scm_deploy_prepare` 只读准备。例如 `{"projectId":"9081","batches":[[{"moduleName":"pos-job-center-api","action":"maven"}],[{"moduleName":"pos-job-center","action":"compile-release"},{"moduleName":"product-admin","action":"compile-release"}]]}`。可选动作：`compile`、`release`、`compile-release`、`maven`；仅支持页面明确提供的操作。最多 32 个模块，每批最多 4 个。
-2. `scm_deploy_execute` 接收 `planId`，开发版 `devDock-dev` 直接执行已预检的计划并返回 `taskId`，正式版仍需在主窗口确认。仅向受信任客户端开放开发版服务。同批模块并行，全部成功或人工确认已完成后才开始下一批；失败不自动重试。Maven 从提交前记录的固定日志偏移开始读取，匹配项目、模块和分支后，只有同一轮出现 `errno:0` 和 `deploy success` 才自动确认成功。遇到下一轮启动仍缺少本轮结果、无法读取提交前偏移或连续 120 秒没有新日志时，暂停队列并等待在弹框中核实。
+2. `scm_deploy_execute` 接收 `planId`，开发版 `devDock-dev` 和正式版 `devDock` 都会直接执行已预检的计划并返回 `taskId`，不会弹出桌面审批。仅向受信任客户端开放服务，调用授权由客户端控制。同批模块并行，全部成功或人工确认已完成后才开始下一批；失败不自动重试。Maven 从提交前记录的固定日志偏移开始读取，匹配项目、模块和分支后，只有同一轮出现 `errno:0` 和 `deploy success` 才自动确认成功。遇到下一轮启动仍缺少本轮结果、无法读取提交前偏移或连续 120 秒没有新日志时，暂停队列并等待在弹框中核实。
 3. `scm_deploy_status` 接收 `taskId`，查看各模块的阶段、状态和日志列表地址（如有）。`blocked` 表示等待处理失败模块，`cancelled` 表示本地队列已取消。Maven 单次日志响应超过 2 MiB 时，DevDock 用 8 MiB 上限从同一偏移补读一次；若仍超限，停止自动读取，标记为待人工核实并提供 SCM 项目页地址（`projectUrl`），不会重新触发发布。
 4. `scm_export_task_log` 例：`{"taskId":"<任务 ID>","moduleName":"pos-job-center","stage":"release"}`。阶段为 `compile`、`release` 或 `maven`。返回本机私有临时文件的 `filePath`，不返回 Cookie 或日志正文。普通任务可按本次运行标识补读；Maven 仅导出运行时采集的快照。每阶段保留最近约 128 KiB，内置脱敏不能替代人工审阅。可在失败行复制地址或导出分析提示，再按需交给本机 AI 客户端。
 

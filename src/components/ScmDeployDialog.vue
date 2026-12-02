@@ -50,11 +50,28 @@ const names: Record<string, string> = {
 };
 const label = (v: string) => names[v] || v;
 const isActiveTask = (status: string) => ['running', 'unverified', 'blocked'].includes(status);
+
+function jobStages(item: Item) {
+  if (item.action !== 'compile-release') {
+    return [{ stage: item.stage || item.action, status: item.status }];
+  }
+  // 进入部署阶段意味着编译及其完成标记已成功；编译失败时不会启动部署。
+  if (item.stage === 'release' || item.status === 'success') {
+    return [
+      { stage: 'compile', status: 'success' },
+      { stage: 'release', status: item.status },
+    ];
+  }
+  const releaseStatus = ['pending', 'running'].includes(item.status) ? 'pending' : 'skipped';
+  return [
+    { stage: 'compile', status: item.status },
+    { stage: 'release', status: releaseStatus },
+  ];
+}
 const dialog = ref<HTMLDialogElement>();
 const modules = ref<Module[]>([]),
   search = ref(''),
   batches = ref<Step[][]>([]),
-  planId = ref(''),
   taskId = ref('');
 const task = ref<Task>(),
   error = ref(''),
@@ -73,6 +90,7 @@ const selected = computed(() => new Set(batches.value.flat().map((s) => s.module
 const canCancel = computed(() => !!task.value && isActiveTask(task.value.status));
 const canResolve = computed(() => ['blocked', 'unverified'].includes(task.value?.status ?? ''));
 const confirmingCancel = ref(false);
+const refreshingLogs = ref(false);
 let disposed = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let refreshVersion = 0;
@@ -161,24 +179,6 @@ async function loadModules() {
   }
   batches.value = defaultBatches(modules.value);
 }
-async function prepare() {
-  await run(async () => {
-    const result = await invoke<{ planId: string; batches: (Module & Step)[][] }>(
-      'scm_deploy_prepare',
-      {
-        projectId: props.projectId,
-        batches: batches.value,
-      },
-    );
-    // 确认页必须展示后台冻结的环境和分支，不能沿用加载列表时的旧值。
-    const snapshot = new Map(result.batches.flat().map((m) => [m.moduleName, m]));
-    modules.value = modules.value.map((m) => snapshot.get(m.moduleName) ?? m);
-    batches.value = result.batches.map((batch) =>
-      batch.map(({ moduleName, action }) => ({ moduleName, action })),
-    );
-    planId.value = result.planId;
-  });
-}
 async function refreshTask() {
   clearTimeout(timer);
   const id = taskId.value;
@@ -196,6 +196,24 @@ async function refreshTask() {
     if (isCurrent()) error.value = `读取任务状态失败：${String(reason)}`;
   }
 }
+async function refreshLogs() {
+  const id = taskId.value;
+  if (!id || disposed || busy.value || refreshingLogs.value) return;
+  refreshingLogs.value = true;
+  error.value = '';
+  try {
+    await invoke('scm_deploy_refresh_logs', { taskId: id });
+    if (!disposed && taskId.value === id && task.value?.status !== 'cancelled') {
+      await refreshTask();
+    }
+  } catch (reason) {
+    if (!disposed && taskId.value === id && task.value?.status !== 'cancelled') {
+      error.value = `请求重读部署日志失败：${String(reason)}`;
+    }
+  } finally {
+    refreshingLogs.value = false;
+  }
+}
 async function cancelTask() {
   await run(async () => {
     const result = await invoke<Task>('scm_deploy_cancel', { taskId: taskId.value });
@@ -206,10 +224,16 @@ async function cancelTask() {
   });
 }
 async function start() {
+  if (!batches.value.length) return;
   await run(async () => {
-    taskId.value = await invoke<string>('scm_deploy_execute', { planId: planId.value });
+    // 直接提交仍使用后台预检生成的计划，不用列表中的分支与环境直接发起操作。
+    const { planId } = await invoke<{ planId: string }>('scm_deploy_prepare', {
+      projectId: props.projectId,
+      batches: batches.value,
+    });
+    if (disposed) return;
+    taskId.value = await invoke<string>('scm_deploy_execute', { planId });
     latestId.value = taskId.value;
-    planId.value = '';
     await refreshTask();
   });
 }
@@ -218,7 +242,6 @@ async function newPlan() {
     await loadModules();
     taskId.value = '';
     task.value = undefined;
-    planId.value = '';
   });
 }
 function argsFor(item: Item) {
@@ -306,15 +329,35 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <template v-if="taskId"
-        ><p>任务 {{ taskId }} · {{ task ? label(task.status) : '读取中' }}</p>
+        ><p>
+          任务 {{ taskId }} ·
+          <strong class="task-status" :data-status="task?.status">
+            {{ task ? label(task.status) : '读取中' }}
+            <span v-if="task?.status === 'running'" class="status-spinner" aria-hidden="true" />
+          </strong>
+        </p>
         <p v-if="canResolve">
           重试前请确认 SCM
           没有仍在运行的同一操作；仅在核实该模块的计划操作全部完成后，才使用人工确认。
         </p>
         <section v-for="item in task?.items" :key="item.moduleName" class="job">
-          <strong>{{ item.moduleName }}</strong> · {{ label(item.stage || item.action) }} ·
-          {{ label(item.status) }}
-          <p v-if="item.message">{{ item.message }}</p>
+          <strong>{{ item.moduleName }}</strong>
+          <dl class="job-stages">
+            <div v-for="step in jobStages(item)" :key="step.stage" class="job-stage">
+              <dt>{{ label(step.stage) }}</dt>
+              <dd :data-status="step.status">
+                {{ label(step.status) }}
+                <span v-if="step.status === 'running'" class="status-spinner" aria-hidden="true" />
+              </dd>
+            </div>
+          </dl>
+          <p
+            v-if="item.message && item.status !== 'running'"
+            class="job-message"
+            :data-status="item.status"
+          >
+            <strong v-if="item.status === 'failed'">失败原因：</strong>{{ item.message }}
+          </p>
           <template v-if="!item.startFailed && ['failed', 'unverified'].includes(item.status)"
             ><div v-if="itemUrl(item)" class="log">
               <code>{{ itemUrl(item) }}</code
@@ -335,6 +378,16 @@ onBeforeUnmount(() => {
               导出并复制分析提示
             </button></template
           >
+          <p
+            v-if="
+              item.status === 'unverified' &&
+              item.action === 'compile-release' &&
+              item.stage === 'compile'
+            "
+            class="job-message"
+          >
+            此批次尚未发起该模块的部署。只有在 SCM 核实编译和部署均已完成后，才能确认已完成。
+          </p>
           <div v-if="canResolve && ['failed', 'unverified'].includes(item.status)" class="controls">
             <button
               v-if="item.status === 'failed'"
@@ -359,120 +412,111 @@ onBeforeUnmount(() => {
         </section>
       </template>
       <template v-else>
-        <template v-if="!planId">
-          <div class="scope-controls">
-            <div class="scope-summary" aria-live="polite">
-              <strong>候选范围</strong>
-              <span>{{
-                developmentId && !showAll
-                  ? `开发 SCM ${developmentId} 涉及的模块`
-                  : `测试 SCM ${projectId} 的全部模块`
-              }}</span>
-            </div>
-            <label v-if="developmentId"
-              ><input type="checkbox" v-model="showAll" />显示全部测试模块</label
-            >
-            <button
-              v-if="latestId"
-              class="button small"
-              :disabled="busy"
-              @click="
-                taskId = latestId;
-                refreshTask();
-              "
-            >
-              查看最近任务
-            </button>
+        <div class="scope-controls">
+          <div class="scope-summary" aria-live="polite">
+            <strong>候选范围</strong>
+            <span>{{
+              developmentId && !showAll
+                ? `开发 SCM ${developmentId} 涉及的模块`
+                : `测试 SCM ${projectId} 的全部模块`
+            }}</span>
           </div>
+          <label v-if="developmentId"
+            ><input type="checkbox" v-model="showAll" />显示全部测试模块</label
+          >
+          <button
+            v-if="latestId"
+            class="button small"
+            :disabled="busy"
+            @click="
+              taskId = latestId;
+              refreshTask();
+            "
+          >
+            查看最近任务
+          </button>
+        </div>
+        <label
+          >选择模块 <input v-model="search" type="search" placeholder="搜索当前范围的模块"
+        /></label>
+        <div class="module-list">
           <label
-            >选择模块 <input v-model="search" type="search" placeholder="搜索当前范围的模块"
-          /></label>
-          <div class="module-list">
-            <label
-              v-for="m in filtered"
-              :key="m.gitId"
-              :class="{ checked: selected.has(m.moduleName) }"
-              ><input
-                type="checkbox"
-                :checked="selected.has(m.moduleName)"
-                :disabled="busy || !actions(m).length"
-                @change="toggle(m)"
-              /><span>{{ m.moduleName }}</span>
-              <small :title="m.branch">{{ m.branch }}</small></label
-            >
-            <p v-if="!filtered.length">{{ busy ? '正在加载…' : '无匹配模块' }}</p>
-          </div></template
-        >
-        <h3>{{ planId ? '确认执行计划' : '安排执行批次' }}</h3>
+            v-for="m in filtered"
+            :key="m.gitId"
+            :class="{ checked: selected.has(m.moduleName) }"
+            ><input
+              type="checkbox"
+              :checked="selected.has(m.moduleName)"
+              :disabled="busy || !actions(m).length"
+              @change="toggle(m)"
+            /><span>{{ m.moduleName }}</span> <small :title="m.branch">{{ m.branch }}</small></label
+          >
+          <p v-if="!filtered.length">{{ busy ? '正在加载…' : '无匹配模块' }}</p>
+        </div>
+        <h3>安排执行批次</h3>
         <small>批次顺序执行，同批并行；遇到失败时暂停后续批次，处理完后再继续。</small>
         <section v-for="(batch, index) in batches" :key="batch[0].moduleName" class="job">
           <div class="controls">
-            <strong>第 {{ index + 1 }} 批</strong
-            ><template v-if="!planId"
-              ><button
-                class="button small"
-                :disabled="
-                  busy || !index || batches[index - 1].length + batch.length > MAX_BATCH_SIZE
-                "
-                @click="join(index)"
-              >
-                与上一批并行
-              </button></template
+            <strong>第 {{ index + 1 }} 批</strong>
+            <button
+              class="button small"
+              :disabled="
+                busy || !index || batches[index - 1].length + batch.length > MAX_BATCH_SIZE
+              "
+              @click="join(index)"
             >
+              与上一批并行
+            </button>
           </div>
           <div v-for="(step, row) in batch" :key="step.moduleName" class="step">
             <div class="step-main">
               <strong>{{ step.moduleName }}</strong>
-              <small class="step-ip">{{ byName.get(step.moduleName)?.environment }}</small
-              ><span v-if="planId">{{ label(step.action) }}</span
-              ><select
-                v-else
+              <small class="step-ip">{{ byName.get(step.moduleName)?.environment }}</small>
+              <select
                 v-model="step.action"
                 :disabled="busy"
                 :aria-label="`${step.moduleName} 动作`"
               >
                 <option v-for="a in actions(byName.get(step.moduleName))" :key="a" :value="a">
                   {{ label(a) }}
-                </option></select
-              ><button
-                v-if="!planId"
+                </option>
+              </select>
+              <button
                 class="button small"
                 :disabled="busy || batch.length === 1"
                 @click="split(index, row)"
               >
                 {{ batch.length === 1 ? '已单独成批' : '单独成批' }}
               </button>
-              <template v-if="!planId">
-                <button
-                  v-for="offset in [-1, 1] as const"
-                  :key="offset"
-                  class="button small order-icon"
-                  :aria-label="`${offset < 0 ? '上移' : '下移'} ${step.moduleName}`"
-                  :title="
-                    offset < 0
-                      ? row === 0
-                        ? '移入上一批'
-                        : '在本批上移'
-                      : row === batch.length - 1
-                        ? '移入下一批'
-                        : '在本批下移'
-                  "
-                  :disabled="busy || !destination(index, row, offset)"
-                  @click="moveModule(index, row, offset)"
-                >
-                  <component :is="offset < 0 ? ArrowUp : ArrowDown" :size="14" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  class="button small order-icon"
-                  :disabled="busy"
-                  :aria-label="`从本次计划移除 ${step.moduleName}`"
-                  title="从本次计划移除"
-                  @click="removeModule(step.moduleName)"
-                >
-                  <Trash2 :size="14" aria-hidden="true" />
-                </button>
-              </template>
+              <button
+                v-for="offset in [-1, 1] as const"
+                :key="offset"
+                class="button small order-icon"
+                :aria-label="`${offset < 0 ? '上移' : '下移'} ${step.moduleName}`"
+                :title="
+                  offset < 0
+                    ? row === 0
+                      ? '移入上一批'
+                      : '在本批上移'
+                    : row === batch.length - 1
+                      ? '移入下一批'
+                      : '在本批下移'
+                "
+                :disabled="busy || !destination(index, row, offset)"
+                @click="moveModule(index, row, offset)"
+              >
+                <component :is="offset < 0 ? ArrowUp : ArrowDown" :size="14" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                class="button small order-icon"
+                :disabled="busy"
+                :aria-label="`从本次计划移除 ${step.moduleName}`"
+                title="从本次计划移除"
+                @click="removeModule(step.moduleName)"
+              >
+                <Trash2 :size="14" aria-hidden="true" />
+              </button>
             </div>
             <small class="step-branch">测试分支：{{ byName.get(step.moduleName)?.branch }}</small>
           </div>
@@ -481,18 +525,32 @@ onBeforeUnmount(() => {
     </div>
     <footer>
       <template v-if="taskId">
-        <button class="button" :disabled="busy" @click="refreshTask">刷新状态</button>
+        <button
+          class="button footer-refresh"
+          :disabled="busy || refreshingLogs"
+          :aria-busy="refreshingLogs"
+          @click="refreshLogs"
+        >
+          {{ refreshingLogs ? '刷新中…' : '刷新状态' }}
+        </button>
         <template v-if="canCancel">
           <template v-if="confirmingCancel">
             <span role="status"
               >只停止本地队列；已发给 SCM 的操作可能仍在运行，请核对后再重跑。</span
             >
-            <button class="button" :disabled="busy" @click="cancelTask">确认取消部署</button>
+            <button class="button footer-cancel" :disabled="busy" @click="cancelTask">
+              确认取消部署
+            </button>
             <button class="button" :disabled="busy" @click="confirmingCancel = false">
               返回任务
             </button>
           </template>
-          <button v-else class="button" :disabled="busy" @click="confirmingCancel = true">
+          <button
+            v-else
+            class="button footer-cancel"
+            :disabled="busy"
+            @click="confirmingCancel = true"
+          >
             取消部署
           </button>
         </template>
@@ -505,17 +563,10 @@ onBeforeUnmount(() => {
           新建计划
         </button>
       </template>
-      <template v-else>
-        <template v-if="planId"
-          ><button class="button" :disabled="busy" @click="planId = ''">返回调整</button
-          ><button class="button primary" :disabled="busy" @click="start">
-            确认执行
-          </button></template
-        ><button v-else class="button primary" :disabled="busy || !batches.length" @click="prepare">
-          下一步：核对部署计划
-        </button>
-      </template>
-      <button class="button small" :disabled="busy" @click="emit('close')">关闭</button>
+      <button v-else class="button primary" :disabled="busy || !batches.length" @click="start">
+        开始编译部署
+      </button>
+      <button class="button footer-close" :disabled="busy" @click="emit('close')">关闭</button>
     </footer>
   </dialog>
 </template>
@@ -560,6 +611,25 @@ onBeforeUnmount(() => {
   padding-top: 10px;
   border-top: 1px solid var(--line);
 }
+.footer-refresh {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+.footer-cancel {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+.footer-close {
+  background: color-mix(in srgb, var(--ink) 6%, var(--paper));
+  color: var(--ink);
+}
+.deploy-dialog
+  footer
+  .button:is(.footer-refresh, .footer-cancel, .footer-close):hover:not(:disabled) {
+  border-color: currentColor;
+}
 .module-list {
   max-height: 180px;
   overflow: auto;
@@ -599,6 +669,71 @@ onBeforeUnmount(() => {
 .job {
   border-top: 1px solid var(--line);
   padding: 6px 0;
+}
+.job-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+}
+.job-stage {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-subtle);
+}
+.job-stage dt {
+  color: var(--muted);
+}
+.job-stage dd {
+  margin: 0;
+  font-weight: 600;
+}
+.task-status[data-status='success'],
+.job-stage dd[data-status='success'] {
+  color: var(--success-text);
+}
+.task-status:is([data-status='failed'], [data-status='blocked']),
+.job-stage dd[data-status='failed'],
+.job-message[data-status='failed'] {
+  color: var(--danger);
+}
+.job-stage dd[data-status='running'] {
+  color: var(--accent-text);
+}
+.task-status[data-status='unverified'],
+.job-stage dd[data-status='unverified'] {
+  color: var(--warning-text);
+}
+.status-spinner {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  box-sizing: border-box;
+  margin-inline-start: 0.25em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  color: var(--accent-text);
+  vertical-align: -0.05em;
+  animation: status-spin 0.8s linear infinite;
+}
+@keyframes status-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .status-spinner {
+    animation: none;
+  }
+}
+.job-message {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
 }
 .step {
   margin-top: 6px;

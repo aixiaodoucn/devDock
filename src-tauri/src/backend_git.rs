@@ -1,5 +1,7 @@
 use crate::{config::Result, tasks};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -145,6 +147,7 @@ pub struct PomBlocksResolution {
     manual_remaining: bool,
 }
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PomBlockChoice {
     path: String,
     line: usize,
@@ -649,7 +652,7 @@ fn validate_push_remote(repo: &Repository) -> Result<()> {
     .unwrap_or_default()
         == "true"
     {
-        return Err("远端配置了 mirror 推送，无法保证只推送开发分支，请先整理远端配置".into());
+        return Err("远端配置了 mirror 推送，无法保证只推送指定分支，请先整理远端配置".into());
     }
     let fetch = run(path, &["remote", "get-url", "--all", &repo.remote], None)?;
     let push = run(
@@ -660,15 +663,19 @@ fn validate_push_remote(repo: &Repository) -> Result<()> {
     if fetch.lines().count() != 1 || push.lines().count() != 1 || fetch.is_empty() || fetch != push
     {
         return Err(
-            "推送开发分支要求唯一且一致的 fetch/push URL；请先整理远端 pushurl 配置".into(),
+            "推送指定分支要求唯一且一致的 fetch/push URL；请先整理远端 pushurl 配置".into(),
         );
     }
     Ok(())
 }
-fn push_remote_sha(repo: &Repository, check: impl Fn() -> Result<()>) -> Result<String> {
+fn push_remote_sha(
+    repo: &Repository,
+    branch_name: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<String> {
     check()?;
     validate_push_remote(repo)?;
-    let reference = format!("refs/heads/{}", repo.development_branch);
+    let reference = format!("refs/heads/{branch_name}");
     // 与 Task::check 共用取消回调，取消时 run_checked 会终止整个 Git 进程组。
     let output = run_checked(
         Path::new(&repo.path),
@@ -682,13 +689,13 @@ fn push_remote_sha(repo: &Repository, check: impl Fn() -> Result<()>) -> Result<
     let (oid, name) = lines
         .next()
         .and_then(|line| line.split_once('\t'))
-        .ok_or("远端开发分支响应无效")?;
+        .ok_or("远端分支响应无效")?;
     if lines.next().is_some()
         || name != reference
         || ![40, 64].contains(&oid.len())
         || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return Err("远端开发分支响应无效".into());
+        return Err("远端分支响应无效".into());
     }
     Ok(oid.into())
 }
@@ -699,6 +706,7 @@ fn validate_options(operation: &str, push: bool, keep_test_pom: bool) -> Result<
         "switch-master",
         "merge",
         "push-dev",
+        "push-test",
         "pull-current",
     ]
     .contains(&operation)
@@ -708,11 +716,11 @@ fn validate_options(operation: &str, push: bool, keep_test_pom: bool) -> Result<
     if keep_test_pom && operation != "merge" {
         return Err("仅合并计划支持保留测试分支 pom.xml".into());
     }
-    if operation == "push-dev" && !push {
-        return Err("推送开发分支必须显式确认 push=true".into());
+    if matches!(operation, "push-dev" | "push-test") && !push {
+        return Err("推送分支必须显式确认 push=true".into());
     }
-    if push && !["merge", "push-dev"].contains(&operation) {
-        return Err("仅合并或推送开发分支计划支持显式推送".into());
+    if push && !["merge", "push-dev", "push-test"].contains(&operation) {
+        return Err("仅合并或推送分支计划支持显式推送".into());
     }
     Ok(())
 }
@@ -734,6 +742,7 @@ fn snapshot_with_task(
         "switch-master",
         "merge",
         "push-dev",
+        "push-test",
         "pull-current",
     ]
     .contains(&operation)
@@ -752,20 +761,32 @@ fn snapshot_with_task(
         return pull_snapshot(repo, status, task);
     }
     // 测试/master 切换只依赖各自目标，保留真实当前分支作为重验来源。
-    if !["switch-test", "switch-master"].contains(&operation) {
+    if !["switch-test", "switch-master", "push-test"].contains(&operation) {
         valid_branch(path, &repo.development_branch)?;
     }
-    if operation == "push-dev" {
-        if status.current_branch != repo.development_branch {
-            return Err("推送开发分支要求当前就在配置的开发分支".into());
-        }
-        let source_sha = sha(path, &format!("refs/heads/{}", repo.development_branch))
-            .map_err(|_| "本地开发分支不存在".to_string())?;
-        if source_sha != status.head {
+    if matches!(operation, "push-dev" | "push-test") {
+        let (target_branch, branch_label) = if operation == "push-test" {
+            valid_branch(path, &repo.test_branch)?;
+            if repo.test_branch == repo.development_branch {
+                return Err("测试分支与开发分支相同，拒绝作为测试分支推送".into());
+            }
+            (&repo.test_branch, "测试分支")
+        } else {
+            if status.current_branch != repo.development_branch {
+                return Err("推送开发分支要求当前就在配置的开发分支".into());
+            }
+            (&repo.development_branch, "开发分支")
+        };
+        let source_ref = format!("refs/heads/{target_branch}");
+        let source_sha = run(path, &["show-ref", "--verify", "--hash", "--", &source_ref], task)
+            .map_err(|_| format!("本地{branch_label}不存在"))?;
+        if operation == "push-dev" && source_sha != status.head {
             return Err("开发分支与当前 HEAD 不一致，请重新准备".into());
         }
-        // 每次重验查询实际远端，避免仅依赖可能过期的 remote-tracking ref。
-        let remote_sha = push_remote_sha(repo, || task.map_or(Ok(()), tasks::Task::check))?;
+        // 精确快照只使用已配置分支的本地提交与实际远端引用。
+        let remote_sha = push_remote_sha(repo, target_branch, || {
+            task.map_or(Ok(()), tasks::Task::check)
+        })?;
         if !remote_sha.is_empty()
             && run(
                 path,
@@ -774,7 +795,7 @@ fn snapshot_with_task(
             )
             .is_err()
         {
-            return Err("远端开发分支领先或已分叉，请先同步或处理分支后重新准备".into());
+            return Err(format!("远端{branch_label}领先或已分叉，请先同步或处理分支后重新准备"));
         }
         let common = run(path, &["rev-parse", "--git-common-dir"], None)?;
         return Ok(PlanRepository {
@@ -786,7 +807,7 @@ fn snapshot_with_task(
             development_remote_sha: String::new(),
             development_remote_only: false,
             sync_development_branch: false,
-            target_branch: repo.development_branch.clone(),
+            target_branch: target_branch.clone(),
             target_sha: remote_sha.clone(),
             create_tracking: false,
             remote_sha,
@@ -1202,7 +1223,7 @@ fn prepare_plan(
             continue;
         }
         validate_remote(repo)?;
-        if operation == "push-dev" {
+        if matches!(operation.as_str(), "push-dev" | "push-test") {
             validate_push_remote(repo)?;
         }
         fetch_repositories.push(repo.clone());
@@ -2974,7 +2995,7 @@ fn perform_with_options(
         )?;
         return validate_checkout(saved, &saved.current_branch, &saved.remote_sha);
     }
-    if operation == "push-dev" {
+    if matches!(operation, "push-dev" | "push-test") {
         // 固定已确认的提交；即使之后本地 ref 更新也绝不推送未经确认的提交。
         // 禁止配置附带 tags、mirror 或递归推送其他仓库；不跳过 hooks/签名/SSH。
         return run(
@@ -2990,7 +3011,7 @@ fn perform_with_options(
                 &repo.remote,
                 &format!(
                     "{}:refs/heads/{}",
-                    saved.source_sha, repo.development_branch
+                    saved.source_sha, saved.target_branch
                 ),
             ],
             task,
@@ -3205,10 +3226,21 @@ fn validate_idle_worktree(
     task: Option<&tasks::Task>,
     check_ignored: bool,
 ) -> Result<()> {
+    validate_idle_worktree_with(worktree, task, check_ignored, || {
+        validate_worktree(saved, worktree, task)
+    })
+}
+
+fn validate_idle_worktree_with(
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+    check_ignored: bool,
+    validate_identity: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if !fs::symlink_metadata(worktree).is_ok_and(|metadata| metadata.is_dir()) {
         return Err("工作区路径不匹配，拒绝清理".into());
     }
-    validate_worktree(saved, worktree, task)?;
+    validate_identity()?;
     let git_dir = run(worktree, &["rev-parse", "--absolute-git-dir"], task)?;
     let mut args = vec![
         "status",
@@ -3486,11 +3518,289 @@ pub fn resolve_pom_blocks(
         WorktreeAction::ResolvePomBlocks(choices),
     )
 }
+const MCP_POM_UNAVAILABLE: &str =
+    "PomConflict: 当前没有可处理的 POM 冲突块，请检查 Git 状态或在工作台处理";
+const MCP_POM_STALE: &str = "PomConflict: POM 冲突快照已变化，请重新读取";
+pub(crate) const MCP_POM_PUSH: &str = "PomConflict: 仅允许续跑未开启推送的合并计划";
+pub(crate) const MCP_POM_UNBOUND: &str =
+    "PomConflict: 计划未执行、已过期或与项目配置、仓库或 SCM 会话不匹配";
+const MCP_POM_CHOICES: &str = "PomConflict: 必须为每个可处理的 POM 冲突块精确选择一次";
+pub(crate) const MCP_POM_FAILED: &str = "PomConflict: 无法处理 POM 冲突，请在工作台检查";
+pub(crate) const MAX_MCP_POM_CHOICES: usize = 128;
+const MAX_MCP_POM_PATH: usize = 1024;
+const MAX_MCP_POM_SELECTORS_BYTES: usize = 24 * 1024;
+const MAX_MCP_POM_PREVIEW_BYTES: usize = 96 * 1024;
+
+fn mcp_pom_revision(entry: &Entry, repo_id: &str, snapshot: &PomBlocksSnapshot) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        &entry.plan.plan_id,
+        &entry.plan.project_id,
+        repo_id,
+        entry.plan.push,
+        &entry.state.task_id,
+        snapshot,
+    ))
+    .map_err(|_| MCP_POM_FAILED)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn mcp_pom_snapshot<'a>(
+    entry: &'a Entry,
+    plan_id: &str,
+    project_id: &str,
+    repo_id: &str,
+    revision: Option<&str>,
+) -> Result<(usize, &'a PomBlocksSnapshot)> {
+    if entry.plan.plan_id != plan_id
+        || entry.state.plan_id != plan_id
+        || entry.plan.project_id != project_id
+        || entry.plan.operation != "merge"
+        || entry.state.status != "paused"
+        || entry.state.task_id.is_empty()
+    {
+        return Err(MCP_POM_UNAVAILABLE.into());
+    }
+    let index = entry
+        .state
+        .repositories
+        .iter()
+        .position(|r| r.repo_id == repo_id)
+        .ok_or(MCP_POM_UNAVAILABLE)?;
+    let result = &entry.state.repositories[index];
+    if entry
+        .plan
+        .repositories
+        .get(index)
+        .map(|r| r.repository.id.as_str())
+        != Some(repo_id)
+        || result.status != "error"
+        || result.worktree_path.is_empty()
+        || result.pom_blocks_resolution.is_none()
+    {
+        return Err(MCP_POM_UNAVAILABLE.into());
+    }
+    let snapshot = entry
+        .pom_blocks_snapshots
+        .get(repo_id)
+        .ok_or(MCP_POM_UNAVAILABLE)?;
+    if let Some(revision) = revision {
+        if entry.plan.push {
+            return Err(MCP_POM_PUSH.into());
+        }
+        if mcp_pom_revision(entry, repo_id, snapshot)? != revision {
+            return Err(MCP_POM_STALE.into());
+        }
+    }
+    Ok((index, snapshot))
+}
+
+pub(crate) fn mcp_pom_conflicts(
+    app: &AppHandle,
+    plan_id: &str,
+    project_id: &str,
+    repo_id: &str,
+) -> Result<Value> {
+    let operations = tasks::data_dir(app)
+        .map_err(|_| MCP_POM_FAILED)?
+        .join("backend-worktrees");
+    let (saved, worktree, index, snapshot, revision, _guard) = {
+        let runtime = app.state::<Runtime>();
+        let entries = runtime.entries.lock().map_err(|_| MCP_POM_FAILED)?;
+        let entry = entries.get(plan_id).ok_or(MCP_POM_UNAVAILABLE)?;
+        let (index, snapshot) = mcp_pom_snapshot(entry, plan_id, project_id, repo_id, None)?;
+        let saved = &entry.plan.repositories[index];
+        let guard = RepositoryGuard::acquire(&saved.common_dir).map_err(|_| MCP_POM_UNAVAILABLE)?;
+        (
+            saved.clone(),
+            PathBuf::from(&entry.state.repositories[index].worktree_path),
+            index,
+            snapshot.clone(),
+            mcp_pom_revision(entry, repo_id, snapshot)?,
+            guard,
+        )
+    };
+    if !retained_worktree_is_safe(
+        &operations,
+        &operations.join(plan_id),
+        index,
+        &worktree,
+        &saved,
+    ) {
+        return Err(MCP_POM_STALE.into());
+    }
+    let files = recover_pom_blocks(&saved, &worktree, &snapshot, None).ok_or(MCP_POM_STALE)?;
+    Ok(json!({
+        "projectId": project_id, "planId": plan_id, "repositoryId": repo_id,
+        "revision": revision, "manualRemaining": snapshot.manual_remaining,
+        "files": mcp_pom_files(files.iter().map(|file| &file.preview))?,
+    }))
+}
+
+pub(crate) struct McpPomBinding<'a> {
+    pub project_id: &'a str,
+    pub revision: &'a str,
+    pub revalidate: &'a dyn Fn() -> Result<()>,
+}
+
+pub(crate) fn mcp_resolve_pom(
+    app: &AppHandle,
+    plan_id: String,
+    repo_id: String,
+    choices: Vec<PomBlockChoice>,
+    binding: McpPomBinding<'_>,
+) -> Result<()> {
+    finish_worktree_checked(
+        app,
+        plan_id,
+        repo_id,
+        WorktreeAction::ResolvePomBlocks(choices),
+        Some(binding),
+    )
+    .map_err(|error| match error.as_str() {
+        MCP_POM_UNAVAILABLE | MCP_POM_STALE | MCP_POM_PUSH | MCP_POM_CHOICES | MCP_POM_UNBOUND => {
+            error
+        }
+        _ => MCP_POM_FAILED.into(),
+    })
+}
+
+fn mcp_pom_path_is_bounded(path: &str) -> bool {
+    path.chars().count() <= MAX_MCP_POM_PATH
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && path.rsplit('/').next() == Some("pom.xml")
+}
+
+impl PomBlockChoice {
+    pub(crate) fn valid_mcp_selector(&self) -> bool {
+        (1..=u32::MAX as usize).contains(&self.line) && mcp_pom_path_is_bounded(&self.path)
+    }
+}
+
+fn mcp_pom_selectors<'a>(
+    files: impl IntoIterator<Item = &'a PomConflictFile>,
+) -> Result<HashSet<(&'a str, usize)>> {
+    let mut selectors = HashSet::new();
+    let mut choice_bytes = 0;
+    for file in files {
+        if !mcp_pom_path_is_bounded(&file.path) || file.blocks.is_empty() {
+            return Err(MCP_POM_UNAVAILABLE.into());
+        }
+        // 每块都会在写请求中重复路径，给 JSON 字段、转义、计划和 RPC 封装留空间。
+        let selector_bytes = file.path.len() + file.path.matches('"').count() + 64;
+        for block in &file.blocks {
+            choice_bytes += selector_bytes;
+            if choice_bytes > MAX_MCP_POM_SELECTORS_BYTES
+                || selectors.len() >= MAX_MCP_POM_CHOICES
+                || !selectors.insert((file.path.as_str(), block.line))
+            {
+                return Err(MCP_POM_UNAVAILABLE.into());
+            }
+        }
+    }
+    if selectors.is_empty() {
+        return Err(MCP_POM_UNAVAILABLE.into());
+    }
+    Ok(selectors)
+}
+
+fn validate_pom_choices<'a>(
+    files: impl IntoIterator<Item = &'a PomConflictFile>,
+    choices: &[PomBlockChoice],
+) -> Result<()> {
+    let mut selectors = mcp_pom_selectors(files)?;
+    if selectors.len() != choices.len()
+        || choices
+            .iter()
+            .any(|choice| !selectors.remove(&(choice.path.as_str(), choice.line)))
+    {
+        return Err(MCP_POM_CHOICES.into());
+    }
+    Ok(())
+}
+
+fn mcp_pom_files<'a>(
+    files: impl Iterator<Item = &'a PomConflictFile> + Clone,
+) -> Result<Vec<Value>> {
+    // 不截断选择器：读回的集合必须可以原样逐块应用，超限时转人工处理。
+    mcp_pom_selectors(files.clone())?;
+    let output = files
+        .map(|file| {
+            let blocks = file
+                .blocks
+                .iter()
+                .map(|block| {
+                    let mut result = json!({
+                        "line": block.line,
+                        "testValues": mcp_pom_values(&block.test_content),
+                        "developmentValues": mcp_pom_values(&block.development_content),
+                    });
+                    if let Some(context) = block
+                        .context
+                        .as_deref()
+                        .filter(|text| text.len() <= 256 && !text.chars().any(char::is_control))
+                    {
+                        result["context"] = json!(context);
+                    }
+                    result
+                })
+                .collect::<Vec<_>>();
+            json!({"path": file.path, "blocks": blocks})
+        })
+        .collect::<Vec<_>>();
+    if serde_json::to_vec(&output).map_err(|_| MCP_POM_FAILED)?.len() > MAX_MCP_POM_PREVIEW_BYTES {
+        return Err(MCP_POM_UNAVAILABLE.into());
+    }
+    Ok(output)
+}
+
+fn mcp_pom_values(fragment: &str) -> Vec<Value> {
+    // 只投影有限的 Maven 版本标量；注释、CDATA、任意 XML 字段和原始 diff 不出工具。
+    static VERSION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?s)<!--.*?(?:-->|\z)|<!\[CDATA\[.*?(?:\]\]>|\z)|<\?.*?(?:\?>|\z)|",
+            r"<([A-Za-z_][A-Za-z0-9_.-]{0,63})>\s*([A-Za-z0-9_.$+{},()\[\]-]{1,96})\s*",
+            r"</([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*>",
+        ))
+        .expect("Maven version scalar pattern")
+    });
+    VERSION
+        .captures_iter(fragment)
+        .filter_map(|captures| {
+            let element = captures.get(1)?.as_str();
+            let value = captures.get(2)?.as_str();
+            let version_property = element.to_ascii_lowercase();
+            if captures.get(3)?.as_str() != element
+                || !(version_property == "version"
+                    || element == "revision"
+                    || element == "changelist"
+                    || element == "sha1"
+                    || version_property.ends_with(".version")
+                    || version_property.ends_with("-version")
+                    || element.ends_with("Version"))
+            {
+                return None;
+            }
+            Some(json!({"element": element, "value": value}))
+        })
+        .take(4)
+        .collect()
+}
+
 enum WorktreeAction {
     Abort,
     Complete,
     ResolvePom(PomSide),
     ResolvePomBlocks(Vec<PomBlockChoice>),
+}
+
+#[derive(Debug)]
+enum WorktreeOutcome {
+    Finished,
+    ManualRemaining,
+    RecoveredCompletion,
+    RetainedIgnored,
 }
 fn operation_directory_is_safe(base: &Path, operation: &Path) -> bool {
     (|| -> Option<bool> {
@@ -3522,6 +3832,19 @@ fn operation_worktree_is_safe(
                 .is_ok_and(|worktree| worktree == operation.join(index))
         })
 }
+fn recoverable_worktree_path(
+    operations: &Path,
+    operation: &Path,
+    index: usize,
+    worktree: &Path,
+) -> bool {
+    operation_worktree_is_safe(operations, operation, index, worktree)
+        || (operation_directory_is_safe(operations, operation)
+            && worktree == operation.join(index.to_string())
+            && fs::symlink_metadata(worktree)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+}
+
 // 已经登记的临时工作树必须由原计划处理，不能当作用户工作树复用。
 fn outside_operation_directory(operations: &Path, worktree: &Path) -> bool {
     if worktree.starts_with(operations) {
@@ -3676,12 +3999,12 @@ fn record_worktree_outcome(
     entry: &mut Entry,
     index: usize,
     action: &WorktreeAction,
-    outcome: &Result<bool>,
+    outcome: &Result<WorktreeOutcome>,
 ) -> Vec<usize> {
     entry.state.status = "paused".into();
     let result = &mut entry.state.repositories[index];
     match outcome {
-        Ok(true) => {
+        Ok(WorktreeOutcome::ManualRemaining) => {
             result.status = "error".into();
             result.message = "所选 POM 冲突块已暂存，请在工作区手工解决其余冲突".into();
             return Vec::new();
@@ -3691,9 +4014,23 @@ fn record_worktree_outcome(
             result.message = error.clone();
             return Vec::new();
         }
-        Ok(false) => {}
+        Ok(
+            WorktreeOutcome::Finished
+            | WorktreeOutcome::RecoveredCompletion
+            | WorktreeOutcome::RetainedIgnored,
+        ) => {}
     }
     let (status, message) = match action {
+        WorktreeAction::Complete if matches!(outcome, Ok(WorktreeOutcome::RetainedIgnored)) => (
+            "success",
+            "手工合并已完成，测试分支已解除占用，未自动推送。含 Git 忽略文件的工作区已保留：",
+        ),
+        WorktreeAction::Complete if matches!(outcome, Ok(WorktreeOutcome::RecoveredCompletion)) => {
+            (
+                "success",
+                "已确认本地测试分支包含本次合并，已清除失效的工作区记录（未推送）",
+            )
+        }
         WorktreeAction::Abort => ("aborted", "本次 merge 已中止，工作区已清理"),
         WorktreeAction::Complete => ("success", "手工提交已确认，工作区已清理；未自动推送"),
         WorktreeAction::ResolvePom(_) => ("success", "已按所选 POM 版本完成合并"),
@@ -3701,6 +4038,9 @@ fn record_worktree_outcome(
     };
     result.status = status.into();
     result.message = message.into();
+    if matches!(outcome, Ok(WorktreeOutcome::RetainedIgnored)) {
+        result.message.push_str(&result.worktree_path);
+    }
     result.worktree_path.clear();
     if entry
         .state
@@ -3730,17 +4070,46 @@ fn record_worktree_outcome(
         }
     }
 }
+fn allows_worktree_recovery(entry: &Entry, index: usize, action: &WorktreeAction) -> bool {
+    matches!(action, WorktreeAction::Complete)
+        && entry.state.status == "paused"
+        && entry.state.repositories[index].status == "error"
+        && entry.plan.operation == "merge"
+        && !entry.plan.push
+        && entry.plan.repositories[index].existing_worktree_path.is_none()
+}
+
 fn finish_worktree(
     app: &AppHandle,
     plan_id: String,
     repo_id: String,
     action: WorktreeAction,
 ) -> Result<()> {
+    finish_worktree_checked(app, plan_id, repo_id, action, None)
+}
+
+fn finish_worktree_checked(
+    app: &AppHandle,
+    plan_id: String,
+    repo_id: String,
+    action: WorktreeAction,
+    mcp: Option<McpPomBinding<'_>>,
+) -> Result<()> {
     let operations = tasks::data_dir(app)?.join("backend-worktrees");
-    let (saved, worktree, index, project_id, pom_snapshot, blocks_snapshot, push, guard) = {
+    let (saved, worktree, index, project_id, pom_snapshot, blocks_snapshot, push, recover, guard) = {
         let runtime = app.state::<Runtime>();
-        let mut entries = runtime.entries.lock().unwrap();
+        let mut entries = runtime.entries.lock().map_err(|_| "无法读取 Git 计划")?;
         let entry = entries.get_mut(&plan_id).ok_or("计划不存在")?;
+        if let Some(binding) = &mcp {
+            // 必须与获取 resolver 快照、占用工作区处在同一把计划锁内。
+            mcp_pom_snapshot(
+                entry,
+                &plan_id,
+                binding.project_id,
+                &repo_id,
+                Some(binding.revision),
+            )?;
+        }
         if entry.state.status == "running" || entry.state.status == "aborting" {
             return Err("请先等待任务结束".into());
         }
@@ -3796,28 +4165,59 @@ fn finish_worktree(
             pom_snapshot,
             blocks_snapshot,
             entry.plan.push,
+            allows_worktree_recovery(entry, index, &action),
             RepositoryGuard::acquire(&entry.plan.repositories[index].common_dir)?,
         );
         entry.state.status = "aborting".into();
         value
     };
     let operation = operations.join(&plan_id);
-    if !retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved) {
+    if !(retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved)
+        || (recover && recoverable_worktree_path(&operations, &operation, index, &worktree)))
+    {
         update(app, &plan_id, |s| s.status = "paused".into());
-        return Err("无法确认本次工作区，拒绝处理".into());
+        return Err(if mcp.is_some() {
+            MCP_POM_STALE
+        } else {
+            "无法确认本次工作区，拒绝处理"
+        }
+        .into());
+    }
+    let mcp_resolve = mcp.is_some();
+    if let Some(binding) = mcp {
+        // 接收之前先复核磁盘和完整选择；后台真正写入前再走原 resolver 的校验。
+        let validation = match (&action, &blocks_snapshot) {
+            (WorktreeAction::ResolvePomBlocks(choices), Some(expected)) => {
+                recover_pom_blocks(&saved, &worktree, expected, None)
+                    .ok_or_else(|| MCP_POM_STALE.to_owned())
+                    .and_then(|files| {
+                        validate_pom_choices(files.iter().map(|file| &file.preview), choices)
+                    })
+            }
+            _ => Err(MCP_POM_UNAVAILABLE.into()),
+        };
+        if let Err(error) =
+            validation.and_then(|()| (binding.revalidate)().map_err(|_| MCP_POM_UNBOUND.into()))
+        {
+            update(app, &plan_id, |s| s.status = "paused".into());
+            return Err(error);
+        }
     }
     let id = plan_id.clone();
     let result = tasks::run_backend(app.clone(), project_id, move |task| {
         update(&task.app, &id, |s| s.task_id = task.id.clone());
-        let outcome = if !retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved) {
+        let recover =
+            recover && recoverable_worktree_path(&operations, &operation, index, &worktree);
+        let outcome = if !recover
+            && !retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved)
+        {
             Err("无法确认本次工作区，拒绝处理".into())
         } else {
             match &action {
-                WorktreeAction::Abort => {
-                    abort_worktree(&saved, &worktree, Some(task)).map(|()| false)
-                }
+                WorktreeAction::Abort => abort_worktree(&saved, &worktree, Some(task))
+                    .map(|()| WorktreeOutcome::Finished),
                 WorktreeAction::Complete => {
-                    complete_worktree(&saved, &worktree, Some(task)).map(|()| false)
+                    complete_retained_worktree(&saved, &worktree, recover, Some(task))
                 }
                 WorktreeAction::ResolvePom(side) => resolve_pom_worktree(
                     &saved,
@@ -3827,7 +4227,7 @@ fn finish_worktree(
                     push,
                     Some(task),
                 )
-                .map(|()| false),
+                .map(|()| WorktreeOutcome::Finished),
                 WorktreeAction::ResolvePomBlocks(choices) => resolve_pom_blocks_worktree(
                     &saved,
                     &worktree,
@@ -3835,11 +4235,18 @@ fn finish_worktree(
                     choices,
                     push,
                     Some(task),
-                ),
+                )
+                .map(|manual_remaining| {
+                    if manual_remaining {
+                        WorktreeOutcome::ManualRemaining
+                    } else {
+                        WorktreeOutcome::Finished
+                    }
+                }),
             }
         };
         drop(guard);
-        let manual_remaining = matches!(outcome, Ok(true));
+        let manual_remaining = matches!(outcome, Ok(WorktreeOutcome::ManualRemaining));
         let mut recovered = None;
         let files = if (outcome.is_err() || manual_remaining)
             && retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved)
@@ -3874,6 +4281,10 @@ fn finish_worktree(
                 }
             }
             let indices = record_worktree_outcome(entry, index, &action, &outcome);
+            if mcp_resolve && outcome.is_err() {
+                // 计划状态可由 MCP 查询；原始诊断只留在本机任务日志。
+                entry.state.repositories[index].message = MCP_POM_FAILED.into();
+            }
             if !indices.is_empty() {
                 resume = Some((entry.plan.clone(), indices));
             }
@@ -4096,13 +4507,24 @@ fn validate_worktree(
     task: Option<&tasks::Task>,
 ) -> Result<()> {
     // 验证分支、Git common-dir 和根身份，永不触及用户原仓库。
+    validate_worktree_identity(saved, worktree, task)?;
+    if branch(worktree) != saved.target_branch {
+        return Err("工作区身份不匹配，拒绝处理".into());
+    }
+    Ok(())
+}
+
+fn validate_worktree_identity(
+    saved: &PlanRepository,
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+) -> Result<()> {
     let canonical_path = canonical(worktree)?;
     let wrong_path = match saved.existing_worktree_path.as_deref() {
         Some(existing) => existing != canonical_path.as_str(),
         None => canonical_path == saved.root,
     };
-    if wrong_path || root(worktree)? != canonical_path || branch(worktree) != saved.target_branch
-    {
+    if wrong_path || root(worktree)? != canonical_path {
         return Err("工作区身份不匹配，拒绝处理".into());
     }
     let common = run(worktree, &["rev-parse", "--git-common-dir"], task)?;
@@ -4111,11 +4533,151 @@ fn validate_worktree(
     }
     Ok(())
 }
-fn complete_worktree(
+fn complete_retained_worktree(
+    saved: &PlanRepository,
+    worktree: &Path,
+    allow_recovery: bool,
+    task: Option<&tasks::Task>,
+) -> Result<WorktreeOutcome> {
+    if allow_recovery
+        && fs::symlink_metadata(worktree.join(".git"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        confirm_unregistered_merge(saved, worktree, task)?;
+        return Ok(WorktreeOutcome::RecoveredCompletion);
+    }
+    if saved.existing_worktree_path.is_none()
+        && run(
+            worktree,
+            &["rev-parse", "--symbolic-full-name", "HEAD"],
+            task,
+        )? == "HEAD"
+    {
+        return confirm_retained_ignored_worktree(saved, worktree, task);
+    }
+    complete_worktree(saved, worktree, task)
+}
+
+const RETAIN_IGNORED_REFLOG: &str = "dev-dock: retain ignored worktree files";
+
+fn confirm_retained_ignored_worktree(
+    saved: &PlanRepository,
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+) -> Result<WorktreeOutcome> {
+    // HEAD 解除占用和状态落盘之间若退出，只认本工作树最后一条 DevDock 操作。
+    validate_idle_worktree_with(worktree, task, false, || {
+        validate_worktree_identity(saved, worktree, task)
+    })?;
+    let head = sha(worktree, "HEAD")?;
+    let target = format!("refs/heads/{}", saved.target_branch);
+    let reflog = run(
+        worktree,
+        &["reflog", "show", "-1", "--format=%H%x00%gs", "HEAD"],
+        task,
+    )?;
+    if reflog != format!("{head}\0{RETAIN_IGNORED_REFLOG}")
+        || sha(worktree, &target)? != head
+        || run(
+            worktree,
+            &["rev-parse", "--symbolic-full-name", "HEAD"],
+            task,
+        )? != "HEAD"
+        || sha(worktree, "HEAD")? != head
+    {
+        return Err("无法确认工作区由本次合并解除分支占用，已保留".into());
+    }
+    validate_completion_ancestry(saved, worktree, &head, task)?;
+    Ok(WorktreeOutcome::RetainedIgnored)
+}
+
+fn confirm_unregistered_merge(
     saved: &PlanRepository,
     worktree: &Path,
     task: Option<&tasks::Task>,
 ) -> Result<()> {
+    let path = Path::new(&saved.root);
+    if root(Path::new(&saved.repository.path))? != saved.root
+        || root(path)? != saved.root
+        || repository_common_dir(path)? != saved.common_dir
+    {
+        return Err("原仓库身份不匹配，已保留工作区记录".into());
+    }
+    // Git 仍登记的工作树（包括标记为 prunable 的）必须按正常流程处理。
+    let canonical_worktree = worktree
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(worktree.file_name())
+        .map(|(parent, name)| parent.join(name))
+        .ok_or("无法确认本次工作区路径")?;
+    let list = run(path, &["worktree", "list", "--porcelain", "-z"], task)?;
+    if list.split('\0').any(|line| {
+        line.strip_prefix("worktree ").is_some_and(|registered| {
+            let registered = Path::new(registered);
+            registered == worktree
+                || registered == canonical_worktree
+                || registered
+                    .canonicalize()
+                    .is_ok_and(|path| path == canonical_worktree)
+        })
+    }) {
+        return Err("Git 仍登记本次工作区，请先检查工作区状态".into());
+    }
+    let target_ref = format!("refs/heads/{}", saved.target_branch);
+    let read_head = || run(path, &["show-ref", "--verify", "--hash", "--", &target_ref], task);
+    let head = read_head()?;
+    let target = merge_target(saved);
+    let source = merge_source(saved);
+    validate_completion_ancestry(saved, path, &head, task)
+        .map_err(|_| "无法确认本地测试分支包含本次计划提交，已保留工作区记录".to_string())?;
+    // 检查第一父链，允许合并完成后追加提交，同时排除无关分支中的同名合并。
+    let history = run(
+        path,
+        &[
+            "--no-replace-objects",
+            "rev-list",
+            "--first-parent",
+            "--parents",
+            &format!("{target}..{head}"),
+            "--",
+        ],
+        task,
+    )?;
+    let parents = format!("{target} {source}");
+    let merged = history.lines().any(|line| {
+        line.split_once(' ')
+            .is_some_and(|(_, actual_parents)| actual_parents == parents)
+    });
+    let followed_source = history
+        .lines()
+        .any(|line| line.split(' ').next() == Some(source));
+    if !(merged
+        || (followed_source
+            && run(
+                path,
+                &[
+                    "--no-replace-objects",
+                    "merge-base",
+                    "--is-ancestor",
+                    "--",
+                    target,
+                    source,
+                ],
+                task,
+            )
+            .is_ok()))
+        || read_head()? != head
+    {
+        return Err("无法确认本地测试分支已完成本次合并，已保留工作区记录".into());
+    }
+    Ok(())
+}
+
+fn complete_worktree(
+    saved: &PlanRepository,
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+) -> Result<WorktreeOutcome> {
     validate_worktree(saved, worktree, task)?;
     for name in ["rebase-merge", "rebase-apply"] {
         let marker = run(worktree, &["rev-parse", "--git-path", name], task)?;
@@ -4135,17 +4697,29 @@ fn complete_worktree(
         if !run(worktree, &["ls-files", "--unmerged", "-z"], task)?.is_empty() {
             return Err("请先解决并暂存所有冲突文件，工作区已保留".into());
         }
-        let mut untracked = vec!["ls-files", "--others", "--directory", "-z"];
-        if saved.existing_worktree_path.is_some() {
-            untracked.push("--exclude-standard");
-        }
         if !run(
             worktree,
-            &["diff", "--name-only", "-z", "--ignore-submodules=none", "--"],
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--ignore-submodules=none",
+                "--",
+            ],
             task,
         )?
         .is_empty()
-            || !run(worktree, &untracked, task)?
+            || !run(
+                worktree,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--directory",
+                    "--exclude-standard",
+                    "-z",
+                ],
+                task,
+            )?
             .is_empty()
         {
             return Err("工作区仍有未暂存修改或未跟踪文件，已保留".into());
@@ -4153,24 +4727,56 @@ fn complete_worktree(
         run(worktree, &["commit", "--no-edit"], task)?;
     }
     let head = sha(worktree, "HEAD")?;
-    for baseline in [&saved.source_sha, &saved.target_sha]
-        .into_iter()
-        .chain(saved.sync_test_branch.then_some(&saved.remote_sha))
-        .chain(
-            saved
-                .sync_development_branch
-                .then_some(&saved.development_remote_sha),
-        )
+    validate_completion_ancestry(saved, worktree, &head, task)?;
+    validate_idle_worktree(saved, worktree, task, false)?;
+    if saved.existing_worktree_path.is_some() {
+        return Ok(WorktreeOutcome::Finished);
+    }
+    // 普通 worktree remove 也会删除被忽略的文件；发现这些文件时只解除分支占用。
+    let status = run_bytes(
+        worktree,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "--ignored=matching",
+            "-z",
+        ],
+        || task.map_or(Ok(()), tasks::Task::check),
+    )?;
+    if status
+        .split(|byte| *byte == 0)
+        .any(|entry| !entry.is_empty() && !entry.starts_with(b"!! "))
     {
+        return Err("工作区仍有改动或未跟踪文件，已保留".into());
+    }
+    if !status.is_empty() {
+        let target = format!("refs/heads/{}", saved.target_branch);
+        if run(worktree, &["symbolic-ref", "--no-recurse", "HEAD"], task)? != target
+            || sha(worktree, &target)? != head
+        {
+            return Err("测试分支或工作区 HEAD 已变化，工作区已保留".into());
+        }
+        task.map_or(Ok(()), tasks::Task::check)?;
+        // 不运行 checkout：用旧提交校验只更新工作树的 HEAD，不修改分支引用、索引或文件。
+        // 写入开始后等待 Git 返回结果，避免在分支已经解除占用后将操作记为取消。
         run(
             worktree,
-            &["merge-base", "--is-ancestor", baseline, &head],
-            task,
-        )?;
-    }
-    validate_worktree_cleanup(saved, worktree, task)?;
-    if saved.existing_worktree_path.is_some() {
-        return Ok(());
+            &[
+                "update-ref",
+                "--no-deref",
+                "--create-reflog",
+                "-m",
+                RETAIN_IGNORED_REFLOG,
+                "HEAD",
+                &head,
+                &head,
+            ],
+            None,
+        )
+        .map_err(|error| format!("合并已完成，但未能解除测试分支占用；工作区已保留。{error}"))?;
+        return Ok(WorktreeOutcome::RetainedIgnored);
     }
     run(
         Path::new(&saved.root),
@@ -4181,8 +4787,28 @@ fn complete_worktree(
             worktree.to_str().ok_or("路径编码无效")?,
         ],
         task,
-    )
-    .map(|_| ())
+    )?;
+    Ok(WorktreeOutcome::Finished)
+}
+
+fn validate_completion_ancestry(
+    saved: &PlanRepository,
+    path: &Path,
+    head: &str,
+    task: Option<&tasks::Task>,
+) -> Result<()> {
+    for baseline in [&saved.source_sha, &saved.target_sha]
+        .into_iter()
+        .chain(saved.sync_test_branch.then_some(&saved.remote_sha))
+        .chain(
+            saved
+                .sync_development_branch
+                .then_some(&saved.development_remote_sha),
+        )
+    {
+        run(path, &["merge-base", "--is-ancestor", baseline, head], task)?;
+    }
+    Ok(())
 }
 fn abort_worktree(
     saved: &PlanRepository,
@@ -4667,6 +5293,37 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn push_test_uses_only_the_saved_test_ref_without_switching() {
+        let (dir, repo, remote) = push_fixture(true);
+        let remote_dev = sha(remote.path(), "refs/heads/dev").unwrap();
+        git(dir.path(), &["switch", "test"]);
+        change(dir.path(), "test commit\n");
+        git(dir.path(), &["switch", "dev"]);
+        let saved = snapshot(&repo, "push-test").unwrap();
+        assert_eq!(saved.target_branch, "test");
+        assert_eq!(saved.source_sha, sha(dir.path(), "refs/heads/test").unwrap());
+        let unused = dir.path().join("must-not-exist");
+        perform(&saved, "push-test", true, &unused, None, || {
+            panic!("不能创建工作树")
+        })
+        .unwrap();
+        assert!(!unused.exists());
+        assert_eq!(branch(dir.path()), "dev");
+        assert_eq!(sha(remote.path(), "refs/heads/dev").unwrap(), remote_dev);
+        assert_eq!(sha(remote.path(), "refs/heads/test").unwrap(), saved.source_sha);
+        assert!(validate_options("push-test", false, false).is_err());
+        assert!(validate_options("push-test", true, true).is_err());
+        let fresh = snapshot(&repo, "push-test").unwrap();
+        git(dir.path(), &["switch", "test"]);
+        change(dir.path(), "new test commit\n");
+        git(dir.path(), &["switch", "dev"]);
+        assert!(revalidate(&fresh, "push-test").is_err());
+        assert_eq!(sha(remote.path(), "refs/heads/test").unwrap(), saved.source_sha);
+        git(dir.path(), &["branch", "-D", "test"]);
+        assert!(snapshot(&repo, "push-test").unwrap_err().contains("本地测试分支不存在"));
+    }
+
     fn push_saved(saved: &PlanRepository, worktree: &Path) -> Result<()> {
         perform(saved, "push-dev", true, worktree, None, || {
             panic!("push-dev must not create a worktree")
@@ -4911,7 +5568,7 @@ mod tests {
         for cancel_at in [1, 3] {
             let checks = Cell::new(0);
             let started = Instant::now();
-            let result = push_remote_sha(&repo, || {
+            let result = push_remote_sha(&repo, &repo.development_branch, || {
                 checks.set(checks.get() + 1);
                 if checks.get() >= cancel_at {
                     Err("任务已取消".into())
@@ -6436,7 +7093,8 @@ mod tests {
         let mut entry = paused_batch();
         let operation = base.join(&entry.plan.plan_id);
         let journal = operation.join("operation.json");
-        let persist = |entry| persist_entry_at(&base, entry, |error| panic!("{error}")).unwrap();
+        let persist =
+            |entry: &Entry| persist_entry_at(&base, entry, |error| panic!("{error}")).unwrap();
         persist(&entry);
         assert_eq!(restore_entry(&journal).unwrap().state.status, "paused");
 
@@ -6604,6 +7262,110 @@ mod tests {
         git(dir.path(), &["branch", "-f", "test", &local]);
         change(dir.path(), "approved development\n");
         (dir, repo, remote)
+    }
+
+    #[test]
+    fn complete_recovers_only_unregistered_worktrees_with_a_confirmed_merge() {
+        for (merged, registered, pom_followup) in [
+            (true, false, false),
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let (dir, repo, remote) = behind_merge_fixture(false);
+            let mut entry = paused_batch();
+            entry.plan.push = false;
+            let saved = snapshot(&repo, "merge").unwrap();
+            assert!(saved.sync_test_branch);
+            entry.plan.repositories[1] = saved.clone();
+            entry.state.repositories[1].repo_id = repo.id.clone();
+            for planned in &mut entry.plan.repositories {
+                planned.remote_identity = 1;
+            }
+            let operations = tempdir().unwrap();
+            let operation = operations.path().join(&entry.plan.plan_id);
+            fs::create_dir(&operation).unwrap();
+            let worktree = operation.join("1");
+            git(
+                dir.path(),
+                &["worktree", "add", worktree.to_str().unwrap(), "test"],
+            );
+            git(&worktree, &["merge", "--ff-only", &saved.remote_sha]);
+            if merged {
+                git(&worktree, &["merge", "--no-edit", merge_source(&saved)]);
+            }
+            if pom_followup {
+                fs::write(worktree.join("pom.xml"), "<project />\n").unwrap();
+                git(&worktree, &["add", "pom.xml"]);
+                git(&worktree, &["commit", "-m", "adjust POM after merge"]);
+            }
+            if registered {
+                // 即使登记项已无法用 Git 打开，仍不能按已注销恢复。
+                fs::remove_file(worktree.join(".git")).unwrap();
+            } else {
+                git(
+                    dir.path(),
+                    &["worktree", "remove", "--", worktree.to_str().unwrap()],
+                );
+                fs::create_dir(&worktree).unwrap();
+            }
+            let leftover = worktree.join(".DS_Store");
+            fs::write(&leftover, "keep").unwrap();
+            entry.state.repositories[1].worktree_path = worktree.to_str().unwrap().into();
+            let refs = git(dir.path(), &["show-ref"]);
+            let registry = git(dir.path(), &["worktree", "list", "--porcelain"]);
+            let action = WorktreeAction::Complete;
+            let mut push_plan = entry.clone();
+            push_plan.plan.push = true;
+            assert!(!allows_worktree_recovery(&push_plan, 1, &action));
+            let mut reused_worktree = entry.clone();
+            reused_worktree.plan.repositories[1].existing_worktree_path =
+                Some(worktree.to_str().unwrap().into());
+            assert!(!allows_worktree_recovery(&reused_worktree, 1, &action));
+            assert!(!allows_worktree_recovery(&entry, 1, &WorktreeAction::Abort));
+            assert!(complete_retained_worktree(&saved, &worktree, false, None).is_err());
+            let mut mismatched = saved.clone();
+            mismatched.common_dir = operations.path().to_str().unwrap().into();
+            assert!(complete_retained_worktree(&mismatched, &worktree, true, None).is_err());
+            let recover = allows_worktree_recovery(&entry, 1, &action)
+                && recoverable_worktree_path(operations.path(), &operation, 1, &worktree);
+            assert!(recover);
+            let outcome = complete_retained_worktree(&saved, &worktree, recover, None);
+            let indices = record_worktree_outcome(&mut entry, 1, &action, &outcome);
+            if merged && !registered {
+                assert!(matches!(outcome, Ok(WorktreeOutcome::RecoveredCompletion)));
+                assert_eq!(indices, vec![2, 3]);
+                assert_eq!(entry.state.status, "running");
+                assert_eq!(entry.state.repositories[1].status, "success");
+                assert!(entry.state.repositories[1].worktree_path.is_empty());
+            } else {
+                assert!(outcome.is_err());
+                assert!(indices.is_empty());
+                assert_eq!(entry.state.status, "paused");
+                assert_eq!(entry.state.repositories[1].status, "error");
+                assert_eq!(
+                    entry.state.repositories[1].worktree_path,
+                    worktree.to_str().unwrap()
+                );
+            }
+            assert!(abort_worktree(&saved, &worktree, None).is_err());
+            persist_entry_at(operations.path(), &entry, |error| panic!("{error}")).unwrap();
+            let persisted = read_operation_record(&operation.join("operation.json")).unwrap();
+            assert_eq!(
+                persisted.state.repositories[1].worktree_path,
+                entry.state.repositories[1].worktree_path
+            );
+            assert_eq!(fs::read_to_string(leftover).unwrap(), "keep");
+            assert_eq!(git(dir.path(), &["show-ref"]), refs);
+            assert_eq!(
+                git(dir.path(), &["worktree", "list", "--porcelain"]),
+                registry
+            );
+            assert_eq!(
+                sha(remote.path(), "refs/heads/test").unwrap(),
+                saved.remote_sha
+            );
+        }
     }
 
     // 将已提交的开发变更放到真实 bare 远端，再恢复本地落后状态。
@@ -7118,13 +7880,6 @@ mod tests {
             .unwrap_err()
             .contains("未暂存"));
         fs::remove_file(worktree.join("extra")).unwrap();
-        fs::write(dir.path().join(".git/info/exclude"), "ignored\n").unwrap();
-        fs::write(worktree.join("ignored"), "keep").unwrap();
-        assert!(complete_worktree(&saved, &worktree, None)
-            .unwrap_err()
-            .contains("未跟踪"));
-        assert_eq!(fs::read_to_string(worktree.join("ignored")).unwrap(), "keep");
-        fs::remove_file(worktree.join("ignored")).unwrap();
 
         let marker = git(&worktree, &["rev-parse", "--git-path", "MERGE_HEAD"]);
         let marker = worktree.join(marker);
@@ -7141,6 +7896,94 @@ mod tests {
         assert_eq!(git(dir.path(), &["show", "test:file"]), "resolved");
         assert_eq!(sha(dir.path(), "test^1").unwrap(), saved.target_sha);
         assert_eq!(sha(dir.path(), "test^2").unwrap(), saved.source_sha);
+    }
+
+    #[test]
+    fn manual_completion_preserves_ignored_files_and_releases_test_branch() {
+        for already_committed in [false, true] {
+            let (dir, repo) = fixture();
+            fs::write(dir.path().join(".gitignore"), "cache/\n").unwrap();
+            git(dir.path(), &["add", ".gitignore"]);
+            git(dir.path(), &["commit", "-m", "ignore cache"]);
+            git(dir.path(), &["switch", "test"]);
+            git(dir.path(), &["merge", "--ff-only", "dev"]);
+            change(dir.path(), "test edit\n");
+            git(dir.path(), &["switch", "dev"]);
+            change(dir.path(), "dev edit\n");
+            let saved = snapshot(&repo, "merge").unwrap();
+            let tmp = tempdir().unwrap();
+            let worktree = tmp.path().join("conflict");
+            assert!(perform(&saved, "merge", false, &worktree, None, || Ok(())).is_err());
+            fs::write(worktree.join("file"), "resolved\n").unwrap();
+            git(&worktree, &["add", "file"]);
+            let info = dir.path().join(".git/info");
+            fs::create_dir_all(&info).unwrap();
+            fs::write(info.join("exclude"), "local-only\n").unwrap();
+            fs::create_dir(worktree.join("cache")).unwrap();
+            fs::write(worktree.join("cache/artifact"), "keep cache").unwrap();
+            fs::write(worktree.join("local-only"), "keep local").unwrap();
+            if already_committed {
+                git(&worktree, &["commit", "-m", "resolved"]);
+                let git_dir = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]));
+                let marker = git_dir.join("CHERRY_PICK_HEAD");
+                fs::write(&marker, format!("{}\n", saved.source_sha)).unwrap();
+                assert!(complete_worktree(&saved, &worktree, None)
+                    .err()
+                    .unwrap()
+                    .contains("未结束的 Git 操作"));
+                fs::remove_file(&marker).unwrap();
+                let head_lock = git_dir.join("HEAD.lock");
+                fs::write(&head_lock, "").unwrap();
+                assert!(complete_worktree(&saved, &worktree, None)
+                    .err()
+                    .unwrap()
+                    .contains("未能解除测试分支占用"));
+                assert_eq!(branch(&worktree), "test");
+                fs::remove_file(&head_lock).unwrap();
+                let head = sha(&worktree, "HEAD").unwrap();
+                git(&worktree, &["update-ref", "--no-deref", "HEAD", &head]);
+                assert!(complete_retained_worktree(&saved, &worktree, false, None).is_err());
+                git(&worktree, &["symbolic-ref", "HEAD", "refs/heads/test"]);
+            }
+
+            assert!(matches!(
+                complete_retained_worktree(&saved, &worktree, false, None),
+                Ok(WorktreeOutcome::RetainedIgnored)
+            ));
+            // 模拟 HEAD 已解除占用，但完成状态尚未落盘的重试。
+            assert!(matches!(
+                complete_retained_worktree(&saved, &worktree, false, None),
+                Ok(WorktreeOutcome::RetainedIgnored)
+            ));
+            assert_eq!(
+                fs::read(worktree.join("cache/artifact")).unwrap(),
+                b"keep cache"
+            );
+            assert_eq!(
+                fs::read(worktree.join("local-only")).unwrap(),
+                b"keep local"
+            );
+            assert_eq!(
+                git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+                "HEAD"
+            );
+            assert_eq!(
+                sha(&worktree, "HEAD").unwrap(),
+                sha(dir.path(), "test").unwrap()
+            );
+            assert_eq!(git(dir.path(), &["show", "test:file"]), "resolved");
+            assert_eq!(sha(dir.path(), "test^1").unwrap(), saved.target_sha);
+            assert_eq!(sha(dir.path(), "test^2").unwrap(), saved.source_sha);
+            git(
+                dir.path(),
+                &[
+                    "worktree",
+                    "add",
+                    tmp.path().join("next").to_str().unwrap(),
+                    "test",
+                ],
+            );
+        }
     }
 
     #[test]
@@ -7337,6 +8180,101 @@ mod tests {
     }
 
     #[test]
+    fn mcp_pom_snapshot_is_bound_and_rejects_stale_revision_and_push() {
+        let mut entry = paused_batch();
+        let plan_id = entry.plan.plan_id.clone();
+        let repo_id = "failed";
+        let mut snapshot = PomBlocksSnapshot {
+            index_identity: 1,
+            worktree_files: BTreeMap::from([("nested/pom.xml".into(), 2)]),
+            remote_identity: 3,
+            manual_remaining: true,
+        };
+        entry.state.repositories[1].worktree_path = "/isolated/1".into();
+        publish_pom_blocks(&mut entry.state.repositories[1], vec![], &snapshot, true);
+        entry
+            .pom_blocks_snapshots
+            .insert(repo_id.into(), snapshot.clone());
+        let revision = mcp_pom_revision(&entry, repo_id, &snapshot).unwrap();
+        assert_eq!(revision.len(), 64);
+        assert!(revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(mcp_pom_snapshot(&entry, &plan_id, "p", repo_id, None).is_ok());
+        assert!(mcp_pom_snapshot(&entry, &plan_id, "p", repo_id, Some(&revision)).is_err());
+        entry.plan.push = false;
+        let revision = mcp_pom_revision(&entry, repo_id, &snapshot).unwrap();
+        assert!(mcp_pom_snapshot(&entry, &plan_id, "p", repo_id, Some(&revision)).is_ok());
+        for (plan, project, repo) in [
+            ("another", "p", repo_id),
+            (&plan_id, "other", repo_id),
+            (&plan_id, "p", "last"),
+        ] {
+            assert!(mcp_pom_snapshot(&entry, plan, project, repo, None).is_err());
+        }
+        snapshot.index_identity += 1;
+        entry.pom_blocks_snapshots.insert(repo_id.into(), snapshot);
+        assert!(mcp_pom_snapshot(&entry, &plan_id, "p", repo_id, Some(&revision)).is_err());
+        entry.state.status = "running".into();
+        assert!(mcp_pom_snapshot(&entry, &plan_id, "p", repo_id, None).is_err());
+        entry.state.status = "paused".into();
+        entry.state.task_id.clear();
+        assert!(mcp_pom_snapshot(&entry, &plan_id, "p", repo_id, None).is_err());
+    }
+
+    #[test]
+    fn mcp_pom_preview_returns_exact_selectors_and_only_structured_values() {
+        let files = vec![PomConflictFile {
+            path: "nested/pom.xml".into(),
+            blocks: vec![PomConflictBlock {
+                line: 19,
+                context: Some("依赖 example:widget".into()),
+                test_content: "<version>1.2.3</version>\n<password>private</password>\n<!-- <version>private</version> -->\n".into(),
+                development_content: "<widget.version>${revision}</widget.version>".into(),
+            }],
+            branch_diff: Some("private diff".into()),
+            diff_contexts: BTreeMap::from([("private hunk".into(), "private context".into())]),
+        }];
+        let output = mcp_pom_files(files.iter()).unwrap();
+        let block = &output[0]["blocks"][0];
+        assert_eq!(output[0]["path"], "nested/pom.xml");
+        assert_eq!(block["line"], 19);
+        assert_eq!(
+            block["testValues"],
+            serde_json::json!([{"element":"version","value":"1.2.3"}])
+        );
+        assert_eq!(block["developmentValues"][0]["value"], "${revision}");
+        assert!(!output[0].to_string().contains("private"));
+        let choice = |path: &str, line| PomBlockChoice {
+            path: path.into(),
+            line,
+            side: PomSide::Test,
+        };
+        assert!(validate_pom_choices(files.iter(), &[choice("nested/pom.xml", 19)]).is_ok());
+        assert!(validate_pom_choices(files.iter(), &[choice("other/pom.xml", 19)]).is_err());
+        assert!(validate_pom_choices(files.iter(), &[choice("nested/pom.xml", 18)]).is_err());
+        assert!(validate_pom_choices(
+            files.iter(),
+            &[choice("nested/pom.xml", 19), choice("nested/pom.xml", 19)]
+        )
+        .is_err());
+        let mut over_limit = files[0].clone();
+        over_limit.blocks = (1..=129)
+            .map(|line| PomConflictBlock {
+                line,
+                ..files[0].blocks[0].clone()
+            })
+            .collect();
+        assert!(mcp_pom_files(std::iter::once(&over_limit)).is_err());
+        over_limit.path = format!("{}/pom.xml", "x".repeat(255));
+        over_limit.blocks.truncate(MAX_MCP_POM_CHOICES);
+        assert!(mcp_pom_files(std::iter::once(&over_limit)).is_err());
+        over_limit.path = "contains:colon/pom.xml".into();
+        over_limit.blocks.truncate(1);
+        assert!(mcp_pom_files(std::iter::once(&over_limit)).is_err());
+    }
+
+    #[test]
     fn worktree_ide_uses_the_installed_application_bundle_ids() {
         assert_eq!(
             WorktreeIde::WebStorm.bundle_ids(),
@@ -7419,7 +8357,7 @@ mod tests {
             let mut entry = batch.clone();
             let original_plan = serde_json::to_value(&entry.plan).unwrap();
             assert_eq!(
-                record_worktree_outcome(&mut entry, 1, &action, &Ok(false)),
+                record_worktree_outcome(&mut entry, 1, &action, &Ok(WorktreeOutcome::Finished)),
                 vec![2, 3]
             );
             assert_eq!(entry.state.status, "running");
@@ -7432,6 +8370,31 @@ mod tests {
     }
 
     #[test]
+    fn retained_ignored_worktree_is_reported_without_blocking_auto_resume() {
+        let mut entry = paused_batch();
+        entry.state.repositories[1].worktree_path = "/retained/worktree".into();
+        for saved in &mut entry.plan.repositories {
+            saved.remote_identity = 1;
+        }
+        assert_eq!(
+            record_worktree_outcome(
+                &mut entry,
+                1,
+                &WorktreeAction::Complete,
+                &Ok(WorktreeOutcome::RetainedIgnored)
+            ),
+            vec![2, 3]
+        );
+        assert_eq!(entry.state.status, "running");
+        assert!(entry.plan.push);
+        let result = &entry.state.repositories[1];
+        assert_eq!(result.status, "success");
+        assert!(result.worktree_path.is_empty());
+        assert!(result.message.contains("未自动推送"));
+        assert!(result.message.ends_with("/retained/worktree"));
+    }
+
+    #[test]
     fn auto_resume_keeps_pending_after_abort_failure_or_other_conflicts() {
         let mut batch = paused_batch();
         batch.state.repositories[1].worktree_path = "/old/worktree".into();
@@ -7439,9 +8402,13 @@ mod tests {
             saved.remote_identity = 1;
         }
         for (action, outcome, expect_worktree) in [
-            (WorktreeAction::Abort, Ok(false), false),
+            (WorktreeAction::Abort, Ok(WorktreeOutcome::Finished), false),
             (WorktreeAction::Complete, Err("失败".into()), true),
-            (WorktreeAction::ResolvePomBlocks(Vec::new()), Ok(true), true),
+            (
+                WorktreeAction::ResolvePomBlocks(Vec::new()),
+                Ok(WorktreeOutcome::ManualRemaining),
+                true,
+            ),
         ] {
             let mut entry = batch.clone();
             assert!(record_worktree_outcome(&mut entry, 1, &action, &outcome).is_empty());
@@ -7454,10 +8421,13 @@ mod tests {
             assert_eq!(entry.state.repositories[3].status, "pending");
         }
         batch.state.repositories[0].worktree_path = "/other/worktree".into();
-        assert!(
-            record_worktree_outcome(&mut batch, 1, &WorktreeAction::Complete, &Ok(false))
-                .is_empty()
-        );
+        assert!(record_worktree_outcome(
+            &mut batch,
+            1,
+            &WorktreeAction::Complete,
+            &Ok(WorktreeOutcome::Finished)
+        )
+        .is_empty());
         assert_eq!(batch.state.status, "paused");
         assert_eq!(batch.state.repositories[0].worktree_path, "/other/worktree");
     }
@@ -7503,10 +8473,13 @@ mod tests {
 
         fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
         let mut legacy = restore_entry(&path).unwrap();
-        assert!(
-            record_worktree_outcome(&mut legacy, 1, &WorktreeAction::Complete, &Ok(false))
-                .is_empty()
-        );
+        assert!(record_worktree_outcome(
+            &mut legacy,
+            1,
+            &WorktreeAction::Complete,
+            &Ok(WorktreeOutcome::Finished)
+        )
+        .is_empty());
         assert!(legacy.state.repositories[1].message.contains("「继续」"));
         assert_eq!(pending_repositories(&legacy).unwrap().count(), 2);
 

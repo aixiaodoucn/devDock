@@ -128,7 +128,7 @@ onMounted(() => {
             使用「项目 SCM 登录」账号；创建、修改项目和解除模块关联需在主窗口逐次批准。
           </p>
           <p v-else-if="source === 'backend-git'">
-            准备和执行 Git 计划需分别审批。批准前请核对项目、仓库、分支及是否推送。
+            Git 预检和执行不弹桌面审批。请在客户端授权前核对项目、仓库、分支及是否推送。
           </p>
           <h4>参数</h4>
           <dl v-if="Object.keys(tool.inputSchema.properties).length">

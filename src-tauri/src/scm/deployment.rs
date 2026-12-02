@@ -77,7 +77,23 @@ pub struct Run {
 pub struct LogChunk {
     pub text: String,
     pub next_offset: u64,
-    pub success: Option<bool>,
+    pub outcome: Option<LogOutcome>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogOutcome {
+    Success,
+    Failed(Option<String>),
+}
+
+impl From<bool> for LogOutcome {
+    fn from(success: bool) -> Self {
+        if success {
+            Self::Success
+        } else {
+            Self::Failed(None)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -427,8 +443,14 @@ fn parse(
     Ok(modules)
 }
 
+#[derive(Debug)]
 enum PostError {
     ResponseTooLarge,
+    ScmResponse {
+        http: u16,
+        code: Option<i64>,
+        detail: String,
+    },
     Other(String),
 }
 
@@ -436,6 +458,10 @@ impl From<PostError> for String {
     fn from(error: PostError) -> Self {
         match error {
             PostError::ResponseTooLarge => "SCM 单次响应超过限制".into(),
+            PostError::ScmResponse { http, code, detail } => {
+                let code = code.map(|c| format!("，错误码 {c}")).unwrap_or_default();
+                format!("SCM HTTP {http}{code}：{detail}")
+            }
             PostError::Other(message) => message,
         }
     }
@@ -479,9 +505,9 @@ async fn post_with_limit(
         }
         bytes.extend_from_slice(&chunk);
     }
-    decode_response(http.as_u16(), &bytes).map_err(PostError::Other)
+    decode_response(http.as_u16(), &bytes)
 }
-fn decode_response(http: u16, bytes: &[u8]) -> Result<Value> {
+fn decode_response(http: u16, bytes: &[u8]) -> std::result::Result<Value, PostError> {
     let data = serde_json::from_slice::<Value>(bytes).ok();
     let status = data.as_ref().and_then(|v| v.get("status"));
     let code = status
@@ -510,8 +536,7 @@ fn decode_response(http: u16, bytes: &[u8]) -> Result<Value> {
                 "未提供错误原因".into()
             }
         });
-    let code = code.map(|c| format!("，错误码 {c}")).unwrap_or_default();
-    Err(format!("SCM HTTP {http}{code}：{detail}"))
+    Err(PostError::ScmResponse { http, code, detail })
 }
 fn wire_id(id: &str) -> Result<u64> {
     id.parse().map_err(|_| "SCM 返回的数字标识无效".into())
@@ -596,11 +621,34 @@ pub async fn poll(runtime: &Runtime, run: &Run, offset: u64) -> Result<LogChunk>
         return decode_maven_chunk(read_maven_log(&s, m, offset).await?, offset);
     }
     let param = json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}});
-    let data = read_log_response(run.stage, |limit| {
+    let response = read_log_response(run.stage, |limit| {
         post_with_limit(&s, "/kpi/compile/getLog", &param, limit)
     })
-    .await?;
-    decode_chunk(data, offset)
+    .await;
+    decode_run_chunk(run.stage, response, offset)
+}
+
+fn decode_run_chunk(
+    stage: Stage,
+    response: std::result::Result<Value, PostError>,
+    offset: u64,
+) -> Result<LogChunk> {
+    match response {
+        Ok(data) => decode_chunk(data, offset),
+        Err(error)
+            if stage == Stage::Compile
+                && matches!(&error, PostError::ScmResponse { http: 200, code: Some(1), detail }
+                    if detail.lines().next().map(str::trim) == Some("mvn package failed")) =>
+        {
+            // 此回执是编译终态，不携带新的日志或偏移。
+            Ok(LogChunk {
+                text: String::new(),
+                next_offset: offset,
+                outcome: Some(LogOutcome::Failed(Some(error.into()))),
+            })
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn read_maven_log(s: &Session, m: &DeployModule, offset: u64) -> Result<Value> {
@@ -610,6 +658,7 @@ async fn read_maven_log(s: &Session, m: &DeployModule, offset: u64) -> Result<Va
         post_with_limit(s, "/kpi/scm/getLog", &param, limit)
     })
     .await
+    .map_err(Into::into)
 }
 
 fn decode_maven_chunk(data: Value, offset: u64) -> Result<LogChunk> {
@@ -622,11 +671,14 @@ fn decode_maven_chunk(data: Value, offset: u64) -> Result<LogChunk> {
             .as_str()
             .ok_or("SCM 日志内容格式不正确")?
             .into(),
-        success: None,
+        outcome: None,
     })
 }
 
-async fn read_log_response<F>(stage: Stage, mut request: impl FnMut(usize) -> F) -> Result<Value>
+async fn read_log_response<F>(
+    stage: Stage,
+    mut request: impl FnMut(usize) -> F,
+) -> std::result::Result<Value, PostError>
 where
     F: std::future::Future<Output = std::result::Result<Value, PostError>>,
 {
@@ -634,11 +686,13 @@ where
         Err(PostError::ResponseTooLarge) if stage == Stage::Maven => {
             // 仅固定 Maven 日志超限时，用同一偏移和请求参数扩大容量重读一次。
             match request(MAX_MAVEN_LOG_RESPONSE).await {
-                Err(PostError::ResponseTooLarge) => Err(MAVEN_LOG_RESPONSE_TOO_LARGE.into()),
-                result => result.map_err(Into::into),
+                Err(PostError::ResponseTooLarge) => {
+                    Err(PostError::Other(MAVEN_LOG_RESPONSE_TOO_LARGE.into()))
+                }
+                result => result,
             }
         }
-        result => result.map_err(Into::into),
+        result => result,
     }
 }
 
@@ -663,7 +717,7 @@ fn decode_chunk(data: Value, offset: u64) -> Result<LogChunk> {
             .ok_or("SCM 日志内容格式不正确")?
             .into(),
         next_offset,
-        success,
+        outcome: success.map(LogOutcome::from),
     })
 }
 
@@ -681,7 +735,7 @@ mod tests {
         let chunk = decode_maven_chunk(response.clone(), 80).unwrap();
         assert_eq!(chunk.text, MAVEN_SUCCESS);
         assert_eq!(chunk.next_offset, 100);
-        assert_eq!(chunk.success, None);
+        assert_eq!(chunk.outcome, None);
         assert_eq!(
             decode_maven_chunk(response, 101).err().as_deref(),
             Some(INVALID_LOG_OFFSET)
@@ -776,11 +830,19 @@ mod tests {
                 ["status_code"],
             "0"
         );
-        let err=decode_response(403,serde_json::to_string(&json!({"status":{"status_code":-2,"status_reason":"没有发布权限\nCookie: private"},"data":"private"})).unwrap().as_bytes()).unwrap_err();
+        let err = String::from(
+            decode_response(
+                403,
+                json!({"status":{"status_code":-2,"status_reason":"没有发布权限\nCookie: private"},"data":"private"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap_err(),
+        );
         assert!(err.contains("HTTP 403，错误码 -2：没有发布权限"));
         assert!(!err.contains("private"));
         assert_eq!(
-            decode_response(502, b"<html>private</html>").unwrap_err(),
+            String::from(decode_response(502, b"<html>private</html>").unwrap_err()),
             "SCM HTTP 502：未返回预期 JSON"
         );
     }
@@ -909,9 +971,41 @@ mod tests {
                 })
                 .await;
                 assert_eq!(limits, expected_limits, "{stage:?}");
-                assert_eq!(result, expected, "{stage:?}");
+                assert_eq!(result.map_err(String::from), expected, "{stage:?}");
             }
         });
+    }
+
+    #[test]
+    fn compile_package_failure_is_a_terminal_poll_outcome() {
+        let reason = "mvn package failed\nCookie: private";
+        let response = |http, code, reason: &str| {
+            decode_response(
+                http,
+                json!({"status":{"status_code":code,"status_reason":reason}})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let chunk = decode_run_chunk(Stage::Compile, response(200, "1", reason), 42)
+            .expect("明确的编译失败应结束轮询");
+        assert_eq!(
+            chunk.outcome,
+            Some(LogOutcome::Failed(Some(
+                "SCM HTTP 200，错误码 1：mvn package failed\n[敏感行已隐藏]".into(),
+            )))
+        );
+        assert_eq!(chunk.next_offset, 42);
+        assert!(chunk.text.is_empty());
+        for (stage, http, code, reason) in [
+            (Stage::Release, 200, "1", reason),
+            (Stage::Compile, 503, "1", reason),
+            (Stage::Compile, 200, "2", reason),
+            (Stage::Compile, 200, "1", "mvn package failed to start"),
+            (Stage::Compile, 200, "1", "日志尚未生成"),
+        ] {
+            assert!(decode_run_chunk(stage, response(http, code, reason), 42).is_err());
+        }
     }
 
     #[test]
@@ -919,14 +1013,14 @@ mod tests {
         assert_eq!(
             decode_chunk(json!({"offset":"5","data":"x","last":"0"}), 0)
                 .unwrap()
-                .success,
+                .outcome,
             None
         );
         assert_eq!(
             decode_chunk(json!({"offset":5,"data":"x","last":1,"suc":1}), 0)
                 .unwrap()
-                .success,
-            Some(false)
+                .outcome,
+            Some(LogOutcome::Failed(None))
         );
         assert!(decode_chunk(json!({"offset":5,"data":"x","last":1}), 0).is_err());
         assert!(decode_chunk(json!({"offset":5,"data":"x","last":1,"suc":0}), 6).is_err());

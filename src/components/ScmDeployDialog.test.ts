@@ -26,7 +26,7 @@ afterEach(() => {
   root.remove();
   vi.resetAllMocks();
 });
-it('默认串行，显式分组后只预检，确认才执行', async () => {
+it('默认串行，显式分组后一次点击完成预检并开始部署', async () => {
   const modules = ['one', 'two-api'].map((moduleName, i) => ({
     moduleName,
     branch: 'test',
@@ -63,9 +63,9 @@ it('默认串行，显式分组后只预检，确认才执行', async () => {
   ).toBe('deploy');
   (root.querySelectorAll('.controls')[1].lastElementChild as HTMLButtonElement).click();
   await settle();
-  click('下一步：核对部署计划');
+  click('开始编译部署');
   await settle();
-  expect(invoke).toHaveBeenLastCalledWith('scm_deploy_prepare', {
+  expect(invoke).toHaveBeenCalledWith('scm_deploy_prepare', {
     projectId: '9081',
     batches: [
       modules.map((m) => ({
@@ -74,11 +74,28 @@ it('默认串行，显式分组后只预检，确认才执行', async () => {
       })),
     ],
   });
-  expect(root.textContent).toContain('confirmed-branch');
-  click('确认执行');
-  await settle();
-  expect(invoke).toHaveBeenCalledWith('scm_deploy_execute', { planId: 'p' });
+  expect(vi.mocked(invoke).mock.calls.slice(-2)).toEqual([
+    ['scm_deploy_execute', { planId: 'p' }],
+    ['scm_deploy_status', { taskId: 'task' }],
+  ]);
+  expect(root.textContent).not.toContain('确认执行');
+  expect(root.querySelector('.task-status')?.textContent?.trim()).toBe('成功');
 });
+it('直接开始时预检失败，保留模块选择且不执行部署', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce([{ moduleName: 'one', gitId: '1', canCompile: true }])
+    .mockRejectedValueOnce('预检失败：目标不可用');
+  await mount();
+  root.querySelector<HTMLInputElement>('.module-list input')?.click();
+  await settle();
+  click('开始编译部署');
+  await settle();
+  expect(root.querySelector('[role="alert"]')?.textContent).toContain('目标不可用');
+  expect(root.querySelector<HTMLInputElement>('.module-list input')?.checked).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_execute', expect.anything());
+});
+
 it('从最近失败任务导出对应阶段；不启动或发送至 AI', async () => {
   const item = {
     moduleName: 'one',
@@ -175,18 +192,48 @@ it.each(['running', 'unverified', 'blocked'])(
     expect(root.textContent).toContain('查看最近任务');
     root.querySelectorAll<HTMLInputElement>('.module-list input')[1].click();
     await settle();
-    click('下一步：核对部署计划');
+    click('开始编译部署');
     await settle();
-    expect(invoke).toHaveBeenLastCalledWith('scm_deploy_prepare', {
+    expect(invoke).toHaveBeenCalledWith('scm_deploy_prepare', {
       projectId: '9081',
       batches: [[{ moduleName: 'two', action: 'compile' }]],
     });
-    expect(invoke).not.toHaveBeenCalledWith('scm_deploy_execute', expect.anything());
-    click('确认执行');
-    await settle();
     expect(invoke).toHaveBeenCalledWith('scm_deploy_execute', { planId: 'new-plan' });
   },
 );
+
+it('手动刷新先请求重读日志，再读取本地状态，不重新部署', async () => {
+  const running = { status: 'running', items: [] };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce(running)
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce({ status: 'success', items: [] });
+  await mount();
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_refresh_logs', expect.anything());
+  click('刷新状态');
+  await settle();
+  expect(vi.mocked(invoke).mock.calls.slice(-2)).toEqual([
+    ['scm_deploy_refresh_logs', { taskId: 'id' }],
+    ['scm_deploy_status', { taskId: 'id' }],
+  ]);
+  expect(root.querySelector('.task-status')?.textContent?.trim()).toBe('成功');
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_execute', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_retry', expect.anything());
+});
+
+it('重读请求失败时显示错误，保留当前任务状态', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({ status: 'running', items: [] })
+    .mockRejectedValueOnce('日志服务暂不可用');
+  await mount();
+  click('刷新状态');
+  await settle();
+  expect(root.querySelector('[role="alert"]')?.textContent).toContain('日志服务暂不可用');
+  expect(root.querySelector('.task-status')?.textContent?.trim()).toBe('执行中');
+  expect(root.querySelector<HTMLButtonElement>('.footer-refresh')?.disabled).toBe(false);
+});
 
 it('取消后忽略迟到的执行中状态', async () => {
   let reply!: (value: unknown) => void;
@@ -197,6 +244,7 @@ it('取消后忽略迟到的执行中状态', async () => {
   vi.mocked(invoke)
     .mockResolvedValueOnce('id')
     .mockResolvedValueOnce(running)
+    .mockResolvedValueOnce(undefined)
     .mockReturnValueOnce(stale)
     .mockResolvedValueOnce({ status: 'cancelled', items: [] });
   await mount();
@@ -209,6 +257,121 @@ it('取消后忽略迟到的执行中状态', async () => {
   await settle();
   expect(root.textContent).toContain('已取消');
   expect(root.textContent).not.toContain('执行中');
+});
+
+it.each([
+  ['compile', 'running', '执行中', '等待中'],
+  ['compile', 'failed', '失败', '未执行'],
+  ['release', 'running', '成功', '执行中'],
+  ['release', 'failed', '成功', '失败'],
+  ['release', 'success', '成功', '成功'],
+  ['', 'skipped', '未执行', '未执行'],
+])('组合任务在 %s / %s 时分别显示两步状态', async (stage, status, compile, release) => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({
+      status: 'blocked',
+      items: [{ moduleName: 'service', action: 'compile-release', stage, status }],
+    });
+  await mount();
+  const steps = [...root.querySelectorAll('.job-stage')];
+  expect(steps.map((step) => step.querySelector('dt')?.textContent)).toEqual([
+    '编译代码',
+    '部署环境',
+  ]);
+  expect(steps.map((step) => step.querySelector('dd')?.textContent?.trim())).toEqual([
+    compile,
+    release,
+  ]);
+});
+
+it('执行中显示加载动画，不展示轮询的技术错误和退避时间', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({
+      status: 'running',
+      items: [
+        {
+          moduleName: 'pos-job-center',
+          action: 'release',
+          stage: 'release',
+          status: 'running',
+          message: '部署进度暂不可读：SCM HTTP 200：未返回预期 JSON；30 秒后重读',
+        },
+        { moduleName: 'done', action: 'release', stage: 'release', status: 'success' },
+      ],
+    });
+  await mount();
+  expect(root.querySelectorAll('.status-spinner[aria-hidden="true"]')).toHaveLength(2);
+  expect(root.querySelector('[data-status="success"] .status-spinner')).toBeNull();
+  expect(root.textContent).not.toContain('未返回预期 JSON');
+  expect(root.textContent).not.toContain('30 秒后重读');
+});
+
+it('组合任务在编译待核实时提醒尚未部署', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({
+      status: 'unverified',
+      items: [
+        {
+          moduleName: 'service',
+          action: 'compile-release',
+          stage: 'compile',
+          status: 'unverified',
+        },
+      ],
+    });
+  await mount();
+  expect(root.textContent).toContain('此批次尚未发起该模块的部署');
+  expect(root.querySelector('.job-stage:last-child dd')?.textContent?.trim()).toBe('未执行');
+});
+
+it('普通部署待核实时保留日志入口，并且不显示执行中动画', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({
+      status: 'unverified',
+      items: [
+        {
+          moduleName: 'pos-job-center',
+          action: 'release',
+          stage: 'release',
+          status: 'unverified',
+          message: '持续无法读取 SCM 日志',
+          logUrl: 'https://scm.example.invalid/log',
+        },
+      ],
+    });
+  await mount();
+  expect(root.querySelector('.status-spinner')).toBeNull();
+  expect(root.textContent).toContain('待人工核实');
+  expect(root.textContent).toContain('打开日志');
+  expect(root.textContent).toContain('人工确认已完成');
+});
+
+it('编译失败显示原因和日志入口，底部操作具有独立样式', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({
+      status: 'blocked',
+      items: [
+        {
+          moduleName: 'pos-job-center',
+          action: 'compile-release',
+          stage: 'compile',
+          status: 'failed',
+          message: 'mvn package failed',
+          logUrl: 'https://scm.example.invalid/log',
+        },
+      ],
+    });
+  await mount();
+  expect(root.querySelector('.job-message')?.textContent).toContain('mvn package failed');
+  expect(root.querySelector('.log')?.textContent).toContain('https://scm.example.invalid/log');
+  expect(root.querySelector('.footer-refresh')?.textContent).toContain('刷新状态');
+  expect(root.querySelector('.footer-cancel')?.textContent).toContain('取消部署');
+  expect(root.querySelector('.footer-close')?.textContent).toContain('关闭');
 });
 
 it.each([
@@ -356,7 +519,7 @@ it('从计划移除模块会同步取消勾选并清理空批次，不修改 SCM
   expect(root.querySelectorAll('.job')).toHaveLength(0);
   expect(
     Array.from(root.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '下一步：核对部署计划',
+      (b) => b.textContent?.trim() === '开始编译部署',
     )?.disabled,
   ).toBe(true);
   expect(vi.mocked(invoke).mock.calls).toHaveLength(calls);

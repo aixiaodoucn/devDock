@@ -1,7 +1,7 @@
 //! 测试 SCM 部署队列。计划只读，确认后按批次执行；不因超时重新提交远端操作。
 use crate::scm::{
     self,
-    deployment::{self, DeployModule, Stage},
+    deployment::{self, DeployModule, LogOutcome, Stage},
 };
 use crate::{build_history::now_ms, scm_deploy_history as history};
 use futures_util::{future, FutureExt};
@@ -24,6 +24,7 @@ const MAX_MODULES: usize = 32;
 const MAX_PARALLEL: usize = 4;
 const MAX_LOG: usize = 128 * 1024;
 const MAVEN_LOG_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const ORDINARY_LOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAN_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +91,7 @@ struct Job {
     state: Mutex<JobState>,
     confirmation: tokio::sync::Notify,
     cancelled: watch::Sender<bool>,
+    log_refresh: watch::Sender<()>,
     history: Option<JobHistory>,
 }
 struct JobHistory {
@@ -221,17 +223,6 @@ pub fn prepare(
         .insert(plan.plan_id.clone(), (Instant::now(), plan.clone()));
     Ok(plan)
 }
-pub fn describe_plan(app: &AppHandle, plan_id: &str) -> Result<Prepared> {
-    app.state::<Runtime>()
-        .0
-        .lock()
-        .unwrap()
-        .plans
-        .get(plan_id)
-        .filter(|(t, _)| t.elapsed() < PLAN_TTL)
-        .map(|(_, p)| p.clone())
-        .ok_or_else(|| "计划已失效，请重新预检".into())
-}
 pub(super) fn active(status: &str) -> bool {
     status == "running" || paused(status)
 }
@@ -306,6 +297,7 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
         }),
         confirmation: Default::default(),
         cancelled: watch::Sender::new(false),
+        log_refresh: watch::Sender::new(()),
     });
     job.save_history(&job.state.lock().unwrap());
     db.tasks.insert(id.clone(), job.clone());
@@ -325,6 +317,11 @@ fn job(app: &AppHandle, id: &str) -> Result<Arc<Job>> {
 }
 pub fn status(app: &AppHandle, task_id: String) -> Result<Status> {
     Ok(job(app, &task_id)?.state.lock().unwrap().view.clone())
+}
+pub fn refresh_logs(app: &AppHandle, task_id: &str) -> Result<()> {
+    // 只唤醒现有轮询，由持有本次运行及偏移的阶段继续读取。
+    job(app, task_id)?.log_refresh.send_replace(());
+    Ok(())
 }
 pub fn cancel(app: &AppHandle, task_id: &str) -> Result<Status> {
     let job = job(app, task_id)?;
@@ -416,31 +413,55 @@ fn stage_failure(stage: &Stage, reading_log: bool, reason: &str) -> String {
         format!("启动{name}失败：{reason}")
     }
 }
+async fn wait_for_log_poll(refresh: &mut watch::Receiver<()>, delay: Duration) {
+    let _ = tokio::time::timeout(delay, refresh.changed()).await;
+}
+
 // 重试范围只包含读操作；启动请求在此循环之外，偏移只在成功读取后推进。
-async fn read_progress<T, F, Fut>(mut read: F, mut report: impl FnMut(&str, u64)) -> Result<T>
+async fn read_progress<T, F, Fut>(
+    refresh: &mut watch::Receiver<()>,
+    offset: u64,
+    stage: Stage,
+    mut read: F,
+    mut report: impl FnMut(&str, u64),
+) -> Result<T>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(u64) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
+    // 本次读取涵盖已经收到的刷新；读取期间的新信号可跳过下一次等待。
+    refresh.borrow_and_update();
+    let mut result = read(offset).await;
+    // 普通阶段只限制连续读失败，成功读即返回，下轮从头计时。
+    let deadline =
+        (stage != Stage::Maven).then(|| tokio::time::Instant::now() + ORDINARY_LOG_READ_TIMEOUT);
     let mut delay = 2;
-    loop {
-        match read().await {
-            Ok(chunk) => return Ok(chunk),
-            Err(reason)
-                if matches!(
-                    reason.as_str(),
-                    deployment::MAVEN_LOG_RESPONSE_TOO_LARGE | deployment::INVALID_LOG_OFFSET
-                ) =>
-            {
-                return Err(reason)
-            }
-            Err(reason) => {
-                report(&reason, delay);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                delay = (delay * 2).min(30);
-            }
+    while let Err(reason) = result {
+        if matches!(
+            reason.as_str(),
+            deployment::MAVEN_LOG_RESPONSE_TOO_LARGE | deployment::INVALID_LOG_OFFSET
+        ) || deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+        {
+            return Err(reason);
         }
+        report(&reason, delay);
+        let retry = async {
+            wait_for_log_poll(refresh, Duration::from_secs(delay)).await;
+            // 即使同时收到刷新，也不在窗口耗尽后发新请求。
+            if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                return None;
+            }
+            refresh.borrow_and_update();
+            Some(read(offset).await)
+        };
+        result = match deadline {
+            Some(at) => tokio::time::timeout_at(at, retry).await.ok().flatten(),
+            None => retry.await,
+        }
+        .ok_or(reason)?;
+        delay = (delay * 2).min(30);
     }
+    result
 }
 fn remaining_stages(action: &str, first_stage: &str) -> Result<&'static [(&'static str, Stage)]> {
     let stages = stages(action)?;
@@ -491,6 +512,21 @@ fn maven_unverified(job: &Job, module: &DeployModule, reason: &str) {
         item.message = format!("Maven deploy 已启动，{reason}，请到 SCM 核对结果。");
     });
 }
+fn ordinary_unverified(job: &Job, key: &(String, String), reason: &str) {
+    // 导出日志保留脱敏诊断，但不把协议错误显示为部署结果。
+    let diagnostic = format!("\nSCM 日志读取已暂停：{}\n", redact(reason));
+    {
+        let mut state = job.state.lock().unwrap();
+        if !active(&state.view.status) {
+            return;
+        }
+        truncate_log(state.logs.entry(key.clone()).or_default(), &diagnostic);
+    }
+    update(job, &key.0, |item| {
+        item.status = "unverified".into();
+        item.message = "持续无法读取 SCM 日志，请核实本次操作结果。".into();
+    });
+}
 async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
     let rt = app.state::<scm::Runtime>();
     let name = &m.module.module_name;
@@ -537,17 +573,25 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
             maven_unverified(&job, &m.module, "无法取得提交前的日志偏移");
             return Ok(());
         }
+        let mut refresh = job.log_refresh.subscribe();
         let mut maven_result = deployment::MavenResult::default();
         let mut deadline = tokio::time::Instant::now() + MAVEN_LOG_IDLE_TIMEOUT;
         loop {
             let read = read_progress(
-                || deployment::poll(&rt, &run, offset),
+                &mut refresh,
+                offset,
+                *stage,
+                |offset| deployment::poll(&rt, &run, offset),
                 |reason, delay| {
                     update(&job, name, |i| {
-                        i.message = format!(
-                            "{}；{delay} 秒后重读",
-                            stage_failure(stage, true, &redact(reason))
-                        )
+                        i.message = if is_maven {
+                            format!(
+                                "{}；{delay} 秒后重读",
+                                stage_failure(stage, true, &redact(reason))
+                            )
+                        } else {
+                            "暂时无法读取 SCM 进度，正在重试。".into()
+                        };
                     });
                 },
             );
@@ -561,19 +605,25 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(reason) => {
-                    maven_unverified(&job, &m.module, &reason);
+                    if is_maven {
+                        maven_unverified(&job, &m.module, &reason);
+                    } else {
+                        ordinary_unverified(&job, &key, &reason);
+                    }
                     return Ok(());
                 }
             };
             update(&job, name, |i| i.message.clear());
             let advanced = chunk.next_offset > offset;
-            let success = if is_maven && advanced {
+            let outcome = if is_maven && advanced {
                 deadline = tokio::time::Instant::now() + MAVEN_LOG_IDLE_TIMEOUT;
-                maven_result.observe(&chunk.text, name, &m.module.project_id, &m.module.branch)
+                maven_result
+                    .observe(&chunk.text, name, &m.module.project_id, &m.module.branch)
+                    .map(LogOutcome::from)
             } else {
-                chunk.success
+                chunk.outcome
             };
-            if advanced || success.is_some() {
+            if advanced || outcome.is_some() {
                 let mut s = job.state.lock().unwrap();
                 truncate_log(
                     s.logs.entry((name.clone(), label.into())).or_default(),
@@ -582,20 +632,23 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
             }
             if let Some(saved) = job.state.lock().unwrap().runs.get_mut(&key) {
                 saved.1 = chunk.next_offset;
-                saved.2 = success.is_some();
+                saved.2 = outcome.is_some();
             }
             offset = chunk.next_offset;
             if is_maven && maven_result.uncertain() {
                 maven_unverified(&job, &m.module, "日志出现其他发布，无法确认本轮结果");
                 return Ok(());
             }
-            if let Some(ok) = success {
-                if !ok {
-                    return Err(format!("SCM 报告{label}失败，请查看日志"));
+            match outcome {
+                Some(LogOutcome::Success) => break,
+                Some(LogOutcome::Failed(reason)) => {
+                    return Err(
+                        reason.unwrap_or_else(|| format!("SCM 报告{label}失败，请查看日志"))
+                    );
                 }
-                break;
+                None => {}
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            wait_for_log_poll(&mut refresh, Duration::from_secs(1)).await;
         }
         if label == "compile" {
             job.state
@@ -816,7 +869,7 @@ pub fn export_log(
                         }
                     };
                     truncate_log(&mut log, &chunk.text);
-                    complete = chunk.success.is_some();
+                    complete = chunk.outcome.is_some();
                     if complete || chunk.next_offset <= offset {
                         break;
                     }
@@ -902,15 +955,14 @@ fn confirm_job(job: &Job, name: &str, success: bool) -> Result<()> {
         .iter_mut()
         .find(|i| {
             i.module_name == name
-                && ((i.status == "unverified" && i.stage == "maven")
-                    || (task_paused && success && i.status == "failed"))
+                && (i.status == "unverified" || (task_paused && success && i.status == "failed"))
         })
         .ok_or("该模块未等待人工处理")?;
     item.status = if success { "success" } else { "failed" }.into();
     item.message = if success {
         "已人工确认此模块完成"
     } else {
-        "已人工确认 Maven 发布失败，可选择重试或处理完成后继续"
+        "已人工确认该阶段失败，可选择重试或处理完成后继续"
     }
     .into();
     if task_paused {
@@ -936,7 +988,7 @@ fn request_retry(job: &Job, name: &str) -> Result<()> {
         .iter()
         .any(|i| i.module_name == name && i.status == "failed")
     {
-        return Err("只能重试当前批次中失败的模块；Maven 待核实时请先确认结果".into());
+        return Err("只能重试当前批次中失败的模块；待核实时请先确认结果".into());
     }
     s.pending_retry = Some(name.into());
     s.view.status = "running".into();
@@ -1003,14 +1055,52 @@ mod tests {
                     let mut replies =
                         [Err("非 JSON".into()), Err("网络错误".into()), Ok(terminal)].into_iter();
                     let mut delays = Vec::new();
+                    let signal = watch::Sender::new(());
+                    let mut refresh = signal.subscribe();
                     let observed = read_progress(
-                        || std::future::ready(replies.next().unwrap()),
+                        &mut refresh,
+                        0,
+                        Stage::Release,
+                        |_| std::future::ready(replies.next().unwrap()),
                         |_, delay| delays.push(delay),
                     )
                     .await;
                     assert_eq!(delays, [2, 4]);
                     assert_eq!(observed, Ok(terminal));
                 }
+            });
+    }
+    #[test]
+    fn ordinary_poll_stops_after_120_seconds_of_errors_even_with_refresh() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let signal = watch::Sender::new(());
+                let mut refresh = signal.subscribe();
+                let reason = "SCM HTTP 200：非 JSON";
+                let read = read_progress(
+                    &mut refresh,
+                    42,
+                    Stage::Release,
+                    |offset| {
+                        assert_eq!(offset, 42);
+                        std::future::ready(Err::<(), _>(reason.into()))
+                    },
+                    |_, _| {},
+                );
+                futures_util::pin_mut!(read);
+                assert!(futures_util::poll!(read.as_mut()).is_pending());
+                tokio::time::advance(Duration::from_secs(119)).await;
+                signal.send_replace(());
+                assert!(futures_util::poll!(read.as_mut()).is_pending());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert_eq!(
+                    futures_util::poll!(read.as_mut()),
+                    Poll::Ready(Err(reason.into()))
+                );
             });
     }
     #[test]
@@ -1027,13 +1117,117 @@ mod tests {
                 ]
                 .into_iter();
                 let mut delays = Vec::new();
+                let signal = watch::Sender::new(());
+                let mut refresh = signal.subscribe();
                 let result: Result<()> = read_progress(
-                    || std::future::ready(replies.next().expect("超限后不应继续读取")),
+                    &mut refresh,
+                    0,
+                    Stage::Maven,
+                    |_| std::future::ready(replies.next().expect("超限后不应继续读取")),
                     |_, delay| delays.push(delay),
                 )
                 .await;
                 assert_eq!(result, Err(deployment::MAVEN_LOG_RESPONSE_TOO_LARGE.into()));
                 assert_eq!(delays, [2]);
+            });
+    }
+    #[test]
+    fn log_refresh_wakes_parallel_backoffs_at_the_same_offsets_and_coalesces_clicks() {
+        use std::cell::Cell;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let signal = watch::Sender::new(());
+                let mut first = signal.subscribe();
+                let mut second = signal.subscribe();
+                let first_reads = Cell::new(0);
+                let second_reads = Cell::new(0);
+                let read = |reads: &Cell<u32>, offset| {
+                    reads.set(reads.get() + 1);
+                    std::future::ready(if reads.get() == 3 {
+                        Ok(offset)
+                    } else {
+                        Err("网络错误".into())
+                    })
+                };
+                let polling = future::join(
+                    read_progress(
+                        &mut first,
+                        64,
+                        Stage::Compile,
+                        |offset| {
+                            assert_eq!(offset, 64);
+                            read(&first_reads, offset)
+                        },
+                        |_, _| {},
+                    ),
+                    read_progress(
+                        &mut second,
+                        128,
+                        Stage::Release,
+                        |offset| {
+                            assert_eq!(offset, 128);
+                            read(&second_reads, offset)
+                        },
+                        |_, _| {},
+                    ),
+                );
+                futures_util::pin_mut!(polling);
+                let started = tokio::time::Instant::now();
+                assert!(futures_util::poll!(polling.as_mut()).is_pending());
+                assert_eq!((first_reads.get(), second_reads.get()), (1, 1));
+
+                signal.send_replace(());
+                signal.send_replace(());
+                assert!(futures_util::poll!(polling.as_mut()).is_pending());
+                assert_eq!((first_reads.get(), second_reads.get()), (2, 2));
+
+                signal.send_replace(());
+                assert_eq!(
+                    futures_util::poll!(polling.as_mut()),
+                    Poll::Ready((Ok(64), Ok(128)))
+                );
+                assert_eq!(started.elapsed(), Duration::ZERO);
+            });
+    }
+    #[test]
+    fn log_refresh_does_not_restart_an_inflight_read() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let signal = watch::Sender::new(());
+                let mut refresh = signal.subscribe();
+                let started = tokio::time::Instant::now();
+                {
+                    let (complete, response) = tokio::sync::oneshot::channel();
+                    let mut response = Some(response);
+                    let read = read_progress(
+                        &mut refresh,
+                        64,
+                        Stage::Release,
+                        |_| {
+                            let response = response.take().expect("读取结束前不得重复请求");
+                            async move { response.await.unwrap() }
+                        },
+                        |_, _| unreachable!(),
+                    );
+                    futures_util::pin_mut!(read);
+                    assert!(futures_util::poll!(read.as_mut()).is_pending());
+                    signal.send_replace(());
+                    assert!(futures_util::poll!(read.as_mut()).is_pending());
+                    complete.send(Ok(64)).unwrap();
+                    assert_eq!(read.await, Ok(64));
+                }
+                // 如读取尚未得到终态，读取期间的刷新会跳过正常轮询间隔。
+                wait_for_log_poll(&mut refresh, Duration::from_secs(1)).await;
+                assert_eq!(started.elapsed(), Duration::ZERO);
             });
     }
     fn mock_job() -> Arc<Job> {
@@ -1046,6 +1240,7 @@ mod tests {
             created: Instant::now(),
             confirmation: Default::default(),
             cancelled: watch::Sender::new(false),
+            log_refresh: watch::Sender::new(()),
             state: Mutex::new(JobState {
                 view: Status {
                     status: "running".into(),
@@ -1280,6 +1475,49 @@ mod tests {
         assert_eq!(labels("release"), ["release"]);
         assert_eq!(labels("compile"), ["compile", "release"]);
         assert_eq!(labels(""), ["compile", "release"]);
+    }
+    #[test]
+    fn unverified_release_waits_for_confirmation_and_does_not_resubmit() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let job = mock_job();
+                let runner = job.clone();
+                let mut calls = 0;
+                let worker = tokio::spawn(async move {
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a"], vec!["b"]],
+                        |&n| n,
+                        |batch| {
+                            calls += 1;
+                            match (calls, batch.as_slice()) {
+                                (1, ["a"]) => update(&runner, "a", |i| {
+                                    i.action = "release".into();
+                                    i.stage = "release".into();
+                                    i.status = "unverified".into();
+                                }),
+                                (2, ["b"]) => {
+                                    update(&runner, "b", |i| i.status = "success".into());
+                                }
+                                _ => panic!("人工确认不得重新提交待核实的发布"),
+                            }
+                            async {}
+                        },
+                    )
+                    .await;
+                });
+                tokio::task::yield_now().await;
+                assert_eq!(job.state.lock().unwrap().view.status, "unverified");
+                assert!(request_retry(&job, "a").is_err());
+                job.log_refresh.send_replace(());
+                tokio::task::yield_now().await;
+                assert_eq!(job.state.lock().unwrap().view.items[1].status, "pending");
+                confirm_job(&job, "a", true).unwrap();
+                worker.await.unwrap();
+                assert_eq!(job.state.lock().unwrap().view.status, "success");
+            });
     }
     #[test]
     fn fixed_log_waits_for_confirmation_before_next_batch() {

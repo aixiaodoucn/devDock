@@ -211,24 +211,6 @@ async fn while_service_active(
     .await
 }
 
-// 仅开发版 MCP 直接执行冻结计划；客户端参数不能指定或更改应用身份。
-fn deploy_requires_approval(identifier: &str) -> bool {
-    identifier != crate::app_identity::DEVELOPMENT_ID
-}
-
-#[cfg(test)]
-mod deploy_approval_tests {
-    use super::deploy_requires_approval;
-    #[test]
-    fn only_development_host_skips_desktop_approval() {
-        assert!(!deploy_requires_approval(
-            crate::app_identity::DEVELOPMENT_ID
-        ));
-        assert!(deploy_requires_approval(crate::app_identity::PRODUCTION_ID));
-        assert!(deploy_requires_approval(""));
-    }
-}
-
 async fn deploy_call(app: &AppHandle, tool: &str, args: Value) -> Result<Value> {
     use crate::scm_deploy;
     let encode = |error: serde_json::Error| format!("无法编码部署结果：{error}");
@@ -248,13 +230,8 @@ async fn deploy_call(app: &AppHandle, tool: &str, args: Value) -> Result<Value> 
             let id = field(&args, "planId")?.to_owned();
             let runtime = app.state::<scm::Runtime>();
             let session = runtime.session_binding().await?;
-            if deploy_requires_approval(&app.config().identifier) {
-                let details =
-                    serde_json::to_value(scm_deploy::describe_plan(app, &id)?).map_err(encode)?;
-                crate::scm_approval::approve(app, tool, &session.site, &session.account, &details)
-                    .await?;
-            }
             runtime.ensure_binding(&session).await?;
+            // 开发版与正式版共用冻结计划的执行校验，不再弹出桌面审批。
             Ok(json!({"taskId":scm_deploy::execute(app, id)?}))
         }
         "scm_deploy_status" => {
@@ -304,7 +281,11 @@ async fn dispatch(
     }
     if matches!(
         tool,
-        "backend_git_prepare" | "backend_git_execute" | "backend_git_state"
+        "backend_git_prepare"
+            | "backend_git_execute"
+            | "backend_git_state"
+            | "backend_git_pom_conflicts"
+            | "backend_git_resolve_pom"
     ) {
         return while_service_active(lease, crate::project_git::dispatch(&app, tool, &args)).await;
     }

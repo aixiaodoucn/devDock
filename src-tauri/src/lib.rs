@@ -496,6 +496,15 @@ fn scm_deploy_status(
     scm_deploy::status(&app, task_id)
 }
 #[tauri::command]
+fn scm_deploy_refresh_logs(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+) -> Result<()> {
+    ensure_backend_window(&window)?;
+    scm_deploy::refresh_logs(&app, &task_id)
+}
+#[tauri::command]
 fn scm_deploy_history(
     window: tauri::WebviewWindow,
     history: tauri::State<'_, Arc<scm_deploy_history::Store>>,
@@ -1285,6 +1294,7 @@ pub fn run() {
             scm_deploy_prepare,
             scm_deploy_execute,
             scm_deploy_status,
+            scm_deploy_refresh_logs,
             scm_deploy_history,
             scm_deploy_cancel,
             scm_deploy_confirm,

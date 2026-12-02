@@ -1806,7 +1806,10 @@ beforeEach(() => {
         repository,
         root: repository.path,
         commonDir: '',
-        currentBranch: operation === 'push-dev' ? repository.developmentBranch : 'main',
+        currentBranch:
+          operation === 'push-dev' || operation === 'push-test'
+            ? repository.developmentBranch
+            : 'main',
         sourceSha: 'abc123',
         targetBranch:
           operation === 'pull-current'
@@ -2434,6 +2437,8 @@ it('预检失败可重试，恢复 paused 只显示结果不直接执行', async
     expect(api.completeBackendGit).not.toHaveBeenCalled();
     expect(panel.root.textContent).toContain('解决冲突并暂存后，可由应用完成合并提交');
     expect(panel.root.textContent).toContain('已手工提交时，请确认工作树干净');
+    expect(panel.root.textContent).toContain('临时工作树已移除时，请先核对本地测试分支的合并提交');
+    expect(panel.root.textContent).toContain('被 Git 忽略的文件不会阻止完成处理，也不会被强制删除');
     expect(panel.root.textContent).toContain('当前仓库需自行推送');
     const confirmation = [...panel.root.querySelectorAll('label')]
       .find(
@@ -3257,6 +3262,114 @@ it.each([false, true])('开发推送仅包含选中可见仓库且不受合并�
     expect(button(panel.root, '推送开发分支到远程').title).toContain('请至少勾选');
     click(panel.root, '推送开发分支到远程');
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
+  } finally {
+    panel.close();
+  }
+});
+
+it.each([false, true])('测试推送使用已加载的测试映射和选中仓库，合并选项为 %s', async (checked) => {
+  const initial = fixture();
+  initial.subProjects[0].testBranch = 'test/stale';
+  initial.subProjects.push(
+    { ...initial.subProjects[0], id: 'excluded', name: 'Excluded' },
+    { ...initial.subProjects[0], id: 'hidden', name: 'Hidden', scmGitId: '99' },
+  );
+  vi.mocked(api.scmProjectModules).mockImplementation(async (id) => [
+    {
+      gitId: '42',
+      moduleName: 'service',
+      gitRemoteUrl: null,
+      branch: id === '456' ? 'test/release' : 'develop',
+    },
+  ]);
+  const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
+  vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
+    (await readStatus(repositories)).map((status) => ({
+      ...status,
+      branches: ['develop', 'test/release'],
+    })),
+  );
+  const panel = await ready(initial);
+  try {
+    const excluded = panel.root.querySelectorAll<HTMLInputElement>('.repository-title input')[1];
+    excluded.checked = false;
+    excluded.dispatchEvent(new Event('change'));
+    const mergePush = panel.root.querySelector<HTMLInputElement>('.toolbar label.checkbox input')!;
+    mergePush.checked = checked;
+    mergePush.dispatchEvent(new Event('change'));
+    await flush();
+
+    const label = '推送测试分支到远程';
+    expect(button(panel.root, label).disabled).toBe(false);
+    click(panel.root, label);
+    await flush();
+    expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
+      'example',
+      [expect.objectContaining({ id: 'repo', testBranch: 'test/release' })],
+      'push-test',
+      true,
+      false,
+    );
+    const text = panel.root.querySelector('.plan')?.textContent;
+    expect(text).toContain(label);
+    expect(text).toContain('将推送测试分支');
+    expect(text).toContain('当前检出分支保持不变');
+    expect(text).toContain('当前分支：develop');
+    expect(text).toContain('本地测试分支：test/release');
+    expect(text).toContain('目标远程分支：origin/test/release');
+    expect(api.executeBackendGit).not.toHaveBeenCalled();
+
+    vi.mocked(api.backendGitState).mockResolvedValueOnce({
+      planId: 'plan',
+      taskId: 'task',
+      status: 'success',
+      repositories: [{ repoId: 'repo', status: 'success', message: '已推送', worktreePath: '' }],
+    });
+    click(panel.root, '确认执行计划');
+    await flush();
+    expect(api.executeBackendGit).toHaveBeenCalledExactlyOnceWith('plan');
+    expect(panel.task).toHaveBeenCalledExactlyOnceWith('task', label);
+    expect(panel.notice).toHaveBeenCalledWith(expect.stringContaining('测试分支推送成功'), false);
+  } finally {
+    panel.close();
+  }
+});
+
+it.each([
+  ['未配置测试 SCM', '请填写测试 SCM 项目 ID'],
+  ['已保存但未加载的测试 SCM', '请先加载测试目标'],
+  ['无匹配的测试分支', '请为每个仓库配置明确的测试分支'],
+  ['工作区有未提交改动', '请刷新并处理未提交更改'],
+])('测试推送在%s时不可用', async (scenario, reason) => {
+  const initial = fixture();
+  if (scenario === '未配置测试 SCM' || scenario === '已保存但未加载的测试 SCM') {
+    initial.scmTestProjectId = '';
+  }
+  if (scenario === '无匹配的测试分支') {
+    vi.mocked(api.scmProjectModules).mockImplementation(async (id) =>
+      id === '456'
+        ? []
+        : [{ gitId: '42', moduleName: 'service', gitRemoteUrl: null, branch: 'develop' }],
+    );
+  }
+  if (scenario === '工作区有未提交改动') {
+    const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
+    vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
+      (await readStatus(repositories)).map((status) => ({ ...status, dirty: true })),
+    );
+  }
+  const panel = await ready(initial);
+  try {
+    if (scenario === '已保存但未加载的测试 SCM') {
+      panel.project.value = { ...panel.project.value, scmTestProjectId: '456' };
+      await flush();
+    }
+    const pushTest = button(panel.root, '推送测试分支到远程');
+    expect(pushTest.disabled).toBe(true);
+    expect(pushTest.title).toContain(reason);
+    pushTest.click();
+    expect(api.prepareBackendGit).not.toHaveBeenCalled();
+    expect(api.executeBackendGit).not.toHaveBeenCalled();
   } finally {
     panel.close();
   }

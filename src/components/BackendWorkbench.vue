@@ -48,7 +48,7 @@ const waiting = ref('');
 const plan = ref<(BackendGitPlan & { continuedFrom?: string }) | null>(null);
 const planHeading = ref<HTMLElement | null>(null);
 const operation = ref<BackendGitOperation | null>(null);
-let pushPlanId: string | undefined;
+let pushPlan: { id: string; branchLabel: string } | undefined;
 const canContinue = computed(() => {
   const current = operation.value;
   return (
@@ -330,8 +330,14 @@ const gitActionLabels = {
   'switch-master': '切换master分支',
   'pull-current': '拉取当前分支',
   'push-dev': '推送开发分支到远程',
+  'push-test': '推送测试分支到远程',
   merge: '合并到测试分支',
 } satisfies Record<BackendGitPlan['operation'], string>;
+const pushBranchLabels: Partial<Record<BackendGitPlan['operation'], string>> = {
+  'push-dev': '开发分支',
+  'push-test': '测试分支',
+};
+const planPushBranchLabel = computed(() => plan.value && pushBranchLabels[plan.value.operation]);
 function disabledReason(operationType: BackendGitPlan['operation']): string {
   if (!desktop) return '请在桌面应用中操作。';
   if (locked.value)
@@ -371,11 +377,15 @@ function disabledReason(operationType: BackendGitPlan['operation']): string {
     )
   )
     return '请先切换开发分支，再推送开发分支到远程。';
-  if (operationType === 'switch-test' || operationType === 'merge') {
+  if (
+    operationType === 'switch-test' ||
+    operationType === 'push-test' ||
+    operationType === 'merge'
+  ) {
     if (!draft.value.scmTestProjectId.trim()) return '请填写测试 SCM 项目 ID 并加载测试目标。';
     if (loadedTestId.value !== sourceId(draft.value.scmTestProjectId))
       return '测试 SCM 项目已变更，请先加载测试目标。';
-    if (operationType === 'switch-test') {
+    if (operationType !== 'merge') {
       if (selectedRepositories.value.some((repo) => !repo.testBranch.trim()))
         return '请为每个仓库配置明确的测试分支。';
     } else if (
@@ -393,6 +403,7 @@ const switchTestDisabledReason = computed(() => disabledReason('switch-test'));
 const pullCurrentDisabledReason = computed(() => disabledReason('pull-current'));
 const switchMasterDisabledReason = computed(() => disabledReason('switch-master'));
 const pushDevDisabledReason = computed(() => disabledReason('push-dev'));
+const pushTestDisabledReason = computed(() => disabledReason('push-test'));
 const mergeDisabledReason = computed(() => disabledReason('merge'));
 function valid(token: number) {
   return !disposed && token === generation;
@@ -569,16 +580,21 @@ async function refreshState(planId: string) {
     if (!valid(token) || sequence !== stateSequence || operation.value?.planId !== planId) return;
     const previousStatus = operation.value.status;
     operation.value = state;
-    if (planId === pushPlanId && state.status !== previousStatus) {
-      const title =
+    if (pushPlan?.id === planId && state.status !== previousStatus) {
+      const result =
         state.status === 'success'
-          ? '开发分支推送成功'
+          ? '成功'
           : state.status === 'cancelled'
-            ? '开发分支推送已取消'
+            ? '已取消'
             : state.status === 'paused'
-              ? '开发分支推送失败，批次已暂停'
+              ? '失败，批次已暂停'
               : '';
-      if (title) emit('notice', `${title}：${operationSummary(state)}`, state.status !== 'success');
+      if (result)
+        emit(
+          'notice',
+          `${pushPlan.branchLabel}推送${result}：${operationSummary(state)}`,
+          state.status !== 'success',
+        );
     }
     ++historySequence;
     history.value = [...history.value.filter((item) => item.planId !== planId), state].filter(
@@ -942,6 +958,7 @@ async function loadModules() {
 function prepare(operationType: BackendGitPlan['operation']) {
   if (disabledReason(operationType)) return;
   const repositories = copy(selectedRepositories.value);
+  const pushBranchLabel = pushBranchLabels[operationType];
   plan.value = null;
   void perform(
     '获取远端并预检',
@@ -950,7 +967,7 @@ function prepare(operationType: BackendGitPlan['operation']) {
         props.project.id,
         repositories,
         operationType,
-        operationType === 'push-dev' || (operationType === 'merge' && push.value),
+        !!pushBranchLabel || (operationType === 'merge' && push.value),
         false,
       );
       if (!valid(token) || result.projectId !== props.project.id) return;
@@ -959,7 +976,7 @@ function prepare(operationType: BackendGitPlan['operation']) {
       await nextTick();
       if (valid(token) && plan.value?.planId === result.planId) planHeading.value?.focus();
     },
-    operationType === 'push-dev' ? '开发分支推送预检失败' : undefined,
+    pushBranchLabel ? `${pushBranchLabel}推送预检失败` : undefined,
   );
 }
 function prepareRemaining() {
@@ -977,6 +994,7 @@ function prepareRemaining() {
 function execute() {
   const confirmed = plan.value;
   if (!confirmed || dirty.value || locked.value) return;
+  const pushBranchLabel = pushBranchLabels[confirmed.operation];
   void perform(
     '执行 Git 计划',
     async (token) => {
@@ -986,7 +1004,9 @@ function execute() {
         ++historySequence;
         history.value = history.value.filter((item) => item.planId !== confirmed.continuedFrom);
       }
-      pushPlanId = confirmed.operation === 'push-dev' ? confirmed.planId : undefined;
+      pushPlan = pushBranchLabel
+        ? { id: confirmed.planId, branchLabel: pushBranchLabel }
+        : undefined;
       operation.value = {
         planId: confirmed.planId,
         taskId,
@@ -1002,7 +1022,7 @@ function execute() {
       emit('task', taskId, gitActionLabels[confirmed.operation]);
       await refreshState(confirmed.planId);
     },
-    confirmed.operation === 'push-dev' ? '无法启动开发分支推送' : undefined,
+    pushBranchLabel ? `无法启动${pushBranchLabel}推送` : undefined,
   );
 }
 async function cancel() {
@@ -1435,6 +1455,15 @@ onBeforeUnmount(() => {
         >
           切换到测试分支</button
         ><button
+          class="button small tone-caution"
+          :disabled="!!pushTestDisabledReason"
+          :title="
+            pushTestDisabledReason || '获取远端并预检，确认后推送本地测试分支到同名远程分支。'
+          "
+          @click="prepare('push-test')"
+        >
+          推送测试分支到远程</button
+        ><button
           class="button small tone-change"
           :disabled="!!switchMasterDisabledReason"
           :title="
@@ -1460,12 +1489,15 @@ onBeforeUnmount(() => {
         <p>
           {{ gitActionLabels[plan.operation] }} ·
           {{
-            plan.operation === 'push-dev'
-              ? '将推送开发分支'
+            planPushBranchLabel
+              ? `将推送${planPushBranchLabel}`
               : plan.push
                 ? '将推送测试分支'
                 : '不推送远端'
           }}
+        </p>
+        <p v-if="plan.operation === 'push-test'">
+          将本地测试分支已提交的代码推送到同名远程分支，当前检出分支保持不变。
         </p>
         <p v-if="plan.operation === 'pull-current'">
           仅快进更新下列仓库各自的当前分支，不切换分支，不推送。本地领先时保留提交；分叉时停止。
@@ -1483,20 +1515,25 @@ onBeforeUnmount(() => {
             <div class="plan-branch">
               <span>当前分支：</span><code>{{ item.currentBranch }}</code>
             </div>
-            <div v-if="plan.operation === 'push-dev'" class="plan-branch">
-              <span>本地开发分支：</span><code>{{ item.repository.developmentBranch }}</code>
+            <div v-if="planPushBranchLabel" class="plan-branch">
+              <span>本地{{ planPushBranchLabel }}：</span
+              ><code>{{
+                plan.operation === 'push-test'
+                  ? item.repository.testBranch
+                  : item.repository.developmentBranch
+              }}</code>
             </div>
             <div v-if="plan.operation === 'merge'" class="plan-branch">
               <span>合并来源：</span><code>{{ item.repository.developmentBranch }}</code>
             </div>
             <div class="plan-branch">
               <span>{{
-                plan.operation === 'push-dev' || plan.operation === 'pull-current'
+                planPushBranchLabel || plan.operation === 'pull-current'
                   ? '目标远程分支：'
                   : '目标分支：'
               }}</span>
               <code>{{
-                plan.operation === 'push-dev' || plan.operation === 'pull-current'
+                planPushBranchLabel || plan.operation === 'pull-current'
                   ? `${item.repository.remote}/${item.targetBranch}`
                   : item.targetBranch
               }}</code>
@@ -1815,8 +1852,10 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <small
-              >在工作树中解决冲突并暂存后，可由应用完成合并提交；已手工提交时，请确认工作树干净。勾选确认后点击「完成处理」，原批次会继续处理后续仓库；当前仓库需自行推送。</small
-            ></template
+              >解决冲突并暂存后，可由应用完成合并提交；已手工提交时，请确认工作树干净。临时工作树已移除时，请先核对本地测试分支的合并提交。</small
+            >
+            <small>被 Git 忽略的文件不会阻止完成处理，也不会被强制删除。</small>
+            <small>勾选后点击「完成处理」，批次会继续；当前仓库需自行推送。</small></template
           >
         </div>
       </div>

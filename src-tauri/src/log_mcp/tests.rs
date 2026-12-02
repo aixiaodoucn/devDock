@@ -41,7 +41,7 @@ fn loopback_protocol_and_guards() {
             let result = &reply["result"][key];
             assert!(!result.is_null());
             if method == "tools/list" {
-                assert_eq!(result.as_array().unwrap().len(), 18);
+                assert_eq!(result.as_array().unwrap().len(), 20);
             } else if method == "tools/call" {
                 let payload: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(payload["environment"], "production");
@@ -144,6 +144,8 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
         ("backend_git_prepare", "backend-git", "后端项目 Git"),
         ("backend_git_execute", "backend-git", "后端项目 Git"),
         ("backend_git_state", "backend-git", "后端项目 Git"),
+        ("backend_git_pom_conflicts", "backend-git", "后端项目 Git"),
+        ("backend_git_resolve_pom", "backend-git", "后端项目 Git"),
         ("scm_deploy_prepare", "scm-project", "项目 SCM"),
         ("scm_deploy_execute", "scm-project", "项目 SCM"),
         ("scm_deploy_status", "scm-project", "项目 SCM"),
@@ -666,6 +668,8 @@ fn project_tools_route_to_the_selected_channel_and_allow_time_for_approval() {
             ("backend_git_prepare",json!({"projectName":"项目","operation":"merge","repositoryIds":["one"],"push":true,"keepTestPom":true}),"backend-git","local",150),
             ("backend_git_execute",json!({"projectName":"项目","planId":"p"}),"backend-git","local",150),
             ("backend_git_state",json!({"projectName":"项目","planId":"p"}),"backend-git","local",25),
+            ("backend_git_pom_conflicts",json!({"projectName":"项目","planId":"p","repositoryId":"r"}),"backend-git","local",25),
+            ("backend_git_resolve_pom",json!({"projectName":"项目","planId":"p","repositoryId":"r","revision":"a".repeat(64),"choices":[{"path":"app/pom.xml","line":10,"side":"test"}]}),"backend-git","local",150),
             ("scm_deploy_prepare",json!({"projectId":"9081","batches":[[{"moduleName":"job","action":"compile-release"}]]}),"scm-project","project",25),
             ("scm_deploy_execute",json!({"planId":"p"}),"scm-project","project",150),
             ("scm_deploy_status",json!({"taskId":"t"}),"scm-project","project",25),
@@ -847,5 +851,44 @@ fn project_tools_reject_invalid_forms_and_git_scope() {
     }
     for name in ["backend_git_execute", "backend_git_state"] {
         assert!(!valid_args(name, &json!({"planId":"p"})));
+    }
+}
+
+#[test]
+fn pom_tools_reject_unscoped_or_invalid_choices() {
+    let query = json!({"projectName":"项目","planId":"p","repositoryId":"r"});
+    assert!(valid_args("backend_git_pom_conflicts", &query));
+    let mut args = query.clone();
+    args["revision"] = json!("a".repeat(64));
+    args["choices"] = json!([{"path":"app/pom.xml","line":10,"side":"test"}]);
+    assert!(valid_args("backend_git_resolve_pom", &args));
+    assert!(!valid_args("backend_git_pom_conflicts", &args));
+    for (field, value) in [
+        ("revision", json!("A".repeat(64))),
+        ("push", json!(true)),
+        ("repositoryId", json!("")),
+        (
+            "choices",
+            json!([{"path":"../pom.xml","line":1,"side":"test"}]),
+        ),
+        (
+            "choices",
+            json!([{"path":"pom.xml","line":0,"side":"test"}]),
+        ),
+        (
+            "choices",
+            json!([{"path":"pom.xml","line":1,"side":"custom"}]),
+        ),
+        (
+            "choices",
+            json!([{"path":"pom.xml","line":1,"side":"test"},{"path":"pom.xml","line":1,"side":"development"}]),
+        ),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = value;
+        assert!(
+            !valid_args("backend_git_resolve_pom", &invalid),
+            "{invalid}"
+        );
     }
 }

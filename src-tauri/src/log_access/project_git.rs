@@ -1,9 +1,12 @@
 //! MCP 只接受保存过的项目/仓库标识。实际 Git 预检、仓库锁和执行时重验交给 backend_git。
 use crate::{
-    backend_git::{self, Repository},
+    backend_git::{
+        self, McpPomBinding, PomBlockChoice, Repository, MAX_MCP_POM_CHOICES, MCP_POM_FAILED,
+        MCP_POM_PUSH, MCP_POM_UNBOUND,
+    },
     config::{Project, Result},
     scm::{self, project_create::SessionBinding},
-    scm_approval, tasks,
+    tasks,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,6 +43,26 @@ struct Lookup {
     project_name: String,
     plan_id: String,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PomLookup {
+    project_name: String,
+    plan_id: String,
+    repository_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PomResolveArgs {
+    project_name: String,
+    plan_id: String,
+    repository_id: String,
+    revision: String,
+    choices: Vec<PomBlockChoice>,
+}
+
+const POM_INVALID: &str = "PomConflict: POM 冲突请求参数无效";
 
 #[derive(Default)]
 struct Cache(Mutex<HashMap<String, Arc<Entry>>>);
@@ -160,15 +183,6 @@ fn operation(args: &PrepareArgs) -> Result<&str> {
 async fn verify_session(app: &AppHandle, session: &SessionBinding) -> Result<()> {
     app.state::<scm::Runtime>().ensure_binding(session).await
 }
-async fn approve(
-    app: &AppHandle,
-    tool: &str,
-    session: &SessionBinding,
-    details: &Value,
-) -> Result<()> {
-    scm_approval::approve(app, tool, &session.site, &session.account, details).await?;
-    verify_session(app, session).await
-}
 pub(super) async fn prepare(app: &AppHandle, args: &Value) -> Result<Value> {
     let a: PrepareArgs = serde_json::from_value(args.clone()).map_err(|_| "Git 预检参数无效")?;
     let op = operation(&a)?.to_owned();
@@ -193,20 +207,7 @@ pub(super) async fn prepare(app: &AppHandle, args: &Value) -> Result<Value> {
     if repos.is_empty() {
         return Err("没有选择已配置的仓库".into());
     }
-    let preview: Vec<_> = repos
-        .iter()
-        .map(|r| {
-            let target = match op.as_str() {
-                "switch" | "push-dev" => Some(r.development_branch.as_str()),
-                "switch-test" | "merge" => Some(r.test_branch.as_str()),
-                "switch-master" => Some("master"),
-                _ => None, // pull-current 的真实上游必须由 Git 预检解析。
-            };
-            json!({"repository":r,"targetBranch":target})
-        })
-        .collect();
-    let intent = json!({"projectId":p.id,"projectName":p.name,"operation":a.operation,"push":a.push,"keepTestPom":a.keep_test_pom,"scmProjectId":scm_id,"repositories":preview});
-    approve(app, "backend_git_prepare", &session, &intent).await?;
+    verify_session(app, &session).await?;
     let handle = app.clone();
     let name = p.name.clone();
     let id = p.id.clone();
@@ -259,34 +260,43 @@ pub(super) async fn prepare(app: &AppHandle, args: &Value) -> Result<Value> {
 }
 fn lookup(app: &AppHandle, args: &Value, prepared: bool) -> Result<(Lookup, Arc<Entry>)> {
     let q: Lookup = serde_json::from_value(args.clone()).map_err(|_| "Git 计划查询参数无效")?;
-    if !valid_key(&q.plan_id) {
+    let entry = lookup_entry(app, &q.project_name, &q.plan_id, prepared)?;
+    Ok((q, entry))
+}
+fn lookup_entry(
+    app: &AppHandle,
+    project_name: &str,
+    plan_id: &str,
+    prepared: bool,
+) -> Result<Arc<Entry>> {
+    if !valid_key(plan_id) {
         return Err(INVALID.into());
     }
     let entry = cache(app)
         .0
         .lock()
         .map_err(|_| INVALID)?
-        .get(&q.plan_id)
+        .get(plan_id)
         .cloned()
         .ok_or(INVALID)?;
     let used = entry.consumed.load(Ordering::Acquire);
     if (prepared && used) || entry.issued.elapsed() >= if used { HISTORY_TTL } else { TTL } {
         return Err(INVALID.into());
     }
-    verify_config(app, &q.project_name, &entry.project_id, &entry.fingerprint)?;
-    Ok((q, entry))
+    verify_config(app, project_name, &entry.project_id, &entry.fingerprint)?;
+    Ok(entry)
 }
 fn claim(
     project_id: &str,
     issued: Instant,
     consumed: &AtomicBool,
     plan_id: &str,
-    approved_plan_id: &str,
-    approved_project_id: &str,
+    prepared_plan_id: &str,
+    prepared_project_id: &str,
 ) -> Result<()> {
-    // 审批返回后再检查有效期；原子消费，避免两次审批并发启动一个任务。
-    if plan_id != approved_plan_id
-        || project_id != approved_project_id
+    // 执行前再次检查有效期并原子消费，避免并发重复启动。
+    if plan_id != prepared_plan_id
+        || project_id != prepared_project_id
         || issued.elapsed() >= TTL
         || consumed.swap(true, Ordering::AcqRel)
     {
@@ -294,16 +304,11 @@ fn claim(
     }
     Ok(())
 }
-pub(super) async fn execute(
-    app: &AppHandle,
-    approved_plan_id: &str,
-    approved_project_id: &str,
-    args: &Value,
-) -> Result<Value> {
+async fn execute(app: &AppHandle, args: &Value) -> Result<Value> {
     let (q, entry) = lookup(app, args, true)?;
     verify_session(app, &entry.session).await?;
     if let Some(id) = entry.details["scmProjectId"].as_str() {
-        // 只重验已审批仓库，不能把后来加入的模块带入执行范围。
+        // 只重验预检中的仓库，不能把后来加入的模块带入执行范围。
         let modules = scm::project_modules(app, id.to_owned()).await?;
         verify_session(app, &entry.session).await?;
         let repos: Vec<Repository> = entry.details["repositories"]
@@ -327,8 +332,8 @@ pub(super) async fn execute(
         entry.issued,
         &entry.consumed,
         &q.plan_id,
-        approved_plan_id,
-        approved_project_id,
+        entry.details["planId"].as_str().ok_or(INVALID)?,
+        entry.details["projectId"].as_str().ok_or(INVALID)?,
     )?;
     let task_id = backend_git::execute(app.clone(), q.plan_id.clone())?;
     Ok(json!({"projectId":entry.project_id,"planId":q.plan_id,"taskId":task_id}))
@@ -337,22 +342,151 @@ pub(super) async fn state(app: &AppHandle, args: &Value) -> Result<Value> {
     let (q, entry) = lookup(app, args, false)?;
     verify_session(app, &entry.session).await?;
     let s = backend_git::state(app, q.plan_id)?;
-    // 冲突源码和 POM 内容由用户在工作台查看，不通过 MCP 传出。
-    let repositories:Vec<_>=s.repositories.iter().map(|r|json!({"repoId":r.repo_id,"status":r.status,"message":r.message,"worktreePath":r.worktree_path})).collect();
+    // 状态只提供入口提示；专用工具另行验证并投影 POM 版本值。
+    let repositories: Vec<_> = s.repositories.iter().map(|r| json!({
+        "repoId":r.repo_id,"status":r.status,"message":r.message,"worktreePath":r.worktree_path,
+        "hasPomConflicts":s.status == "paused" && r.pom_blocks_resolution.is_some(),
+    })).collect();
     Ok(
         json!({"projectId":entry.project_id,"planId":s.plan_id,"taskId":s.task_id,"status":s.status,"repositories":repositories}),
     )
 }
+fn validate_pom_plan(
+    q: &PomLookup,
+    project_id: &str,
+    details: &Value,
+    executed: bool,
+    write: bool,
+) -> Result<()> {
+    if !executed
+        || details["projectId"].as_str() != Some(project_id)
+        || details["projectName"].as_str() != Some(q.project_name.as_str())
+        || details["planId"].as_str() != Some(q.plan_id.as_str())
+        || details["operation"].as_str() != Some("merge")
+        || !details["repositories"].as_array().is_some_and(|repos| {
+            repos
+                .iter()
+                .filter(|repo| repo["repository"]["id"].as_str() == Some(q.repository_id.as_str()))
+                .count()
+                == 1
+        })
+    {
+        return Err(MCP_POM_UNBOUND.into());
+    }
+    if write && details["push"].as_bool() != Some(false) {
+        return Err(MCP_POM_PUSH.into());
+    }
+    Ok(())
+}
+
+async fn bound_pom_plan(app: &AppHandle, q: &PomLookup, write: bool) -> Result<Arc<Entry>> {
+    if !valid_key(&q.repository_id) {
+        return Err(POM_INVALID.into());
+    }
+    let entry =
+        lookup_entry(app, &q.project_name, &q.plan_id, false).map_err(|_| MCP_POM_UNBOUND)?;
+    verify_session(app, &entry.session)
+        .await
+        .map_err(|_| MCP_POM_UNBOUND)?;
+    validate_pom_plan(
+        q,
+        &entry.project_id,
+        &entry.details,
+        entry.consumed.load(Ordering::Acquire),
+        write,
+    )?;
+    Ok(entry)
+}
+
+fn parse_pom_resolve(args: &Value) -> Result<(PomLookup, String, Vec<PomBlockChoice>)> {
+    let args: PomResolveArgs = serde_json::from_value(args.clone()).map_err(|_| POM_INVALID)?;
+    if args.revision.len() != 64
+        || !args
+            .revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || args.choices.is_empty()
+        || args.choices.len() > MAX_MCP_POM_CHOICES
+        || !args.choices.iter().all(PomBlockChoice::valid_mcp_selector)
+    {
+        return Err(POM_INVALID.into());
+    }
+    Ok((
+        PomLookup {
+            project_name: args.project_name,
+            plan_id: args.plan_id,
+            repository_id: args.repository_id,
+        },
+        args.revision,
+        args.choices,
+    ))
+}
+
+async fn pom_conflicts(app: &AppHandle, args: &Value) -> Result<Value> {
+    let q: PomLookup = serde_json::from_value(args.clone()).map_err(|_| POM_INVALID)?;
+    let entry = bound_pom_plan(app, &q, false).await?;
+    let handle = app.clone();
+    let project_id = entry.project_id.clone();
+    let project_name = q.project_name;
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        backend_git::mcp_pom_conflicts(&handle, &q.plan_id, &project_id, &q.repository_id)
+    })
+    .await
+    .map_err(|_| MCP_POM_FAILED)??;
+    // 磁盘读取期间如果登录态或配置已变，不把读取到的详情返回客户端。
+    verify_pom_binding(app, &project_name, &entry).await?;
+    Ok(preview)
+}
+
+async fn verify_pom_binding(app: &AppHandle, name: &str, entry: &Entry) -> Result<()> {
+    if entry.issued.elapsed() >= HISTORY_TTL {
+        return Err(MCP_POM_UNBOUND.into());
+    }
+    verify_session(app, &entry.session)
+        .await
+        .map_err(|_| MCP_POM_UNBOUND)?;
+    verify_config(app, name, &entry.project_id, &entry.fingerprint)
+        .map_err(|_| MCP_POM_UNBOUND.into())
+}
+
+async fn resolve_pom(app: &AppHandle, args: &Value) -> Result<Value> {
+    let (q, revision, choices) = parse_pom_resolve(args)?;
+    let entry = bound_pom_plan(app, &q, true).await?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let accepted = json!({
+            "accepted": true,
+            "projectId": entry.project_id,
+            "planId": q.plan_id,
+            "repositoryId": q.repository_id,
+        });
+        let revalidate = || {
+            tauri::async_runtime::block_on(verify_pom_binding(&handle, &q.project_name, &entry))
+        };
+        backend_git::mcp_resolve_pom(
+            &handle,
+            q.plan_id,
+            q.repository_id,
+            choices,
+            McpPomBinding {
+                project_id: &entry.project_id,
+                revision: &revision,
+                revalidate: &revalidate,
+            },
+        )?;
+        Ok(accepted)
+    })
+    .await
+    .map_err(|_| MCP_POM_FAILED)?
+}
+
 pub(super) async fn dispatch(app: &AppHandle, tool: &str, args: &Value) -> Result<Value> {
     match tool {
         "backend_git_prepare" => prepare(app, args).await,
         "backend_git_state" => state(app, args).await,
-        "backend_git_execute" => {
-            let (q, entry) = lookup(app, args, true)?;
-            verify_session(app, &entry.session).await?;
-            approve(app, tool, &entry.session, &entry.details).await?;
-            execute(app, &q.plan_id, &entry.project_id, args).await
-        }
+        "backend_git_execute" => execute(app, args).await,
+        "backend_git_pom_conflicts" => pom_conflicts(app, args).await,
+        "backend_git_resolve_pom" => resolve_pom(app, args).await,
         _ => Err("未知 Git 工具".into()),
     }
 }
@@ -423,7 +557,63 @@ mod tests {
         }
     }
     #[test]
-    fn approval_is_bound_single_use_and_expires() {
+    fn mcp_pom_plan_binding_requires_executed_merge_and_exact_repository() {
+        let details = json!({"projectId":"g","projectName":"Group","planId":"p","operation":"merge","push":true,
+            "repositories":[{"repository":{"id":"a"}}]});
+        let q = PomLookup {
+            project_name: "Group".into(),
+            plan_id: "p".into(),
+            repository_id: "a".into(),
+        };
+        assert!(validate_pom_plan(&q, "g", &details, true, false).is_ok());
+        assert!(validate_pom_plan(&q, "g", &details, false, false).is_err());
+        assert!(validate_pom_plan(&q, "other", &details, true, false).is_err());
+        assert!(validate_pom_plan(&q, "g", &details, true, true).is_err());
+        for (key, value) in [
+            ("planId", json!("other")),
+            ("operation", json!("switch-dev")),
+            ("repositories", json!([])),
+        ] {
+            let mut changed = details.clone();
+            changed[key] = value;
+            assert!(validate_pom_plan(&q, "g", &changed, true, false).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_pom_write_arguments_reject_invalid_revision_and_raw_replacement() {
+        let request = json!({"projectName":"Group","planId":"p","repositoryId":"a",
+            "revision":"a".repeat(64),"choices":[{"path":"pom.xml","line":1,"side":"development"}]});
+        assert!(parse_pom_resolve(&request).is_ok());
+        for (key, value) in [
+            ("revision", json!("a".repeat(63))),
+            ("revision", json!("A".repeat(64))),
+            ("choices", json!([])),
+            (
+                "choices",
+                json!([{"path":"pom.xml","line":0,"side":"test"}]),
+            ),
+            (
+                "choices",
+                json!([{"path":"pom.xml","line":1,"side":"test","content":"bad"}]),
+            ),
+            (
+                "choices",
+                json!([{"path":"pom.xml","line":1,"side":"base"}]),
+            ),
+            ("path", json!("/somewhere")),
+        ] {
+            let mut bad = request.clone();
+            bad[key] = value;
+            assert!(parse_pom_resolve(&bad)
+                .err()
+                .unwrap()
+                .starts_with("PomConflict:"));
+        }
+    }
+
+    #[test]
+    fn prepared_plan_is_bound_single_use_and_expires() {
         let now = Instant::now();
         let used = AtomicBool::new(false);
         assert!(claim("g", now, &used, "p", "else", "g").is_err());

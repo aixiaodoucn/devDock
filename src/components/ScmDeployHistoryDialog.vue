@@ -175,19 +175,24 @@ onMounted(() => {
 
 <style scoped>
 .history-dialog {
-  width: min(800px, 94vw);
-  max-height: 86vh;
+  box-sizing: border-box;
+  width: min(660px, calc(100vw - 24px));
+  height: fit-content;
+  max-height: 78vh;
+  max-height: 78dvh;
   margin: auto;
   padding: 0;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--paper);
   color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
 }
 .history-dialog[open] {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
 }
 .history-dialog::backdrop {
   background: #0006;
@@ -197,20 +202,28 @@ footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px;
+  flex: none;
+  gap: 8px;
+  padding: 8px 12px;
+}
+.history-dialog .button {
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 12px;
 }
 header {
   border-bottom: 1px solid var(--line);
 }
 h2 {
-  margin: 3px 0 0;
-  font-size: 1.25rem;
+  margin: 1px 0 0;
+  font-size: 16px;
 }
 footer {
   border-top: 1px solid var(--line);
 }
 .history-content {
+  flex: 0 1 auto;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -218,7 +231,7 @@ footer {
 .empty,
 .error {
   margin: 0;
-  padding: 16px 18px;
+  padding: 12px;
 }
 small,
 .muted,
@@ -233,8 +246,8 @@ dt {
   list-style: none;
 }
 .history-list {
-  gap: 10px;
-  padding: 12px 18px;
+  gap: 6px;
+  padding: 8px 12px;
 }
 .history-record {
   border: 1px solid var(--line);
@@ -243,9 +256,9 @@ dt {
 .record-overview {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: start;
-  gap: 8px 16px;
-  padding: 12px;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 6px 8px;
 }
 .project,
 .modules li > div {
@@ -254,12 +267,18 @@ dt {
 .record-times {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 14px;
+  gap: 2px 10px;
   margin: 0;
-  font-size: 0.85em;
+  font-size: 11px;
+}
+.record-times > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 4px;
 }
 dd {
-  margin: 2px 0 0;
+  margin: 0;
 }
 time,
 .project-id {
@@ -280,11 +299,11 @@ time,
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
 }
 .record-modules {
   justify-content: space-between;
-  padding: 8px 12px;
+  padding: 3px 8px;
   border-top: 1px solid var(--line);
 }
 .module-count {
@@ -292,10 +311,10 @@ time,
   font-size: 0.85em;
 }
 .modules {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
-  gap: 6px;
-  max-height: min(34vh, 280px);
-  padding: 8px 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 4px;
+  max-height: min(30vh, 220px);
+  padding: 4px 8px;
   border-top: 1px solid var(--line);
   overflow: auto;
 }
@@ -303,12 +322,12 @@ time,
   display: flex;
   align-items: start;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
+  gap: 6px;
+  padding: 4px 6px;
   border: 1px solid var(--line);
   border-radius: 5px;
 }
-@media (max-width: 680px) {
+@media (max-width: 560px) {
   .record-overview {
     grid-template-columns: minmax(0, 1fr) auto;
   }
@@ -319,9 +338,11 @@ time,
 }
 .status {
   display: inline-block;
-  padding: 1px 6px;
+  padding: 0 5px;
   border: 1px solid var(--line);
   border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.5;
 }
 .status[data-status='success'] {
   color: var(--success-text);
