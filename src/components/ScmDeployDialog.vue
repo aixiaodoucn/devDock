@@ -31,6 +31,7 @@ type Item = Step & {
   message: string;
   startFailed?: boolean;
   logUrl?: string;
+  projectUrl?: string;
 };
 type Task = { status: string; items: Item[] };
 const names: Record<string, string> = {
@@ -44,8 +45,11 @@ const names: Record<string, string> = {
   failed: '失败',
   skipped: '未执行',
   unverified: '待人工核实',
+  cancelled: '已取消',
+  blocked: '等待处理失败模块',
 };
 const label = (v: string) => names[v] || v;
+const isActiveTask = (status: string) => ['running', 'unverified', 'blocked'].includes(status);
 const dialog = ref<HTMLDialogElement>();
 const modules = ref<Module[]>([]),
   search = ref(''),
@@ -66,8 +70,12 @@ const filtered = computed(() =>
 );
 const byName = computed(() => new Map(modules.value.map((m) => [m.moduleName, m])));
 const selected = computed(() => new Set(batches.value.flat().map((s) => s.moduleName)));
+const canCancel = computed(() => !!task.value && isActiveTask(task.value.status));
+const canResolve = computed(() => ['blocked', 'unverified'].includes(task.value?.status ?? ''));
+const confirmingCancel = ref(false);
 let disposed = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
+let refreshVersion = 0;
 function actions(m?: Module): Action[] {
   if (!m) return [];
   const result: Action[] = [];
@@ -175,18 +183,32 @@ async function refreshTask() {
   clearTimeout(timer);
   const id = taskId.value;
   if (!id || disposed) return;
+  // 忽略旧的状态响应，避免它覆盖取消后的终态。
+  const version = ++refreshVersion;
+  const isCurrent = () => !disposed && taskId.value === id && version === refreshVersion;
   try {
     const result = await invoke<Task>('scm_deploy_status', { taskId: id });
-    if (disposed || taskId.value !== id) return;
+    if (!isCurrent()) return;
     task.value = result;
-    if (['running', 'unverified'].includes(result.status)) timer = setTimeout(refreshTask, 1500);
+    if (isActiveTask(result.status)) timer = setTimeout(refreshTask, 1500);
+    else confirmingCancel.value = false;
   } catch (reason) {
-    if (!disposed) error.value = `读取任务状态失败：${String(reason)}`;
+    if (isCurrent()) error.value = `读取任务状态失败：${String(reason)}`;
   }
+}
+async function cancelTask() {
+  await run(async () => {
+    const result = await invoke<Task>('scm_deploy_cancel', { taskId: taskId.value });
+    clearTimeout(timer);
+    refreshVersion++;
+    task.value = result;
+    confirmingCancel.value = false;
+  });
 }
 async function start() {
   await run(async () => {
     taskId.value = await invoke<string>('scm_deploy_execute', { planId: planId.value });
+    latestId.value = taskId.value;
     planId.value = '';
     await refreshTask();
   });
@@ -201,6 +223,9 @@ async function newPlan() {
 }
 function argsFor(item: Item) {
   return { taskId: taskId.value, moduleName: item.moduleName, stage: item.stage };
+}
+function itemUrl(item: Item) {
+  return item.projectUrl || item.logUrl || '';
 }
 async function analyze(item: Item) {
   await run(async () => {
@@ -217,6 +242,12 @@ async function copyText(value: string) {
   } catch {
     error.value = '无法访问剪贴板，请选中文字手动复制。';
   }
+}
+async function retryItem(item: Item) {
+  await run(async () => {
+    await invoke('scm_deploy_retry', { taskId: taskId.value, moduleName: item.moduleName });
+    await refreshTask();
+  });
 }
 async function confirmItem(item: Item, success: boolean) {
   await run(async () => {
@@ -237,7 +268,7 @@ onMounted(() => {
     latestId.value = taskId.value;
     if (taskId.value) {
       await refreshTask();
-      if (!task.value || !['success', 'failed'].includes(task.value.status)) return;
+      if (!task.value || isActiveTask(task.value.status)) return;
       taskId.value = '';
       task.value = undefined;
     }
@@ -276,13 +307,17 @@ onBeforeUnmount(() => {
       </div>
       <template v-if="taskId"
         ><p>任务 {{ taskId }} · {{ task ? label(task.status) : '读取中' }}</p>
+        <p v-if="canResolve">
+          重试前请确认 SCM
+          没有仍在运行的同一操作；仅在核实该模块的计划操作全部完成后，才使用人工确认。
+        </p>
         <section v-for="item in task?.items" :key="item.moduleName" class="job">
           <strong>{{ item.moduleName }}</strong> · {{ label(item.stage || item.action) }} ·
           {{ label(item.status) }}
           <p v-if="item.message">{{ item.message }}</p>
           <template v-if="!item.startFailed && ['failed', 'unverified'].includes(item.status)"
-            ><div v-if="item.logUrl" class="log">
-              <code>{{ item.logUrl }}</code
+            ><div v-if="itemUrl(item)" class="log">
+              <code>{{ itemUrl(item) }}</code
               ><button
                 class="button small"
                 :disabled="busy"
@@ -292,18 +327,32 @@ onBeforeUnmount(() => {
                   })
                 "
               >
-                打开日志</button
-              ><button class="button small" @click="copyText(item.logUrl)">复制地址</button>
+                {{ item.projectUrl ? '打开 SCM 项目页' : '打开日志' }}</button
+              ><button class="button small" @click="copyText(itemUrl(item))">复制地址</button>
             </div>
             <p v-else>没有可直接打开的 SCM 日志地址。</p>
             <button class="button small" :disabled="busy" @click="analyze(item)">
               导出并复制分析提示
             </button></template
           >
-          <div v-if="item.status === 'unverified'" class="controls">
+          <div v-if="canResolve && ['failed', 'unverified'].includes(item.status)" class="controls">
+            <button
+              v-if="item.status === 'failed'"
+              class="button small"
+              :disabled="busy"
+              @click="retryItem(item)"
+            >
+              重试
+            </button>
             <button class="button small" :disabled="busy" @click="confirmItem(item, true)">
-              核实 Maven 发布成功，继续</button
-            ><button class="button small" :disabled="busy" @click="confirmItem(item, false)">
+              人工确认已完成
+            </button>
+            <button
+              v-if="item.status === 'unverified'"
+              class="button small"
+              :disabled="busy"
+              @click="confirmItem(item, false)"
+            >
               确认失败
             </button>
           </div>
@@ -355,7 +404,7 @@ onBeforeUnmount(() => {
           </div></template
         >
         <h3>{{ planId ? '确认执行计划' : '安排执行批次' }}</h3>
-        <small>批次顺序执行，同批并行；失败后停止后续批次。</small>
+        <small>批次顺序执行，同批并行；遇到失败时暂停后续批次，处理完后再继续。</small>
         <section v-for="(batch, index) in batches" :key="batch[0].moduleName" class="job">
           <div class="controls">
             <strong>第 {{ index + 1 }} 批</strong
@@ -432,9 +481,23 @@ onBeforeUnmount(() => {
     </div>
     <footer>
       <template v-if="taskId">
-        <button class="button" :disabled="busy" @click="refreshTask">刷新状态</button
-        ><button
-          v-if="task && ['success', 'failed'].includes(task.status)"
+        <button class="button" :disabled="busy" @click="refreshTask">刷新状态</button>
+        <template v-if="canCancel">
+          <template v-if="confirmingCancel">
+            <span role="status"
+              >只停止本地队列；已发给 SCM 的操作可能仍在运行，请核对后再重跑。</span
+            >
+            <button class="button" :disabled="busy" @click="cancelTask">确认取消部署</button>
+            <button class="button" :disabled="busy" @click="confirmingCancel = false">
+              返回任务
+            </button>
+          </template>
+          <button v-else class="button" :disabled="busy" @click="confirmingCancel = true">
+            取消部署
+          </button>
+        </template>
+        <button
+          v-if="task && !isActiveTask(task.status)"
           class="button"
           :disabled="busy"
           @click="newPlan"

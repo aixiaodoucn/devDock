@@ -3,14 +3,19 @@ use crate::scm::{
     self,
     deployment::{self, DeployModule, Stage},
 };
+use futures_util::{future, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    future::{poll_fn, Future},
     io::Write,
+    panic::AssertUnwindSafe,
     sync::{Arc, LazyLock, Mutex},
+    task::Poll,
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
@@ -48,6 +53,8 @@ pub struct Item {
     pub status: String,
     pub message: String,
     pub log_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_url: Option<String>,
     pub start_failed: bool,
 }
 #[derive(Clone, Serialize)]
@@ -68,11 +75,19 @@ struct Store {
     plans: HashMap<String, (Instant, Prepared)>,
     tasks: HashMap<String, Arc<Job>>,
 }
+impl Store {
+    fn project_active(&self, project: &str) -> bool {
+        self.tasks
+            .values()
+            .any(|job| job.project == project && active(&job.state.lock().unwrap().view.status))
+    }
+}
 struct Job {
     project: String,
     created: Instant,
     state: Mutex<JobState>,
     confirmation: tokio::sync::Notify,
+    cancelled: watch::Sender<bool>,
 }
 struct JobState {
     view: Status,
@@ -80,6 +95,9 @@ struct JobState {
     partial_exports: Vec<tempfile::NamedTempFile>,
     runs: HashMap<(String, String), (deployment::Run, u64, bool)>,
     exports: HashMap<(String, String), tempfile::NamedTempFile>,
+    attempts: HashMap<(String, String), u32>,
+    compile_markers: HashMap<String, deployment::Run>,
+    pending_retry: Option<String>,
 }
 
 fn stages(action: &str) -> Result<&'static [(&'static str, Stage)]> {
@@ -174,7 +192,19 @@ pub fn describe_plan(app: &AppHandle, plan_id: &str) -> Result<Prepared> {
         .ok_or_else(|| "计划已失效，请重新预检".into())
 }
 fn active(status: &str) -> bool {
-    matches!(status, "running" | "unverified")
+    status == "running" || paused(status)
+}
+fn paused(status: &str) -> bool {
+    matches!(status, "blocked" | "unverified")
+}
+fn pause_status(items: &[Item]) -> Option<&'static str> {
+    if items.iter().any(|i| i.status == "failed") {
+        Some("blocked")
+    } else if items.iter().any(|i| i.status == "unverified") {
+        Some("unverified")
+    } else {
+        None
+    }
 }
 pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
     let runtime = app.state::<Runtime>();
@@ -183,11 +213,7 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
     if created.elapsed() >= PLAN_TTL {
         return Err("计划已过期，请重新预检".into());
     }
-    if db
-        .tasks
-        .values()
-        .any(|job| job.project == p.project_id && active(&job.state.lock().unwrap().view.status))
-    {
+    if db.project_active(&p.project_id) {
         return Err("该项目已有未结束的部署任务".into());
     }
     if db.tasks.len() >= 16 {
@@ -211,6 +237,7 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
             status: "pending".into(),
             message: String::new(),
             log_url: String::new(),
+            project_url: None,
             start_failed: false,
         })
         .collect();
@@ -226,8 +253,12 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
             partial_exports: Vec::new(),
             runs: HashMap::new(),
             exports: HashMap::new(),
+            attempts: HashMap::new(),
+            compile_markers: HashMap::new(),
+            pending_retry: None,
         }),
         confirmation: Default::default(),
+        cancelled: watch::Sender::new(false),
     });
     let id = Uuid::new_v4().to_string();
     db.tasks.insert(id.clone(), job.clone());
@@ -248,8 +279,60 @@ fn job(app: &AppHandle, id: &str) -> Result<Arc<Job>> {
 pub fn status(app: &AppHandle, task_id: String) -> Result<Status> {
     Ok(job(app, &task_id)?.state.lock().unwrap().view.clone())
 }
+pub fn cancel(app: &AppHandle, task_id: &str) -> Result<Status> {
+    let job = job(app, task_id)?;
+    Ok(cancel_job(&job))
+}
+fn cancel_job(job: &Job) -> Status {
+    let mut s = job.state.lock().unwrap();
+    if active(&s.view.status) {
+        for i in &mut s.view.items {
+            match i.status.as_str() {
+                "running" | "unverified" => {
+                    i.status = "cancelled".into();
+                    i.message = "已在 Dev Dock 本地取消；SCM 可能仍在运行，请到 SCM 核对。".into();
+                }
+                "pending" => {
+                    i.status = "skipped".into();
+                    i.message = "任务已在本地取消，未执行".into();
+                }
+                _ => {}
+            }
+        }
+        s.pending_retry = None;
+        s.view.status = "cancelled".into();
+        job.cancelled.send_replace(true);
+    }
+    s.view.clone()
+}
+async fn until_cancelled<T>(job: &Job, work: impl Future<Output = T>) -> Option<T> {
+    let mut signal = job.cancelled.subscribe();
+    let cancelled = async move {
+        let _ = signal.wait_for(|cancelled| *cancelled).await;
+    };
+    futures_util::pin_mut!(cancelled, work);
+    match future::select(cancelled, work).await {
+        future::Either::Left(_) => None,
+        future::Either::Right((result, _)) => Some(result),
+    }
+}
+async fn guarded_write<T>(job: &Job, request: impl Future<Output = Result<T>>) -> Result<T> {
+    futures_util::pin_mut!(request);
+    poll_fn(|cx| {
+        // 每次推进写请求都与本地取消互斥（不跨 await 持锁）。此前交给 HTTP 层的请求可能已到 SCM。
+        let s = job.state.lock().unwrap();
+        if !active(&s.view.status) {
+            return Poll::Ready(Err("任务已结束，不再提交 SCM 操作".into()));
+        }
+        request.as_mut().poll(cx)
+    })
+    .await
+}
 fn update(job: &Job, name: &str, f: impl FnOnce(&mut Item)) {
     let mut s = job.state.lock().unwrap();
+    if !active(&s.view.status) {
+        return;
+    }
     if let Some(i) = s.view.items.iter_mut().find(|i| i.module_name == name) {
         f(i)
     }
@@ -281,7 +364,7 @@ fn stage_failure(stage: &Stage, reading_log: bool, reason: &str) -> String {
     }
 }
 // 重试范围只包含读操作；启动请求在此循环之外，偏移只在成功读取后推进。
-async fn read_progress<T, F, Fut>(mut read: F, mut report: impl FnMut(&str, u64)) -> T
+async fn read_progress<T, F, Fut>(mut read: F, mut report: impl FnMut(&str, u64)) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -289,7 +372,10 @@ where
     let mut delay = 2;
     loop {
         match read().await {
-            Ok(chunk) => return chunk,
+            Ok(chunk) => return Ok(chunk),
+            Err(reason) if reason == deployment::MAVEN_LOG_RESPONSE_TOO_LARGE => {
+                return Err(reason)
+            }
             Err(reason) => {
                 report(&reason, delay);
                 tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -298,16 +384,73 @@ where
         }
     }
 }
+fn remaining_stages(action: &str, first_stage: &str) -> Result<&'static [(&'static str, Stage)]> {
+    let stages = stages(action)?;
+    let first = if first_stage.is_empty() {
+        0
+    } else {
+        stages
+            .iter()
+            .position(|(label, _)| *label == first_stage)
+            .ok_or("部署模块的阶段无效")?
+    };
+    Ok(&stages[first..])
+}
+fn start_attempt(job: &Job, module: &DeployModule, label: &str, stage: &Stage) -> Result<()> {
+    let name = &module.module_name;
+    let mut s = job.state.lock().unwrap();
+    if !active(&s.view.status) {
+        return Err("任务已结束".into());
+    }
+    let i = s
+        .view
+        .items
+        .iter_mut()
+        .find(|i| i.module_name == *name)
+        .ok_or("未找到任务模块")?;
+    i.stage = label.into();
+    i.status = "running".into();
+    i.log_url = module.log_url(stage.clone());
+    i.project_url = None;
+    i.start_failed = false;
+    i.message.clear();
+    // 重试只清理本阶段缓存；此前已完成阶段和已交付的导出文件不受影响。
+    let key = (name.clone(), label.into());
+    *s.attempts.entry(key.clone()).or_default() += 1;
+    s.logs.remove(&key);
+    s.runs.remove(&key);
+    if let Some(file) = s.exports.remove(&key) {
+        keep_snapshot(&mut s, file);
+    }
+    Ok(())
+}
 async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
     let rt = app.state::<scm::Runtime>();
     let name = &m.module.module_name;
-    for &(label, ref stage) in stages(&m.action)? {
-        update(&job, name, |i| {
-            i.stage = label.into();
-            i.status = "running".into();
-            i.log_url = m.module.log_url(stage.clone());
-        });
-        let run = deployment::start(&rt, &m.module, stage.clone())
+    let (first_stage, compile_marker) = {
+        let s = job.state.lock().unwrap();
+        let item = s
+            .view
+            .items
+            .iter()
+            .find(|i| i.module_name == *name)
+            .ok_or("未找到任务模块")?;
+        (item.stage.clone(), s.compile_markers.get(name).cloned())
+    };
+    for &(label, ref stage) in remaining_stages(&m.action, &first_stage)? {
+        if label == "compile" {
+            if let Some(run) = &compile_marker {
+                // 编译本身已成功，重试只补写完成标记，不重新启动编译。
+                update(&job, name, |i| {
+                    i.status = "running".into();
+                    i.message.clear();
+                });
+                finish_compile(&rt, &job, run, name).await?;
+                continue;
+            }
+        }
+        start_attempt(&job, &m.module, label, stage)?;
+        let run = guarded_write(&job, deployment::start(&rt, &m.module, stage.clone()))
             .await
             .map_err(|e| {
                 // 启动被拒绝时直接展示原因，不把模块日志入口当成本次运行的日志。
@@ -335,6 +478,20 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                 },
             )
             .await;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(reason) => {
+                    // 扩容补读也超限：暂停后续批次，等待人工核对，不重复提交 Maven 发布。
+                    update(&job, name, |i| {
+                        i.status = "unverified".into();
+                        i.project_url = m.module.project_url();
+                        i.message = format!(
+                            "Maven deploy 已启动，{reason}，已停止自动读取，请到 SCM 核对结果。"
+                        );
+                    });
+                    return Ok(());
+                }
+            };
             update(&job, name, |i| i.message.clear());
             if chunk.next_offset > offset || chunk.success.is_some() {
                 let mut s = job.state.lock().unwrap();
@@ -353,6 +510,7 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                 if label == "maven" {
                     update(&job, name, |i| {
                         i.status = "unverified".into();
+                        i.project_url = m.module.project_url();
                         i.message = format!(
                             "固定日志显示{}，请核对本次 Maven 发布结果",
                             if ok { "成功" } else { "失败" }
@@ -368,103 +526,137 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         if label == "compile" {
-            deployment::finish_compile(&rt, &run)
-                .await
-                .map_err(|e| format!("编译成功，但设置 SCM 编译完成标记失败：{e}"))?;
+            job.state
+                .lock()
+                .unwrap()
+                .compile_markers
+                .insert(name.clone(), run.clone());
+            finish_compile(&rt, &job, &run, name).await?;
         }
     }
     update(&job, name, |i| i.status = "success".into());
     Ok(())
 }
+async fn finish_compile(
+    rt: &scm::Runtime,
+    job: &Job,
+    run: &deployment::Run,
+    name: &str,
+) -> Result<()> {
+    guarded_write(job, deployment::finish_compile(rt, run))
+        .await
+        .map_err(|e| format!("编译成功，但设置 SCM 编译完成标记失败：{e}"))?;
+    job.state.lock().unwrap().compile_markers.remove(name);
+    Ok(())
+}
 async fn drive(app: AppHandle, job: Arc<Job>, plan: Prepared) {
     let project_id = plan.project_id;
-    schedule(job.clone(), plan.batches, |batch| {
-        let app = app.clone();
-        let job = job.clone();
-        let project_id = project_id.clone();
-        async move {
-            // 在每批发起写入之前重读页面，不执行已更换分支、环境或会话的旧计划。
-            let rt = app.state::<scm::Runtime>();
-            let current = deployment::discover(&rt, &project_id).await;
-            let error = match current {
-                Ok(ms) if batch.iter().all(|p| ms.contains(&p.module)) => None,
-                Ok(_) => Some("SCM 映射或环境已变化，请重新预检".to_string()),
-                Err(e) => Some(e),
-            };
-            if let Some(e) = error {
-                for m in &batch {
-                    update(&job, &m.module.module_name, |i| {
-                        i.status = "failed".into();
-                        i.message = redact(&e);
-                    })
+    schedule(
+        job.clone(),
+        plan.batches,
+        |m| &m.module.module_name,
+        |batch| {
+            let app = app.clone();
+            let job = job.clone();
+            let project_id = project_id.clone();
+            async move {
+                // 在每批发起写入之前重读页面，不执行已更换分支、环境或会话的旧计划。
+                let rt = app.state::<scm::Runtime>();
+                let current = deployment::discover(&rt, &project_id).await;
+                let error = match current {
+                    Ok(ms) if batch.iter().all(|p| ms.contains(&p.module)) => None,
+                    Ok(_) => Some("SCM 映射或环境已变化，请重新预检".to_string()),
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = error {
+                    for m in &batch {
+                        update(&job, &m.module.module_name, |i| {
+                            i.status = "failed".into();
+                            i.message = redact(&e);
+                        })
+                    }
+                    return;
                 }
-                return;
+                // 同批 future 归调度器持有，取消时一起丢弃，不遗留分离运行的 SCM 写入。
+                future::join_all(batch.into_iter().map(|m| {
+                    let app = app.clone();
+                    let job = job.clone();
+                    async move {
+                        let n = m.module.module_name.clone();
+                        let result = AssertUnwindSafe(one(app, job.clone(), m))
+                            .catch_unwind()
+                            .await
+                            .map_err(|_| "执行任务异常，请核对 SCM".to_string())
+                            .and_then(|r| r);
+                        if let Err(e) = result {
+                            update(&job, &n, |i| {
+                                i.status = "failed".into();
+                                i.message = redact(&e);
+                            });
+                        }
+                    }
+                }))
+                .await;
             }
-            let mut jobs = vec![];
-            for m in batch {
-                let n = m.module.module_name.clone();
-                jobs.push((
-                    n,
-                    tauri::async_runtime::spawn(one(app.clone(), job.clone(), m)),
-                ));
-            }
-            for (n, h) in jobs {
-                let result = h
-                    .await
-                    .map_err(|_| "执行任务异常，请核对 SCM".to_string())
-                    .and_then(|r| r);
-                if let Err(e) = result {
-                    update(&job, &n, |i| {
-                        i.status = "failed".into();
-                        i.message = redact(&e);
-                    });
-                }
-            }
-        }
-    })
+        },
+    )
     .await;
 }
 // 所有同批任务完成后才允许下一批；人工核实不会重新派发已运行的任务。
-async fn schedule<T, F, Fut>(job: Arc<Job>, batches: Vec<Vec<T>>, mut run_batch: F)
-where
+async fn schedule<T, F, Fut>(
+    job: Arc<Job>,
+    batches: Vec<Vec<T>>,
+    name: impl Fn(&T) -> &str,
+    run_batch: F,
+) where
+    T: Clone,
     F: FnMut(Vec<T>) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: Future<Output = ()>,
+{
+    until_cancelled(&job, run_batches(&job, batches, name, run_batch)).await;
+}
+async fn run_batches<T, F, Fut>(
+    job: &Job,
+    batches: Vec<Vec<T>>,
+    name: impl Fn(&T) -> &str,
+    mut run_batch: F,
+) where
+    T: Clone,
+    F: FnMut(Vec<T>) -> Fut,
+    Fut: Future<Output = ()>,
 {
     for batch in batches {
-        run_batch(batch).await;
+        run_batch(batch.clone()).await;
         loop {
-            let waiting = {
+            let (retry, waiting) = {
                 let mut s = job.state.lock().unwrap();
-                let waiting = s.view.items.iter().any(|i| i.status == "unverified");
-                s.view.status = if waiting { "unverified" } else { "running" }.into();
-                waiting
+                if !active(&s.view.status) {
+                    return;
+                }
+                let retry = s.pending_retry.take();
+                let waiting = retry
+                    .is_none()
+                    .then(|| pause_status(&s.view.items))
+                    .flatten();
+                s.view.status = waiting.unwrap_or("running").into();
+                (retry, waiting.is_some())
             };
-            if !waiting {
+            if let Some(retry) = retry {
+                // 只重跑本批被用户选中的失败模块，并经过原有预检。
+                if let Some(item) = batch.iter().find(|item| name(item) == retry) {
+                    run_batch(vec![item.clone()]).await;
+                }
+            } else if waiting {
+                job.confirmation.notified().await;
+            } else {
                 break;
             }
-            job.confirmation.notified().await;
-        }
-        if job
-            .state
-            .lock()
-            .unwrap()
-            .view
-            .items
-            .iter()
-            .any(|i| i.status == "failed")
-        {
-            break;
         }
     }
     let mut s = job.state.lock().unwrap();
-    let failed = s.view.items.iter().any(|i| i.status == "failed");
-    for i in &mut s.view.items {
-        if i.status == "pending" {
-            i.status = "skipped".into();
-            i.message = "前序批次失败，未执行".into();
-        }
+    if active(&s.view.status) {
+        s.view.status = "success".into();
     }
-    s.view.status = if failed { "failed" } else { "success" }.into();
 }
 
 // 保留任务最近的诊断内容，不导出认证头、Cookie、凭据和私钥。
@@ -500,7 +692,7 @@ pub fn export_log(
 ) -> Result<Export> {
     let job = job(app, &task_id)?;
     let key = (module_name, stage);
-    let (item, mut log, run) = {
+    let (item, mut log, run, attempt) = {
         let s = job.state.lock().unwrap();
         if let Some(f) = s.exports.get(&key) {
             return Ok(Export {
@@ -521,6 +713,7 @@ pub fn export_log(
             item,
             s.logs.get(&key).cloned().unwrap_or_default(),
             s.runs.get(&key).cloned(),
+            s.attempts.get(&key).copied(),
         )
     };
     // 增量补读中断的本次日志；绝不重启编译/部署，不用固定 Maven 日志覆盖执行时的快照。
@@ -532,7 +725,7 @@ pub fn export_log(
     if let Some((ref source, mut offset, false)) = run {
         if source.log_id.is_some() {
             let rt = app.state::<scm::Runtime>();
-            tauri::async_runtime::block_on(async {
+            tauri::async_runtime::block_on(until_cancelled(&job, async {
                 let deadline = Instant::now() + Duration::from_secs(25);
                 for _ in 0..8 {
                     if Instant::now() >= deadline {
@@ -552,7 +745,7 @@ pub fn export_log(
                     }
                     offset = chunk.next_offset;
                 }
-            });
+            }));
         }
     }
     if log.is_empty() && (item.stage != key.1 || item.message.is_empty()) {
@@ -591,18 +784,21 @@ pub fn export_log(
     .map_err(|_| "写入临时日志失败")?;
     let path = file.path().to_string_lossy().into_owned();
     let mut s = job.state.lock().unwrap();
-    if complete {
+    if complete && attempt == s.attempts.get(&key).copied() {
         let entry = s.exports.entry(key).or_insert(file);
         return Ok(Export {
             file_path: entry.path().to_string_lossy().into_owned(),
         });
     }
-    // 不完整的快照允许下次继续读取；本文件保留至任务清理。
+    // 不完整或已被新尝试替代的快照不作为本阶段导出缓存。
+    keep_snapshot(&mut s, file);
+    Ok(Export { file_path: path })
+}
+fn keep_snapshot(s: &mut JobState, file: tempfile::NamedTempFile) {
     if s.partial_exports.len() >= 32 {
         s.partial_exports.remove(0);
     }
     s.partial_exports.push(file);
-    Ok(Export { file_path: path })
 }
 
 pub fn latest(app: &AppHandle, project_id: &str) -> Option<String> {
@@ -618,15 +814,54 @@ pub fn latest(app: &AppHandle, project_id: &str) -> Option<String> {
 }
 pub fn confirm(app: &AppHandle, id: &str, name: &str, success: bool) -> Result<()> {
     let job = job(app, id)?;
+    confirm_job(&job, name, success)
+}
+fn confirm_job(job: &Job, name: &str, success: bool) -> Result<()> {
     let mut s = job.state.lock().unwrap();
+    let task_paused = paused(&s.view.status);
     let item = s
         .view
         .items
         .iter_mut()
-        .find(|i| i.module_name == name && i.status == "unverified" && i.stage == "maven")
-        .ok_or("该模块未等待人工核实")?;
+        .find(|i| {
+            i.module_name == name
+                && ((i.status == "unverified" && i.stage == "maven")
+                    || (task_paused && success && i.status == "failed"))
+        })
+        .ok_or("该模块未等待人工处理")?;
     item.status = if success { "success" } else { "failed" }.into();
-    item.message = "已人工核实 Maven 发布结果".into();
+    item.message = if success {
+        "已人工确认此模块完成"
+    } else {
+        "已人工确认 Maven 发布失败，可选择重试或处理完成后继续"
+    }
+    .into();
+    if task_paused {
+        s.view.status = pause_status(&s.view.items).unwrap_or("running").into();
+    }
+    drop(s);
+    job.confirmation.notify_one();
+    Ok(())
+}
+pub fn retry(app: &AppHandle, id: &str, name: &str) -> Result<()> {
+    let job = job(app, id)?;
+    request_retry(&job, name)
+}
+fn request_retry(job: &Job, name: &str) -> Result<()> {
+    let mut s = job.state.lock().unwrap();
+    if !paused(&s.view.status) {
+        return Err("请等待同批任务结束后再重试".into());
+    }
+    if !s
+        .view
+        .items
+        .iter()
+        .any(|i| i.module_name == name && i.status == "failed")
+    {
+        return Err("只能重试当前批次中失败的模块；Maven 待核实时请先确认结果".into());
+    }
+    s.pending_retry = Some(name.into());
+    s.view.status = "running".into();
     drop(s);
     job.confirmation.notify_one();
     Ok(())
@@ -638,13 +873,17 @@ pub fn open_log(app: &AppHandle, id: String, name: String, stage: String) -> Res
         .iter()
         .find(|i| i.module_name == name && i.stage == stage)
         .ok_or("未找到该任务阶段")?;
-    let url = reqwest::Url::parse(&item.log_url).map_err(|_| "此阶段没有 SCM 日志页面")?;
+    let (address, expected_path) = match item.project_url.as_deref() {
+        Some(address) => (address, "/kpi/project/project"),
+        None => (item.log_url.as_str(), "/kpi/project/log"),
+    };
+    let url = reqwest::Url::parse(address).map_err(|_| "此阶段没有可打开的 SCM 页面")?;
     if url.scheme() != "https"
-        || url.path() != "/kpi/project/log"
+        || url.path() != expected_path
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err("日志地址无效".into());
+        return Err("SCM 页面地址无效".into());
     }
     #[cfg(target_os = "macos")]
     let launcher = "open";
@@ -691,8 +930,31 @@ mod tests {
                     )
                     .await;
                     assert_eq!(delays, [2, 4]);
-                    assert_eq!(observed, terminal);
+                    assert_eq!(observed, Ok(terminal));
                 }
+            });
+    }
+    #[test]
+    fn maven_size_limit_stops_read_retries() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut replies = [
+                    Err("网络错误".into()),
+                    Err(deployment::MAVEN_LOG_RESPONSE_TOO_LARGE.into()),
+                ]
+                .into_iter();
+                let mut delays = Vec::new();
+                let result: Result<()> = read_progress(
+                    || std::future::ready(replies.next().expect("超限后不应继续读取")),
+                    |_, delay| delays.push(delay),
+                )
+                .await;
+                assert_eq!(result, Err(deployment::MAVEN_LOG_RESPONSE_TOO_LARGE.into()));
+                assert_eq!(delays, [2]);
             });
     }
     fn mock_job() -> Arc<Job> {
@@ -700,6 +962,7 @@ mod tests {
             project: "1".into(),
             created: Instant::now(),
             confirmation: Default::default(),
+            cancelled: watch::Sender::new(false),
             state: Mutex::new(JobState {
                 view: Status {
                     status: "running".into(),
@@ -712,6 +975,7 @@ mod tests {
                             status: "pending".into(),
                             message: String::new(),
                             log_url: String::new(),
+                            project_url: None,
                             start_failed: false,
                         })
                         .collect(),
@@ -720,27 +984,145 @@ mod tests {
                 exports: Default::default(),
                 runs: Default::default(),
                 partial_exports: vec![],
+                attempts: Default::default(),
+                compile_markers: Default::default(),
+                pending_retry: None,
             }),
         })
     }
     #[test]
-    fn batch_failure_skips_later_services() {
+    fn failure_blocks_queue_until_manual_completion() {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
             .build()
             .unwrap()
             .block_on(async {
                 let job = mock_job();
-                schedule(job.clone(), vec![vec!["a", "b"], vec!["c"]], |b| {
-                    assert_eq!(b, ["a", "b"]);
-                    update(&job, "a", |i| i.status = "failed".into());
-                    update(&job, "b", |i| i.status = "success".into());
-                    async {}
-                })
-                .await;
-                let s = job.state.lock().unwrap();
-                assert_eq!(s.view.status, "failed");
-                assert_eq!(s.view.items[2].status, "skipped");
+                let runner = job.clone();
+                let worker = tokio::spawn(async move {
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a", "b"], vec!["c"]],
+                        |&n| n,
+                        |batch| {
+                            match batch.as_slice() {
+                                ["a", "b"] => {
+                                    update(&runner, "a", |i| i.status = "failed".into());
+                                    update(&runner, "b", |i| i.status = "success".into());
+                                }
+                                ["c"] => update(&runner, "c", |i| i.status = "success".into()),
+                                _ => panic!("不应重新派发已人工处理的模块"),
+                            }
+                            async {}
+                        },
+                    )
+                    .await;
+                });
+                tokio::task::yield_now().await;
+                let view = job.state.lock().unwrap().view.clone();
+                assert_eq!(view.status, "blocked");
+                assert_eq!(view.items[2].status, "pending");
+                assert!(active(&view.status));
+                confirm_job(&job, "a", true).unwrap();
+                tokio::time::timeout(Duration::from_secs(1), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job.state.lock().unwrap().view.status, "success");
             });
+    }
+    #[test]
+    fn retry_waits_for_batch_and_only_runs_selected_failure() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let job = mock_job();
+                let runner = job.clone();
+                let (batch_done, wait) = tokio::sync::oneshot::channel();
+                let worker = tokio::spawn(async move {
+                    let mut wait = Some(wait);
+                    let mut calls = 0;
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a", "b"], vec!["c"]],
+                        |&n| n,
+                        |batch| {
+                            calls += 1;
+                            let runner = runner.clone();
+                            let call = calls;
+                            let wait = wait.take();
+                            async move {
+                                match call {
+                                    1 => {
+                                        assert_eq!(batch, ["a", "b"]);
+                                        update(&runner, "a", |i| i.status = "failed".into());
+                                        wait.unwrap().await.unwrap();
+                                        update(&runner, "b", |i| i.status = "success".into());
+                                    }
+                                    2 => {
+                                        assert_eq!(batch, ["a"]);
+                                        update(&runner, "a", |i| i.status = "success".into());
+                                    }
+                                    3 => {
+                                        assert_eq!(batch, ["c"]);
+                                        update(&runner, "c", |i| i.status = "success".into());
+                                    }
+                                    _ => panic!("不应重复执行"),
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                });
+                tokio::task::yield_now().await;
+                assert!(request_retry(&job, "a").is_err());
+                batch_done.send(()).unwrap();
+                tokio::task::yield_now().await;
+                {
+                    let s = job.state.lock().unwrap();
+                    assert_eq!(s.view.status, "blocked");
+                    assert_eq!(s.view.items[2].status, "pending");
+                }
+                request_retry(&job, "a").unwrap();
+                assert!(request_retry(&job, "a").is_err());
+                tokio::time::timeout(Duration::from_secs(1), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job.state.lock().unwrap().view.status, "success");
+            });
+    }
+    #[test]
+    fn maven_manual_failure_allows_retry_or_completion_without_scm_write() {
+        let job = mock_job();
+        update(&job, "a", |i| {
+            i.status = "unverified".into();
+            i.stage = "maven".into();
+        });
+        job.state.lock().unwrap().view.status = "unverified".into();
+        assert!(request_retry(&job, "a").is_err());
+        confirm_job(&job, "a", false).unwrap();
+        assert_eq!(job.state.lock().unwrap().view.items[0].status, "failed");
+        confirm_job(&job, "a", true).unwrap();
+        assert_eq!(job.state.lock().unwrap().view.items[0].status, "success");
+        assert!(request_retry(&job, "a").is_err());
+    }
+    #[test]
+    fn retry_begins_at_failed_stage_only() {
+        let labels = |failed_stage| {
+            remaining_stages("compile-release", failed_stage)
+                .unwrap()
+                .iter()
+                .map(|(label, _)| *label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("release"), ["release"]);
+        assert_eq!(labels("compile"), ["compile", "release"]);
+        assert_eq!(labels(""), ["compile", "release"]);
     }
     #[test]
     fn fixed_log_waits_for_confirmation_before_next_batch() {
@@ -751,14 +1133,20 @@ mod tests {
                 let job = mock_job();
                 let runner = job.clone();
                 let worker = tokio::spawn(async move {
-                    schedule(runner.clone(), vec![vec!["a"], vec!["b", "c"]], |batch| {
-                        for n in batch {
-                            update(&runner, n, |i| {
-                                i.status = if n == "a" { "unverified" } else { "success" }.into()
-                            });
-                        }
-                        async {}
-                    })
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a"], vec!["b", "c"]],
+                        |&n| n,
+                        |batch| {
+                            for n in batch {
+                                update(&runner, n, |i| {
+                                    i.status =
+                                        if n == "a" { "unverified" } else { "success" }.into()
+                                });
+                            }
+                            async {}
+                        },
+                    )
                     .await;
                 });
                 tokio::task::yield_now().await;
@@ -772,6 +1160,131 @@ mod tests {
                 worker.await.unwrap();
                 assert_eq!(job.state.lock().unwrap().view.status, "success");
             });
+    }
+    #[test]
+    fn cancel_unverified_job_stops_later_batches_and_releases_project() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let job = mock_job();
+                let mut store = Store::default();
+                store.tasks.insert("old".into(), job.clone());
+                let runner = job.clone();
+                let worker = tokio::spawn(async move {
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a", "b"], vec!["c"]],
+                        |&n| n,
+                        |batch| {
+                            assert_eq!(batch, ["a", "b"]);
+                            update(&runner, "a", |i| i.status = "unverified".into());
+                            update(&runner, "b", |i| i.status = "success".into());
+                            async {}
+                        },
+                    )
+                    .await;
+                });
+                tokio::task::yield_now().await;
+                assert_eq!(job.state.lock().unwrap().view.status, "unverified");
+                assert!(store.project_active("1"));
+
+                let cancelled = cancel_job(&job);
+                assert_eq!(cancelled.status, "cancelled");
+                assert_eq!(cancelled.items[0].status, "cancelled");
+                assert!(cancelled.items[0].message.contains("SCM 可能仍在运行"));
+                assert_eq!(cancelled.items[1].status, "success");
+                assert_eq!(cancelled.items[2].status, "skipped");
+                assert!(!store.project_active("1"));
+                worker.await.unwrap();
+                assert_eq!(job.state.lock().unwrap().view.status, "cancelled");
+            });
+    }
+    #[test]
+    fn cancel_drops_inflight_read_and_rejects_stale_write_and_item_update() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let job = mock_job();
+                let runner = job.clone();
+                let (reading, started) = tokio::sync::oneshot::channel();
+                let (read_guard, dropped) = tokio::sync::oneshot::channel::<()>();
+                let worker = tokio::spawn(async move {
+                    let mut reading = Some(reading);
+                    let mut read_guard = Some(read_guard);
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a"], vec!["b"]],
+                        |&n| n,
+                        |batch| {
+                            assert_eq!(batch, ["a"]);
+                            update(&runner, "a", |i| i.status = "running".into());
+                            let reading = reading.take().unwrap();
+                            let read_guard = read_guard.take().unwrap();
+                            async move {
+                                reading.send(()).unwrap();
+                                std::future::pending::<()>().await;
+                                drop(read_guard);
+                            }
+                        },
+                    )
+                    .await;
+                });
+                started.await.unwrap();
+                cancel_job(&job);
+                update(&job, "a", |i| i.status = "success".into());
+                let writes = std::cell::Cell::new(0);
+                let result = guarded_write(&job, async {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                })
+                .await;
+                assert!(result.is_err());
+                assert_eq!(writes.get(), 0);
+                tokio::time::timeout(Duration::from_secs(1), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(dropped.await.is_err());
+                let view = &job.state.lock().unwrap().view;
+                assert_eq!(view.status, "cancelled");
+                assert_eq!(view.items[0].status, "cancelled");
+                assert_eq!(view.items[1].status, "skipped");
+            });
+    }
+    #[test]
+    fn cancel_blocked_job_prevents_further_write_polls() {
+        let job = mock_job();
+        let mut store = Store::default();
+        store.tasks.insert("old".into(), job.clone());
+        let polls = std::cell::Cell::new(0);
+        let request = guarded_write(
+            &job,
+            poll_fn(|_| {
+                polls.set(polls.get() + 1);
+                Poll::<Result<()>>::Pending
+            }),
+        );
+        futures_util::pin_mut!(request);
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        // 即便之后唤醒旧写 future，第二次 poll 也不能推进它。
+        update(&job, "a", |i| i.status = "failed".into());
+        job.state.lock().unwrap().view.status = "blocked".into();
+        assert!(store.project_active("1"));
+        let view = cancel_job(&job);
+        assert!(!store.project_active("1"));
+        assert_eq!(view.status, "cancelled");
+        assert_eq!(view.items[0].status, "failed");
+        assert_eq!(view.items[1].status, "skipped");
+        assert!(matches!(
+            request.as_mut().poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        assert_eq!(polls.get(), 1);
     }
     #[test]
     fn reject_unknown_actions_and_keep_stage_order() {

@@ -3,7 +3,10 @@ use super::*;
 use serde_json::{json, Value};
 use std::net::IpAddr;
 
+const PROJECT_PATH: &str = "/kpi/project/project";
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+const MAX_MAVEN_LOG_RESPONSE: usize = 8 * 1024 * 1024;
+pub(crate) const MAVEN_LOG_RESPONSE_TOO_LARGE: &str = "SCM Maven 日志响应超过 8 MiB 限制";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +43,15 @@ pub struct DeployModule {
     release_log: String,
 }
 impl DeployModule {
+    /// Maven 固定日志没有独立页面；提供不含会话信息的 SCM 项目入口。
+    pub(crate) fn project_url(&self) -> Option<String> {
+        let mut url = validate_base(&self.base).ok()?.join(PROJECT_PATH).ok()?;
+        url.query_pairs_mut()
+            .append_pair("show_type", "2")
+            .append_pair("id", &self.project_id);
+        Some(url.to_string())
+    }
+
     /// 普通服务链接是模块对应阶段的日志列表，不是本次运行独有的日志。
     pub fn log_url(&self, stage: Stage) -> String {
         match stage {
@@ -137,10 +149,7 @@ pub async fn discover(runtime: &Runtime, project_id: &str) -> Result<Vec<DeployM
     let s = session(runtime).await?;
     check_local_policy(&s.base, project_id)?;
     let html = s
-        .get(
-            "/kpi/project/project",
-            &[("show_type", "2"), ("id", project_id)],
-        )
+        .get(PROJECT_PATH, &[("show_type", "2"), ("id", project_id)])
         .await?;
     let repos = parse_repositories(&s.get("/kpi/gitmode/list", &[]).await?)?;
     parse(
@@ -296,26 +305,59 @@ fn parse(
     Ok(modules)
 }
 
+enum PostError {
+    ResponseTooLarge,
+    Other(String),
+}
+
+impl From<PostError> for String {
+    fn from(error: PostError) -> Self {
+        match error {
+            PostError::ResponseTooLarge => "SCM 单次响应超过限制".into(),
+            PostError::Other(message) => message,
+        }
+    }
+}
+
 async fn post(s: &Session, path: &str, param: Value) -> Result<Value> {
+    post_with_limit(s, path, &param, MAX_RESPONSE)
+        .await
+        .map_err(Into::into)
+}
+
+async fn post_with_limit(
+    s: &Session,
+    path: &str,
+    param: &Value,
+    limit: usize,
+) -> std::result::Result<Value, PostError> {
+    let url = s
+        .base
+        .join(path)
+        .map_err(|_| PostError::Other("SCM 请求地址无效".into()))?;
     let mut res = s
         .client
-        .post(s.base.join(path).map_err(|_| "SCM 请求地址无效")?)
+        .post(url)
         .form(&[("param", param.to_string())])
         .send()
         .await
-        .map_err(network_error)?;
+        .map_err(|err| PostError::Other(network_error(err)))?;
     if is_login_path(res.url()) || res.status().as_u16() == 401 {
-        return Err(SESSION_EXPIRED.into());
+        return Err(PostError::Other(SESSION_EXPIRED.into()));
     }
     let http = res.status();
     let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(network_error)? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
-            return Err("SCM 单次响应超过限制".into());
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|err| PostError::Other(network_error(err)))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(PostError::ResponseTooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
-    decode_response(http.as_u16(), &bytes)
+    decode_response(http.as_u16(), &bytes).map_err(PostError::Other)
 }
 fn decode_response(http: u16, bytes: &[u8]) -> Result<Value> {
     let data = serde_json::from_slice::<Value>(bytes).ok();
@@ -429,8 +471,27 @@ pub async fn poll(runtime: &Runtime, run: &Run, offset: u64) -> Result<LogChunk>
             json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}}),
         ),
     };
-    decode_chunk(post(&s, path, param).await?, offset)
+    let data =
+        read_log_response(run.stage, |limit| post_with_limit(&s, path, &param, limit)).await?;
+    decode_chunk(data, offset)
 }
+
+async fn read_log_response<F>(stage: Stage, mut request: impl FnMut(usize) -> F) -> Result<Value>
+where
+    F: std::future::Future<Output = std::result::Result<Value, PostError>>,
+{
+    match request(MAX_RESPONSE).await {
+        Err(PostError::ResponseTooLarge) if stage == Stage::Maven => {
+            // 仅固定 Maven 日志超限时，用同一偏移和请求参数扩大容量重读一次。
+            match request(MAX_MAVEN_LOG_RESPONSE).await {
+                Err(PostError::ResponseTooLarge) => Err(MAVEN_LOG_RESPONSE_TOO_LARGE.into()),
+                result => result.map_err(Into::into),
+            }
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
 fn decode_chunk(data: Value, offset: u64) -> Result<LogChunk> {
     let next_offset = number(&data["offset"])
         .filter(|n| *n >= offset)
@@ -528,6 +589,17 @@ mod tests {
         .remove(0)
     }
     #[test]
+    fn project_url_points_to_the_scm_project_without_session_data() {
+        let mut module = parsed(&fixture(), "service-api");
+        assert_eq!(
+            module.project_url().as_deref(),
+            Some("https://scm.invalid/kpi/project/project?show_type=2&id=1")
+        );
+        module.base = "https://tester:password@scm.invalid/".into();
+        assert!(module.project_url().is_none());
+    }
+
+    #[test]
     fn matches_only_explicit_test_actions() {
         let m = parsed(&fixture(), "service-api");
         assert!(m.can_compile && m.can_release && m.can_maven);
@@ -548,6 +620,78 @@ mod tests {
         .compile_log
         .is_empty());
     }
+    #[test]
+    fn log_response_size_retry_policy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let normal_limit = 2 * 1024 * 1024;
+            let maven_limit = 8 * 1024 * 1024;
+            let response = json!({"offset":5,"data":"x","last":0});
+            for (stage, responses, expected_limits, expected) in [
+                (
+                    Stage::Compile,
+                    vec![Err(PostError::ResponseTooLarge)],
+                    vec![normal_limit],
+                    Err("SCM 单次响应超过限制".into()),
+                ),
+                (
+                    Stage::Release,
+                    vec![Err(PostError::ResponseTooLarge)],
+                    vec![normal_limit],
+                    Err("SCM 单次响应超过限制".into()),
+                ),
+                (
+                    Stage::Maven,
+                    vec![Ok(response.clone())],
+                    vec![normal_limit],
+                    Ok(response.clone()),
+                ),
+                (
+                    Stage::Maven,
+                    vec![Err(PostError::ResponseTooLarge), Ok(response.clone())],
+                    vec![normal_limit, maven_limit],
+                    Ok(response),
+                ),
+                (
+                    Stage::Maven,
+                    vec![
+                        Err(PostError::ResponseTooLarge),
+                        Err(PostError::ResponseTooLarge),
+                    ],
+                    vec![normal_limit, maven_limit],
+                    Err(MAVEN_LOG_RESPONSE_TOO_LARGE.into()),
+                ),
+                (
+                    Stage::Maven,
+                    vec![Err(PostError::Other(SESSION_EXPIRED.into()))],
+                    vec![normal_limit],
+                    Err(SESSION_EXPIRED.into()),
+                ),
+                (
+                    Stage::Maven,
+                    vec![
+                        Err(PostError::ResponseTooLarge),
+                        Err(PostError::Other(SESSION_EXPIRED.into())),
+                    ],
+                    vec![normal_limit, maven_limit],
+                    Err(SESSION_EXPIRED.into()),
+                ),
+            ] {
+                let mut responses = responses.into_iter();
+                let mut limits = Vec::new();
+                let result = read_log_response(stage, |limit| {
+                    limits.push(limit);
+                    std::future::ready(responses.next().expect("日志请求次数超出预期"))
+                })
+                .await;
+                assert_eq!(limits, expected_limits, "{stage:?}");
+                assert_eq!(result, expected, "{stage:?}");
+            }
+        });
+    }
+
     #[test]
     fn log_outcome_requires_terminal_marker_and_explicit_result() {
         assert_eq!(

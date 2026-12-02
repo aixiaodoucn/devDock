@@ -109,6 +109,152 @@ it('从最近失败任务导出对应阶段；不启动或发送至 AI', async (
   expect(root.textContent).toContain('不会自动发送');
 });
 
+it('Maven 日志持续超限时可打开 SCM 项目页并保留人工核实入口', async () => {
+  const item = {
+    moduleName: 'one-api',
+    stage: 'maven',
+    action: 'maven',
+    status: 'unverified',
+    message:
+      'Maven deploy 已启动，SCM Maven 日志响应超过 8 MiB 限制，已停止自动读取，请到 SCM 核对结果。',
+    projectUrl: 'https://example.test/kpi/project/project?show_type=2&id=9081',
+  };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({ status: 'unverified', items: [item] });
+  await mount();
+  expect(root.textContent).toContain(item.message);
+  expect(root.textContent).toContain(item.projectUrl);
+  expect(root.textContent).toContain('人工确认已完成');
+  expect(root.textContent).not.toContain('打开日志');
+  click('打开 SCM 项目页');
+  await settle();
+  expect(invoke).toHaveBeenLastCalledWith('scm_deploy_open_log', {
+    taskId: 'id',
+    moduleName: 'one-api',
+    stage: 'maven',
+  });
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_execute', expect.anything());
+});
+
+it.each(['running', 'unverified', 'blocked'])(
+  '取消 %s 部署后重新打开可以选择服务',
+  async (status) => {
+    const modules = [
+      { moduleName: 'one', gitId: '1', canCompile: true },
+      { moduleName: 'two', gitId: '2', canCompile: true },
+    ];
+    const cancelled = { status: 'cancelled', items: [] };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce('id')
+      .mockResolvedValueOnce({ status, items: [] })
+      .mockResolvedValueOnce(cancelled)
+      .mockResolvedValueOnce('id')
+      .mockResolvedValueOnce(cancelled)
+      .mockResolvedValueOnce(modules)
+      .mockResolvedValueOnce({
+        planId: 'new-plan',
+        batches: [[{ ...modules[1], action: 'compile' }]],
+      })
+      .mockResolvedValueOnce('new-task')
+      .mockResolvedValueOnce({ status: 'running', items: [] });
+    await mount();
+    click('取消部署');
+    await settle();
+    expect(root.textContent).toContain('已发给 SCM 的操作可能仍在运行');
+    expect(invoke).not.toHaveBeenCalledWith('scm_deploy_cancel', expect.anything());
+    click('确认取消部署');
+    await settle();
+    expect(invoke).toHaveBeenCalledWith('scm_deploy_cancel', { taskId: 'id' });
+    expect(root.textContent).toContain('已取消');
+    expect(root.textContent).toContain('新建计划');
+    click('关闭');
+    app.unmount();
+    await mount();
+    expect(root.querySelector('.module-list')?.textContent).toContain('two');
+    expect(root.textContent).toContain('查看最近任务');
+    root.querySelectorAll<HTMLInputElement>('.module-list input')[1].click();
+    await settle();
+    click('下一步：核对部署计划');
+    await settle();
+    expect(invoke).toHaveBeenLastCalledWith('scm_deploy_prepare', {
+      projectId: '9081',
+      batches: [[{ moduleName: 'two', action: 'compile' }]],
+    });
+    expect(invoke).not.toHaveBeenCalledWith('scm_deploy_execute', expect.anything());
+    click('确认执行');
+    await settle();
+    expect(invoke).toHaveBeenCalledWith('scm_deploy_execute', { planId: 'new-plan' });
+  },
+);
+
+it('取消后忽略迟到的执行中状态', async () => {
+  let reply!: (value: unknown) => void;
+  const stale = new Promise((resolve) => {
+    reply = resolve;
+  });
+  const running = { status: 'running', items: [] };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce(running)
+    .mockReturnValueOnce(stale)
+    .mockResolvedValueOnce({ status: 'cancelled', items: [] });
+  await mount();
+  click('刷新状态');
+  click('取消部署');
+  await settle();
+  click('确认取消部署');
+  await settle();
+  reply(running);
+  await settle();
+  expect(root.textContent).toContain('已取消');
+  expect(root.textContent).not.toContain('执行中');
+});
+
+it.each([
+  ['重试', 'scm_deploy_retry', {}],
+  ['人工确认已完成', 'scm_deploy_confirm', { success: true }],
+])('对失败模块执行%s，只操作对应模块', async (button, command, extra) => {
+  const items = [
+    { moduleName: 'first', status: 'failed', stage: 'release', action: 'compile-release' },
+    { moduleName: 'next', status: 'pending', action: 'compile' },
+  ];
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({ status: 'blocked', items })
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce({ status: 'running', items: [] });
+  await mount();
+  expect(root.querySelectorAll('.job')[1].textContent).not.toContain(button);
+  click(button);
+  await settle();
+  expect(invoke).toHaveBeenCalledWith(command, { taskId: 'id', moduleName: 'first', ...extra });
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_execute', expect.anything());
+});
+
+it('Maven 结果待核实时不允许重试，确认失败后才显示重试', async () => {
+  const moduleName = 'one-api';
+  const item = { moduleName, stage: 'maven', action: 'maven', status: 'unverified' };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce({ status: 'unverified', items: [item] })
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce({ status: 'blocked', items: [{ ...item, status: 'failed' }] });
+  await mount();
+  const hasRetry = () =>
+    [...root.querySelectorAll('button')].some((button) => button.textContent?.trim() === '重试');
+  expect(hasRetry()).toBe(false);
+  click('确认失败');
+  await settle();
+  expect(invoke).toHaveBeenCalledWith('scm_deploy_confirm', {
+    taskId: 'id',
+    moduleName,
+    success: false,
+  });
+  expect(hasRetry()).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith('scm_deploy_retry', expect.anything());
+});
+
 it('默认按开发 Git ID 限定候选，保留测试目标并允许展开全部', async () => {
   const modules = ['a', 'b'].map((moduleName, i) => ({
     moduleName,

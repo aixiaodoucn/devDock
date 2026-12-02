@@ -51,11 +51,11 @@ Dev Dock 桌面端提供可选的本机 HTTP MCP 服务。它不调用模型、�
 
 站点主机名与项目 ID 同时匹配时，DevDock 禁止该项目自动部署，不影响其他站点的同编号项目。文件不存在表示没有本机禁用规则；文件存在但无效时，DevDock 会阻止新部署，避免忽略保护。更改规则不会撤销已经启动的远端操作。
 
-MCP 与弹框共用同一队列：
+MCP 与弹框共用同一队列。弹框里，失败模块会暂停后续批次；处理原因后可以重试该模块，也可以在 SCM 核实模块的全部计划操作已经完成后选择「人工确认已完成」。不想继续时可以取消部署：DevDock 停止本地队列并允许新建计划，不会撤回已发给 SCM 的操作，重跑前请核对 SCM 状态。
 
 1. `scm_deploy_prepare` 只读准备。例如 `{"projectId":"9081","batches":[[{"moduleName":"pos-job-center-api","action":"maven"}],[{"moduleName":"pos-job-center","action":"compile-release"},{"moduleName":"product-admin","action":"compile-release"}]]}`。可选动作：`compile`、`release`、`compile-release`、`maven`；仅支持页面明确提供的操作。最多 32 个模块，每批最多 4 个。
-2. `scm_deploy_execute` 接收 `planId`，开发版 `devDock-dev` 直接执行已预检的计划并返回 `taskId`，正式版仍需在主窗口确认。仅向受信任客户端开放开发版服务。同批模块并行，全部成功才开始下一批；失败不自动重试。Maven 固定日志不能唯一标识一次发布，在弹框中人工核实后再继续。
-3. `scm_deploy_status` 接收 `taskId`，查看各模块的阶段、状态和日志列表地址（如有）。
+2. `scm_deploy_execute` 接收 `planId`，开发版 `devDock-dev` 直接执行已预检的计划并返回 `taskId`，正式版仍需在主窗口确认。仅向受信任客户端开放开发版服务。同批模块并行，全部成功或人工确认已完成后才开始下一批；失败不自动重试。Maven 固定日志不能唯一标识一次发布，在弹框中人工核实后再继续。
+3. `scm_deploy_status` 接收 `taskId`，查看各模块的阶段、状态和日志列表地址（如有）。`blocked` 表示等待处理失败模块，`cancelled` 表示本地队列已取消。Maven 单次日志响应超过 2 MiB 时，DevDock 用 8 MiB 上限从同一偏移补读一次；若仍超限，停止自动读取，标记为待人工核实并提供 SCM 项目页地址（`projectUrl`），不会重新触发发布。
 4. `scm_export_task_log` 例：`{"taskId":"<任务 ID>","moduleName":"pos-job-center","stage":"release"}`。阶段为 `compile`、`release` 或 `maven`。返回本机私有临时文件的 `filePath`，不返回 Cookie 或日志正文。普通任务可按本次运行标识补读；Maven 仅导出运行时采集的快照。每阶段保留最近约 128 KiB，内置脱敏不能替代人工审阅。可在失败行复制地址或导出分析提示，再按需交给本机 AI 客户端。
 
 ## 本机凭据与升级

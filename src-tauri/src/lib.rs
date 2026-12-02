@@ -489,6 +489,15 @@ fn scm_deploy_status(
     scm_deploy::status(&app, task_id)
 }
 #[tauri::command]
+fn scm_deploy_cancel(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+) -> Result<scm_deploy::Status> {
+    ensure_backend_window(&window)?;
+    scm_deploy::cancel(&app, &task_id)
+}
+#[tauri::command]
 fn scm_deploy_latest(
     app: AppHandle,
     window: tauri::WebviewWindow,
@@ -507,6 +516,16 @@ fn scm_deploy_confirm(
 ) -> Result<()> {
     ensure_backend_window(&window)?;
     scm_deploy::confirm(&app, &task_id, &module_name, success)
+}
+#[tauri::command]
+fn scm_deploy_retry(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    task_id: String,
+    module_name: String,
+) -> Result<()> {
+    ensure_backend_window(&window)?;
+    scm_deploy::retry(&app, &task_id, &module_name)
 }
 #[tauri::command]
 async fn scm_export_task_log(
@@ -1242,7 +1261,9 @@ pub fn run() {
             scm_deploy_prepare,
             scm_deploy_execute,
             scm_deploy_status,
+            scm_deploy_cancel,
             scm_deploy_confirm,
+            scm_deploy_retry,
             scm_deploy_latest,
             scm_deploy_open_log,
             scm_export_task_log,
