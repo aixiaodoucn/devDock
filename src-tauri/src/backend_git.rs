@@ -68,6 +68,8 @@ pub struct PlanRepository {
     #[serde(default)]
     pub development_remote_sha: String,
     #[serde(default)]
+    pub development_remote_only: bool,
+    #[serde(default)]
     pub sync_development_branch: bool,
     pub target_branch: String,
     pub target_sha: String,
@@ -75,6 +77,8 @@ pub struct PlanRepository {
     pub remote_sha: String,
     #[serde(default)]
     pub sync_test_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_worktree_path: Option<String>,
     // 仅比较配置身份；不向前端或日志传递可能包含凭据的真实 URL。
     #[serde(skip)]
     remote_identity: u64,
@@ -587,6 +591,31 @@ fn repository_remote_url(repo: &Repository) -> Option<String> {
     (!url.trim().is_empty()).then_some(url)
 }
 
+fn checked_out_worktree(
+    path: &Path,
+    target: &str,
+    task: Option<&tasks::Task>,
+) -> Result<Option<String>> {
+    let list = run(path, &["worktree", "list", "--porcelain", "-z"], task)?;
+    let expected = format!("branch refs/heads/{target}");
+    let mut found = None;
+    for record in list.split("\0\0") {
+        if !record.split('\0').any(|line| line == expected) {
+            continue;
+        }
+        let candidate = record
+            .split('\0')
+            .find_map(|line| line.strip_prefix("worktree "))
+            .ok_or("无法确认测试分支工作树路径")?;
+        let candidate = canonical(Path::new(candidate))
+            .map_err(|_| "测试分支所在工作树不可用，请检查 Git worktree 列表")?;
+        if found.replace(candidate).is_some() {
+            return Err("测试分支被多个工作树检出，无法安全复用".into());
+        }
+    }
+    Ok(found)
+}
+
 fn occupied(path: &Path, target: &str, allow_current: bool) -> Result<()> {
     let list = run(path, &["worktree", "list", "--porcelain"], None)?;
     let expected = format!("branch refs/heads/{target}");
@@ -713,7 +742,10 @@ fn snapshot_with_task(
     }
     let path = Path::new(&repo.path);
     let status = status(repo)?;
-    if status.dirty || status.merging || status.rebasing {
+    // 合并只会操作目标工作树；当前目录不是配置开发分支时保持原样。
+    if (operation != "merge" || status.current_branch == repo.development_branch)
+        && (status.dirty || status.merging || status.rebasing)
+    {
         return Err("仓库有未提交修改或正在 merge/rebase".into());
     }
     if operation == "pull-current" {
@@ -752,12 +784,14 @@ fn snapshot_with_task(
             current_branch: status.current_branch,
             source_sha,
             development_remote_sha: String::new(),
+            development_remote_only: false,
             sync_development_branch: false,
             target_branch: repo.development_branch.clone(),
             target_sha: remote_sha.clone(),
             create_tracking: false,
             remote_sha,
             sync_test_branch: false,
+            existing_worktree_path: None,
             remote_identity: remote_identity(repo),
         });
     }
@@ -767,12 +801,23 @@ fn snapshot_with_task(
         _ => repo.test_branch.as_str(),
     };
     valid_branch(path, target)?;
-    if operation == "merge"
-        && (status.current_branch != repo.development_branch
-            || repo.development_branch == repo.test_branch)
-    {
-        return Err("当前来源分支与开发分支不匹配，或来源与目标相同".into());
-    }
+    let development_remote_sha = if operation == "merge" {
+        sha(path, &remote_ref(repo, &repo.development_branch)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (source_sha, development_remote_only) = if operation == "merge" {
+        if repo.development_branch == repo.test_branch {
+            return Err("合并来源与目标分支不能相同".into());
+        }
+        match sha(path, &format!("refs/heads/{}", repo.development_branch)) {
+            Ok(source) => (source, false),
+            Err(_) if !development_remote_sha.is_empty() => (development_remote_sha.clone(), true),
+            Err(_) => return Err("本地和远端均没有配置的开发分支".into()),
+        }
+    } else {
+        (status.head, false)
+    };
     let local = sha(path, &format!("refs/heads/{target}"));
     let remote_sha = sha(path, &remote_ref(repo, target)).unwrap_or_default();
     let (target_sha, create_tracking) = match local {
@@ -780,7 +825,12 @@ fn snapshot_with_task(
         Err(_) if !remote_sha.is_empty() => (remote_sha.clone(), true),
         Err(_) => return Err("目标分支不存在，且没有明确的远端分支".into()),
     };
-    occupied(path, target, operation != "merge")?;
+    let existing_worktree_path = if operation == "merge" {
+        checked_out_worktree(path, target, task)?
+    } else {
+        occupied(path, target, true)?;
+        None
+    };
     // 预检不移动本地分支：领先提交保留，落后允许执行时快进，仅分叉拒绝。
     let mut sync_test_branch = false;
     if operation == "merge"
@@ -801,21 +851,16 @@ fn snapshot_with_task(
         .map_err(|_| "本地测试分支与远端已分叉，请先处理分支后重新准备".to_string())?;
         sync_test_branch = true;
     }
-    let development_remote_sha = if operation == "merge" {
-        sha(path, &remote_ref(repo, &repo.development_branch)).unwrap_or_default()
-    } else {
-        String::new()
-    };
     let mut sync_development_branch = false;
     if !development_remote_sha.is_empty()
-        && development_remote_sha != status.head
+        && development_remote_sha != source_sha
         && run(
             path,
             &[
                 "merge-base",
                 "--is-ancestor",
                 &development_remote_sha,
-                &status.head,
+                &source_sha,
             ],
             task,
         )
@@ -826,7 +871,7 @@ fn snapshot_with_task(
             &[
                 "merge-base",
                 "--is-ancestor",
-                &status.head,
+                &source_sha,
                 &development_remote_sha,
             ],
             task,
@@ -835,21 +880,28 @@ fn snapshot_with_task(
         sync_development_branch = true;
     }
     let common = run(path, &["rev-parse", "--git-common-dir"], None)?;
-    Ok(PlanRepository {
+    let saved = PlanRepository {
         repository: repo.clone(),
         root: status.root,
         common_dir: canonical(&path.join(common))?,
         current_branch: status.current_branch,
-        source_sha: status.head,
+        source_sha,
         development_remote_sha,
+        development_remote_only,
         sync_development_branch,
         target_branch: target.to_owned(),
         target_sha,
         create_tracking,
         remote_sha,
         sync_test_branch,
+        existing_worktree_path,
         remote_identity: remote_identity(repo),
-    })
+    };
+    if let Some(existing) = &saved.existing_worktree_path {
+        validate_existing_merge_worktree(&saved, Path::new(existing), task)
+            .map_err(|error| format!("测试分支工作树 {existing}：{error}"))?;
+    }
+    Ok(saved)
 }
 // upstream 可以异名，但必须位于用户选定的远端。只有未配置 upstream 时才回退到同名分支。
 fn pull_target(repo: &Repository, current: &str) -> Result<String> {
@@ -935,8 +987,10 @@ fn pull_snapshot(
         remote_sha,
         remote_identity: identity,
         development_remote_sha: String::new(),
+        development_remote_only: false,
         sync_development_branch: false,
         sync_test_branch: false,
+        existing_worktree_path: None,
     })
 }
 
@@ -1016,8 +1070,10 @@ fn revalidate_with_task(
         || now.create_tracking != saved.create_tracking
         || (!sync_switch && now.remote_sha != saved.remote_sha)
         || now.development_remote_sha != saved.development_remote_sha
+        || now.development_remote_only != saved.development_remote_only
         || now.sync_development_branch != saved.sync_development_branch
         || now.sync_test_branch != saved.sync_test_branch
+        || now.existing_worktree_path != saved.existing_worktree_path
         || now.remote_identity != saved.remote_identity
     {
         return Err("仓库已变化，请重新准备操作".into());
@@ -1169,6 +1225,15 @@ fn prepare_plan(
     let prepared_repositories = receiver
         .recv()
         .map_err(|_| "Git 准备任务异常".to_string())??;
+    let operations = tasks::data_dir(app)?.join("backend-worktrees");
+    for existing in prepared_repositories
+        .iter()
+        .filter_map(|saved| saved.existing_worktree_path.as_deref())
+    {
+        if !outside_operation_directory(&operations, Path::new(existing)) {
+            return Err("测试分支被 DevDock 的临时工作树占用，请先完成原操作".into());
+        }
+    }
     let plan = Plan {
         plan_id: uuid::Uuid::new_v4().to_string(),
         project_id,
@@ -1216,12 +1281,72 @@ fn prepare_plan(
 }
 
 fn persist_entry(app: &AppHandle, entry: &Entry) -> Result<()> {
-    let path = tasks::data_dir(app)?
-        .join("backend-worktrees")
-        .join(&entry.plan.plan_id)
-        .join("operation.json");
+    persist_entry_at(
+        &tasks::data_dir(app)?.join("backend-worktrees"),
+        entry,
+        |message| {
+            let _ = app.emit("backend-git-notice", message);
+        },
+    )
+}
+
+fn persist_entry_at(base: &Path, entry: &Entry, notice: impl FnOnce(&str)) -> Result<()> {
+    let directory = base.join(&entry.plan.plan_id);
+    let journal = directory.join("operation.json");
     let text = journal_json(entry)?;
-    crate::config::atomic_write(&path, &text).map_err(|_| "无法保存 Git 操作记录".into())
+    crate::config::atomic_write(&journal, &text)
+        .map_err(|_| "无法保存 Git 操作记录".to_string())?;
+    if let Err(error) = cleanup_completed_merge_record(base, entry, &directory, &journal) {
+        notice(&error);
+    }
+    Ok(())
+}
+
+fn cleanup_completed_merge_record(
+    base: &Path,
+    entry: &Entry,
+    directory: &Path,
+    journal: &Path,
+) -> Result<()> {
+    if entry.plan.operation != "merge"
+        || entry.state.status != "success"
+        || entry.state.task_id.is_empty()
+        || !entry
+            .state
+            .repositories
+            .iter()
+            .any(|repo| repo.status == "success")
+        || !entry.state.repositories.iter().all(|repo| {
+            repo.worktree_path.is_empty() && matches!(repo.status.as_str(), "success" | "aborted")
+        })
+    {
+        return Ok(());
+    }
+    if let Some(continuation) = &entry.continuation {
+        // 来源记录仍在时，保留交接记录，避免重启后将已执行的仓库误判为待执行。
+        match fs::symlink_metadata(base.join(&continuation.source_plan_id).join("operation.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Ok(()),
+        }
+    }
+    let cleanup_error = || "合并已完成，但无法清理临时操作目录；请检查应用数据目录".to_string();
+    if !operation_directory_is_safe(base, directory)
+        || !fs::symlink_metadata(journal).map_err(|_| cleanup_error())?.is_file()
+    {
+        return Err(cleanup_error());
+    }
+    // 仓库路径已由 Git 正常移除；外层目录只可删除本次日志和空目录，绝不递归删除。
+    for item in fs::read_dir(directory).map_err(|_| cleanup_error())? {
+        if item.map_err(|_| cleanup_error())?.file_name() != "operation.json" {
+            return Ok(());
+        }
+    }
+    fs::remove_file(journal).map_err(|_| cleanup_error())?;
+    match fs::remove_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(cleanup_error()),
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1281,8 +1406,13 @@ fn read_operation_record(path: &Path) -> Result<Entry> {
         return Err("Git 操作记录身份无效".into());
     }
     for (index, result) in entry.state.repositories.iter().enumerate() {
-        let expected = path.parent().unwrap().join(index.to_string());
-        if result.repo_id != entry.plan.repositories[index].repository.id
+        let saved = &entry.plan.repositories[index];
+        let expected = saved.existing_worktree_path.as_deref().map_or_else(
+            || path.parent().unwrap().join(index.to_string()),
+            PathBuf::from,
+        );
+        if (saved.existing_worktree_path.is_some() && entry.plan.operation != "merge")
+            || result.repo_id != saved.repository.id
             || (!result.worktree_path.is_empty() && Path::new(&result.worktree_path) != expected)
         {
             return Err("Git 操作工作区记录无效".into());
@@ -1311,12 +1441,18 @@ fn restore_entry(path: &Path) -> Result<Entry> {
         result.pom_blocks_resolution = None;
         let worktree = Path::new(&result.worktree_path);
         let operation = path.parent().unwrap();
+        let saved = &entry.plan.repositories[index];
         if entry.plan.operation != "merge"
-            || !operation_worktree_is_safe(operation.parent().unwrap(), operation, index, worktree)
+            || !retained_worktree_is_safe(
+                operation.parent().unwrap(),
+                operation,
+                index,
+                worktree,
+                saved,
+            )
         {
             continue;
         }
-        let saved = &entry.plan.repositories[index];
         // 旧记录和手工处理的冲突可能没有可选边快照，仍从当前工作树恢复预览。
         result.pom_conflict_files =
             read_pom_conflict_files(saved, worktree, None).unwrap_or_default();
@@ -2704,7 +2840,7 @@ fn perform(
 ) -> Result<()> {
     perform_with_options(saved, operation, push, false, worktree, task, on_worktree)
 }
-// source_sha 始终保留预检本地 HEAD；合并与恢复使用确认同步后的来源。
+// source_sha 固定预检时的开发提交；有本地分支时优先保留本地基线。
 fn merge_source(saved: &PlanRepository) -> &str {
     if saved.sync_development_branch {
         &saved.development_remote_sha
@@ -2729,16 +2865,7 @@ fn validate_merge_state(
     task: Option<&tasks::Task>,
 ) -> Result<()> {
     validate_merge_refs(saved, worktree, source, target, task)?;
-    if !run(worktree, &["status", "--porcelain=v1"], task)?.is_empty() {
-        return Err("测试工作区存在改动，已保留现场".into());
-    }
-    for name in ["MERGE_HEAD", "rebase-merge", "rebase-apply"] {
-        let marker = run(worktree, &["rev-parse", "--git-path", name], task)?;
-        if worktree.join(marker).exists() {
-            return Err("测试工作区正在 merge/rebase，已保留现场".into());
-        }
-    }
-    Ok(())
+    validate_idle_worktree(saved, worktree, task, false)
 }
 
 fn validate_merge_refs(
@@ -2753,19 +2880,26 @@ fn validate_merge_refs(
     validate_worktree(saved, worktree, task)?;
     let current = status(repo)?;
     let common = run(path, &["rev-parse", "--git-common-dir"], task)?;
+    let current_is_development = saved.current_branch == repo.development_branch;
+    let expected_local_source = if saved.development_remote_only {
+        None
+    } else if current_is_development {
+        Some(source)
+    } else {
+        Some(saved.source_sha.as_str())
+    };
+    let local_source = sha(path, &format!("refs/heads/{}", repo.development_branch)).ok();
     if current.root != saved.root
         || canonical(&path.join(common))? != saved.common_dir
         || current.current_branch != saved.current_branch
-        || current.head != source
-        || current.dirty
-        || current.merging
-        || current.rebasing
+        || (current_is_development
+            && (current.head != source || current.dirty || current.merging || current.rebasing))
         || remote_identity(repo) != saved.remote_identity
         || sha(path, &remote_ref(repo, &saved.target_branch)).unwrap_or_default()
             != saved.remote_sha
         || sha(path, &remote_ref(repo, &repo.development_branch)).unwrap_or_default()
             != saved.development_remote_sha
-        || sha(path, &format!("refs/heads/{}", repo.development_branch))? != source
+        || local_source.as_deref() != expected_local_source
         || sha(worktree, "HEAD")? != target
     {
         return Err("仓库或远端在同步时已变化，请重新准备操作；工作区已保留".into());
@@ -2898,16 +3032,26 @@ fn perform_with_options(
         }
         return Ok(());
     }
-    if worktree.exists() {
-        return Err("操作 worktree 路径已存在，拒绝复用".into());
-    }
-    let worktree_text = worktree.to_str().ok_or("worktree 路径编码无效")?;
-    on_worktree()?;
-    run(
-        path,
-        &["worktree", "add", "--", worktree_text, &saved.target_branch],
-        task,
-    )?;
+    let worktree = if let Some(existing) = &saved.existing_worktree_path {
+        let existing = Path::new(existing);
+        validate_existing_merge_worktree(saved, existing, task)?;
+        on_worktree()?;
+        existing
+    } else {
+        match fs::symlink_metadata(worktree) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("无法确认操作 worktree 路径，拒绝创建".into()),
+            Ok(_) => return Err("操作 worktree 路径已存在，拒绝复用".into()),
+        }
+        let worktree_text = worktree.to_str().ok_or("worktree 路径编码无效")?;
+        on_worktree()?;
+        run(
+            path,
+            &["worktree", "add", "--", worktree_text, &saved.target_branch],
+            task,
+        )?;
+        worktree
+    };
     if sha(worktree, "HEAD")? != saved.target_sha {
         return Err("目标分支在创建工作区时已变化，已保留现场".into());
     }
@@ -2918,8 +3062,8 @@ fn perform_with_options(
         fetch_remote(worktree, repo, task)?;
     }
     validate_merge_state(saved, worktree, &saved.source_sha, &saved.target_sha, task)?;
-    if saved.sync_development_branch {
-        // 不自动暂存或重写开发历史；失败保留已经完成的快进与 hooks 现场。
+    if saved.sync_development_branch && saved.current_branch == repo.development_branch {
+        // 仅当开发分支就是当前分支才原地快进，否则直接合并已确认的远端提交。
         run(
             path,
             &[
@@ -2949,6 +3093,7 @@ fn perform_with_options(
                 "--ff-only",
                 "--no-edit",
                 "--no-autostash",
+                "--no-overwrite-ignore",
                 "--",
                 &saved.remote_sha,
             ],
@@ -2971,6 +3116,7 @@ fn perform_with_options(
             "merge",
             "--no-edit",
             "--no-autostash",
+            "--no-overwrite-ignore",
             "--",
             merge_source(saved),
         ],
@@ -3023,12 +3169,78 @@ fn finish_merged_worktree(
             task,
         )?;
     }
-    if !run(worktree, &["status", "--porcelain=v1"], task)?.is_empty() {
-        return Err("合并工作区仍有修改，已保留".into());
+    validate_worktree_cleanup(saved, worktree, task)?;
+    if saved.existing_worktree_path.is_some() {
+        return Ok(());
     }
-    run(path, &["worktree", "remove", "--", worktree_text], task)?;
+    run(path, &["worktree", "remove", "--", worktree_text], task).map_err(|error| {
+        format!("合并已完成，但 Git 未确认移除工作区；请检查保留的工作区路径。{error}")
+    })?;
     Ok(())
 }
+
+fn validate_existing_merge_worktree(
+    saved: &PlanRepository,
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+) -> Result<()> {
+    validate_idle_worktree(saved, worktree, task, false)?;
+    if sha(worktree, "HEAD")? != saved.target_sha {
+        return Err("测试分支工作树的 HEAD 已变化，请重新准备".into());
+    }
+    Ok(())
+}
+
+fn validate_worktree_cleanup(
+    saved: &PlanRepository,
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+) -> Result<()> {
+    validate_idle_worktree(saved, worktree, task, saved.existing_worktree_path.is_none())
+}
+
+fn validate_idle_worktree(
+    saved: &PlanRepository,
+    worktree: &Path,
+    task: Option<&tasks::Task>,
+    check_ignored: bool,
+) -> Result<()> {
+    if !fs::symlink_metadata(worktree).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("工作区路径不匹配，拒绝清理".into());
+    }
+    validate_worktree(saved, worktree, task)?;
+    let git_dir = run(worktree, &["rev-parse", "--absolute-git-dir"], task)?;
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    // 用户的工作树不会删除，因此可以保留 IDE 等被忽略的文件。
+    if check_ignored {
+        args.push("--ignored=matching");
+    }
+    if !run(worktree, &args, task)?.is_empty() {
+        return Err("工作区仍有改动、未跟踪或被忽略的文件，已保留".into());
+    }
+    for name in [
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+        "BISECT_START",
+    ] {
+        match fs::symlink_metadata(Path::new(&git_dir).join(name)) {
+            Ok(_) => return Err("工作区仍有未结束的 Git 操作，已保留".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("无法确认工作区的 Git 操作状态，已保留".into()),
+        }
+    }
+    Ok(())
+}
+
 fn start_continuation(
     entry: &mut Entry,
     task_id: &str,
@@ -3156,7 +3368,8 @@ fn run_plan_repositories(
             }
         }
         let saved = &plan.repositories[index];
-        let worktree = base.join(index.to_string());
+        let temporary = base.join(index.to_string());
+        let worktree = saved.existing_worktree_path.as_deref().map_or(temporary.as_path(), Path::new);
         update(&task.app, &plan.plan_id, |s| {
             s.repositories[index].status = "running".into()
         });
@@ -3166,9 +3379,17 @@ fn run_plan_repositories(
             &plan.operation,
             plan.push,
             plan.keep_test_pom,
-            &worktree,
+            &temporary,
             Some(task),
             || {
+                if !base.parent().is_some_and(|operations| {
+                    operation_directory_is_safe(operations, base)
+                        && (saved.existing_worktree_path.is_none()
+                            || outside_operation_directory(operations, worktree))
+                })
+                {
+                    return Err("无法确认本次临时操作目录，拒绝创建工作区".into());
+                }
                 update(&task.app, &plan.plan_id, |s| {
                     s.repositories[index].worktree_path = worktree.to_string_lossy().into()
                 });
@@ -3188,20 +3409,20 @@ fn run_plan_repositories(
                 if !cancelled
                     && plan.operation == "merge"
                     && base.parent().is_some_and(|operations| {
-                        operation_worktree_is_safe(operations, base, index, &worktree)
+                        retained_worktree_is_safe(operations, base, index, worktree, saved)
                     })
                 {
                     resolution = validate_merge_refs(
                         saved,
-                        &worktree,
+                        worktree,
                         merge_source(saved),
                         merge_target(saved),
                         Some(task),
                     )
-                    .and_then(|_| inspect_pom_blocks(saved, &worktree, Some(task)))
+                    .and_then(|_| inspect_pom_blocks(saved, worktree, Some(task)))
                     .ok();
                     if resolution.is_none() {
-                        files = read_pom_conflict_files(saved, &worktree, Some(task))
+                        files = read_pom_conflict_files(saved, worktree, Some(task))
                             .unwrap_or_default();
                     }
                 }
@@ -3271,6 +3492,20 @@ enum WorktreeAction {
     ResolvePom(PomSide),
     ResolvePomBlocks(Vec<PomBlockChoice>),
 }
+fn operation_directory_is_safe(base: &Path, operation: &Path) -> bool {
+    (|| -> Option<bool> {
+        let id = operation.file_name()?.to_str()?;
+        uuid::Uuid::parse_str(id).ok()?;
+        Some(
+            operation == base.join(id)
+                && fs::symlink_metadata(base).ok()?.is_dir()
+                && fs::symlink_metadata(operation).ok()?.is_dir()
+                && operation.canonicalize().ok()? == base.canonicalize().ok()?.join(id),
+        )
+    })()
+    .unwrap_or(false)
+}
+
 fn operation_worktree_is_safe(
     base: &Path,
     operation: &Path,
@@ -3278,18 +3513,45 @@ fn operation_worktree_is_safe(
     worktree: &Path,
 ) -> bool {
     let index = index.to_string();
-    (|| -> Option<bool> {
-        let canonical_base = base.canonicalize().ok()?;
-        let canonical_operation = operation.canonicalize().ok()?;
-        let canonical_worktree = worktree.canonicalize().ok()?;
-        Some(
-            worktree == operation.join(&index)
-                && canonical_operation == canonical_base.join(operation.file_name()?)
-                && canonical_worktree == canonical_operation.join(&index),
-        )
-    })()
-    .unwrap_or(false)
+    operation_directory_is_safe(base, operation)
+        && worktree == operation.join(&index)
+        && fs::symlink_metadata(worktree).is_ok_and(|metadata| metadata.is_dir())
+        && operation.canonicalize().is_ok_and(|operation| {
+            worktree
+                .canonicalize()
+                .is_ok_and(|worktree| worktree == operation.join(index))
+        })
 }
+// 已经登记的临时工作树必须由原计划处理，不能当作用户工作树复用。
+fn outside_operation_directory(operations: &Path, worktree: &Path) -> bool {
+    if worktree.starts_with(operations) {
+        return false;
+    }
+    match operations.canonicalize() {
+        Ok(operations) => !worktree.starts_with(operations),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn retained_worktree_is_safe(
+    operations: &Path,
+    operation: &Path,
+    index: usize,
+    worktree: &Path,
+    saved: &PlanRepository,
+) -> bool {
+    match saved.existing_worktree_path.as_deref() {
+        Some(existing) => {
+            operation_directory_is_safe(operations, operation)
+                && worktree == Path::new(existing)
+                && outside_operation_directory(operations, worktree)
+                && fs::symlink_metadata(worktree).is_ok_and(|metadata| metadata.is_dir())
+                && validate_worktree(saved, worktree, None).is_ok()
+        }
+        None => operation_worktree_is_safe(operations, operation, index, worktree),
+    }
+}
+
 enum WorktreeIde {
     Idea,
     WebStorm,
@@ -3330,16 +3592,17 @@ fn open_worktree_in_ide(
     let runtime = app.state::<Runtime>();
     let entries = runtime.entries.lock().unwrap();
     let entry = entries.get(&plan_id).ok_or("计划不存在")?;
-    let worktree = retained_worktree_for_ide(&operations, &entry.state, &repo_id)?;
+    let worktree = retained_worktree_for_ide(&operations, entry, &repo_id)?;
     // 持有记录锁直到系统接收打开请求，避免完成或中止操作同时清理工作树。
     launch_worktree_ide(worktree, ide)
 }
 
 fn retained_worktree_for_ide<'a>(
     operations: &Path,
-    state: &'a OperationState,
+    entry: &'a Entry,
     repo_id: &str,
 ) -> Result<&'a Path> {
+    let state = &entry.state;
     if matches!(state.status.as_str(), "running" | "aborting") {
         return Err("请先等待任务结束".into());
     }
@@ -3354,7 +3617,10 @@ fn retained_worktree_for_ide<'a>(
     }
     let worktree = Path::new(&result.worktree_path);
     let operation = operations.join(&state.plan_id);
-    if !worktree.is_dir() || !operation_worktree_is_safe(operations, &operation, index, worktree) {
+    let saved = entry.plan.repositories.get(index).ok_or("仓库不在计划中")?;
+    if !worktree.is_dir()
+        || !retained_worktree_is_safe(operations, &operation, index, worktree, saved)
+    {
         return Err("无法确认本次工作区，拒绝打开".into());
     }
     Ok(worktree)
@@ -3536,14 +3802,14 @@ fn finish_worktree(
         value
     };
     let operation = operations.join(&plan_id);
-    if !operation_worktree_is_safe(&operations, &operation, index, &worktree) {
+    if !retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved) {
         update(app, &plan_id, |s| s.status = "paused".into());
         return Err("无法确认本次工作区，拒绝处理".into());
     }
     let id = plan_id.clone();
     let result = tasks::run_backend(app.clone(), project_id, move |task| {
         update(&task.app, &id, |s| s.task_id = task.id.clone());
-        let outcome = if !operation_worktree_is_safe(&operations, &operation, index, &worktree) {
+        let outcome = if !retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved) {
             Err("无法确认本次工作区，拒绝处理".into())
         } else {
             match &action {
@@ -3576,7 +3842,7 @@ fn finish_worktree(
         let manual_remaining = matches!(outcome, Ok(true));
         let mut recovered = None;
         let files = if (outcome.is_err() || manual_remaining)
-            && operation_worktree_is_safe(&operations, &operation, index, &worktree)
+            && retained_worktree_is_safe(&operations, &operation, index, &worktree, &saved)
         {
             if outcome.is_err() {
                 if let Some(expected) = &blocks_snapshot {
@@ -3830,11 +4096,14 @@ fn validate_worktree(
     task: Option<&tasks::Task>,
 ) -> Result<()> {
     // 验证分支、Git common-dir 和根身份，永不触及用户原仓库。
-    if root(worktree)? != canonical(worktree)?
-        || canonical(worktree)? == saved.root
-        || branch(worktree) != saved.target_branch
+    let canonical_path = canonical(worktree)?;
+    let wrong_path = match saved.existing_worktree_path.as_deref() {
+        Some(existing) => existing != canonical_path.as_str(),
+        None => canonical_path == saved.root,
+    };
+    if wrong_path || root(worktree)? != canonical_path || branch(worktree) != saved.target_branch
     {
-        return Err("工作区身份不匹配，拒绝 abort".into());
+        return Err("工作区身份不匹配，拒绝处理".into());
     }
     let common = run(worktree, &["rev-parse", "--git-common-dir"], task)?;
     if canonical(&worktree.join(common))? != saved.common_dir {
@@ -3848,14 +4117,40 @@ fn complete_worktree(
     task: Option<&tasks::Task>,
 ) -> Result<()> {
     validate_worktree(saved, worktree, task)?;
-    for name in ["MERGE_HEAD", "rebase-merge", "rebase-apply"] {
+    for name in ["rebase-merge", "rebase-apply"] {
         let marker = run(worktree, &["rev-parse", "--git-path", name], task)?;
         if worktree.join(marker).exists() {
-            return Err("请先手工解决冲突并提交，当前 merge/rebase 尚未结束".into());
+            return Err("请先在工作树中完成 rebase，工作区已保留".into());
         }
     }
-    if !run(worktree, &["status", "--porcelain=v1"], task)?.is_empty() {
-        return Err("工作区仍有未提交修改，已保留".into());
+    let merge_head = run(worktree, &["rev-parse", "--git-path", "MERGE_HEAD"], task)?;
+    if worktree.join(&merge_head).exists() {
+        // 核对完整的 MERGE_HEAD，避免提交其他来源或多来源的合并。
+        let source = fs::read_to_string(worktree.join(merge_head))
+            .map_err(|_| "无法读取本次合并来源，工作区已保留")?;
+        if source.trim_end() != merge_source(saved) || sha(worktree, "HEAD")? != merge_target(saved)
+        {
+            return Err("合并来源或目标已变化，工作区已保留".into());
+        }
+        if !run(worktree, &["ls-files", "--unmerged", "-z"], task)?.is_empty() {
+            return Err("请先解决并暂存所有冲突文件，工作区已保留".into());
+        }
+        let mut untracked = vec!["ls-files", "--others", "--directory", "-z"];
+        if saved.existing_worktree_path.is_some() {
+            untracked.push("--exclude-standard");
+        }
+        if !run(
+            worktree,
+            &["diff", "--name-only", "-z", "--ignore-submodules=none", "--"],
+            task,
+        )?
+        .is_empty()
+            || !run(worktree, &untracked, task)?
+            .is_empty()
+        {
+            return Err("工作区仍有未暂存修改或未跟踪文件，已保留".into());
+        }
+        run(worktree, &["commit", "--no-edit"], task)?;
     }
     let head = sha(worktree, "HEAD")?;
     for baseline in [&saved.source_sha, &saved.target_sha]
@@ -3872,6 +4167,10 @@ fn complete_worktree(
             &["merge-base", "--is-ancestor", baseline, &head],
             task,
         )?;
+    }
+    validate_worktree_cleanup(saved, worktree, task)?;
+    if saved.existing_worktree_path.is_some() {
+        return Ok(());
     }
     run(
         Path::new(&saved.root),
@@ -3907,6 +4206,10 @@ fn abort_worktree(
     }
     if !run(worktree, &["status", "--porcelain=v1"], task)?.is_empty() {
         return Err("工作区含额外修改，已保留".into());
+    }
+    if saved.existing_worktree_path.is_some() {
+        validate_worktree_cleanup(saved, worktree, task)?;
+        return Ok(());
     }
     run(
         Path::new(&saved.root),
@@ -5962,6 +6265,74 @@ mod tests {
         git(path, &["commit", "-m", "change"]);
     }
     #[test]
+    fn merge_reuses_existing_test_worktree_and_retains_its_files() {
+        let (dir, repo) = fixture();
+        change(dir.path(), "development\n");
+        let tmp = tempdir().unwrap();
+        let existing = tmp.path().join("existing worktree");
+        let temporary = tmp.path().join("application worktree");
+        git(dir.path(), &["worktree", "add", existing.to_str().unwrap(), "test"]);
+        fs::write(dir.path().join(".git/info/exclude"), "ide-file\n").unwrap();
+        fs::write(existing.join("ide-file"), "keep").unwrap();
+        let saved = snapshot(&repo, "merge").unwrap();
+        assert_eq!(saved.existing_worktree_path.as_deref(), Some(canonical(&existing).unwrap().as_str()));
+        fs::write(existing.join("file"), "dirty").unwrap();
+        assert!(revalidate(&saved, "merge").is_err());
+        git(&existing, &["restore", "file"]);
+        perform(&saved, "merge", false, &temporary, None, || Ok(())).unwrap();
+        assert_eq!(branch(&existing), "test");
+        assert_eq!(sha(&existing, "HEAD").unwrap(), saved.source_sha);
+        assert_eq!(fs::read_to_string(existing.join("ide-file")).unwrap(), "keep");
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn merge_reuses_existing_test_worktree_for_completion_and_abort() {
+        for abort in [false, true] {
+            let (dir, repo) = fixture();
+            let tmp = tempdir().unwrap();
+            let existing = tmp.path().join("existing");
+            git(dir.path(), &["worktree", "add", existing.to_str().unwrap(), "test"]);
+            change(&existing, "test edit\n");
+            change(dir.path(), "dev edit\n");
+            let saved = snapshot(&repo, "merge").unwrap();
+            let temporary = tmp.path().join("temporary");
+            assert!(perform(&saved, "merge", false, &temporary, None, || Ok(())).is_err());
+            assert!(!temporary.exists());
+
+            // 重启后仍能在原工作树打开和处理冲突，而不是回退到应用临时路径。
+            let base = tmp.path().join("backend-worktrees");
+            let mut entry = paused_batch();
+            entry.plan.repositories.truncate(1);
+            entry.plan.repositories[0] = saved.clone();
+            entry.state.repositories.truncate(1);
+            let result = &mut entry.state.repositories[0];
+            result.repo_id = repo.id.clone();
+            result.status = "error".into();
+            result.worktree_path = canonical(&existing).unwrap();
+            persist_entry_at(&base, &entry, |error| panic!("{error}")).unwrap();
+            let journal = base.join(&entry.plan.plan_id).join("operation.json");
+            let restored = restore_entry(&journal).unwrap();
+            assert_eq!(
+                retained_worktree_for_ide(&base, &restored, &repo.id).unwrap(),
+                existing.canonicalize().unwrap()
+            );
+
+            if abort {
+                abort_worktree(&saved, &existing, None).unwrap();
+                assert_eq!(sha(&existing, "HEAD").unwrap(), saved.target_sha);
+            } else {
+                fs::write(existing.join("file"), "resolved\n").unwrap();
+                git(&existing, &["add", "file"]);
+                complete_worktree(&saved, &existing, None).unwrap();
+                assert_eq!(sha(&existing, "HEAD^2").unwrap(), saved.source_sha);
+            }
+            assert_eq!(branch(&existing), "test");
+            assert!(git(&existing, &["status", "--porcelain"]).is_empty());
+        }
+    }
+
+    #[test]
     fn merge_uses_committed_source_and_removes_clean_worktree() {
         let (dir, repo) = fixture();
         change(dir.path(), "development\n");
@@ -5974,6 +6345,131 @@ mod tests {
         assert_eq!(git(dir.path(), &["branch", "--show-current"]), "dev");
         assert_eq!(git(dir.path(), &["rev-parse", "test"]), saved.source_sha);
     }
+    #[test]
+    fn merge_cleanup_preserves_changes_and_pending_git_operations() {
+        let (dir, repo) = fixture();
+        change(dir.path(), "development\n");
+        let saved = snapshot(&repo, "merge").unwrap();
+        let excludes = dir.path().join(".git/info/exclude");
+        fs::create_dir_all(excludes.parent().unwrap()).unwrap();
+        fs::write(excludes, "ignored\n").unwrap();
+        git(dir.path(), &["config", "status.showUntrackedFiles", "no"]);
+        let temporary = tempdir().unwrap();
+        let worktree = temporary.path().join("merge");
+        git(
+            dir.path(),
+            &["worktree", "add", worktree.to_str().unwrap(), "test"],
+        );
+        git(&worktree, &["merge", "--ff-only", &saved.source_sha]);
+
+        for file in ["file", "untracked", "ignored"] {
+            let path = worktree.join(file);
+            fs::write(&path, "dirty").unwrap();
+            let outcome = finish_merged_worktree(&saved, &worktree, false, None);
+            assert!(outcome.unwrap_err().contains("改动"), "{file}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "dirty");
+            if file == "file" {
+                git(&worktree, &["restore", "file"]);
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let marker = git(&worktree, &["rev-parse", "--git-path", "REVERT_HEAD"]);
+        let marker = worktree.join(marker);
+        fs::write(&marker, format!("{}\n", saved.source_sha)).unwrap();
+        assert!(finish_merged_worktree(&saved, &worktree, false, None)
+            .unwrap_err()
+            .contains("未结束"));
+        assert!(marker.is_file());
+        fs::remove_file(marker).unwrap();
+        finish_merged_worktree(&saved, &worktree, false, None).unwrap();
+        assert!(!worktree.exists());
+        assert_eq!(sha(dir.path(), "test").unwrap(), saved.source_sha);
+    }
+
+    #[test]
+    fn merge_cleanup_removes_completed_operation_directory() {
+        let (dir, repo) = fixture();
+        change(dir.path(), "development\n");
+        let temporary = tempdir().unwrap();
+        let base = temporary.path().join("backend-worktrees");
+        let mut entry = paused_batch();
+        entry.plan.repositories.truncate(1);
+        entry.plan.repositories[0] = snapshot(&repo, "merge").unwrap();
+        entry.state.repositories.truncate(1);
+        entry.state.repositories[0].repo_id = repo.id;
+        entry.state.status = "running".into();
+        let operation = base.join(&entry.plan.plan_id);
+        let worktree = operation.join("0");
+        entry.state.repositories[0].worktree_path = worktree.to_string_lossy().into();
+        persist_entry_at(&base, &entry, |error| panic!("{error}")).unwrap();
+
+        perform(
+            &entry.plan.repositories[0],
+            "merge",
+            false,
+            &worktree,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!git(dir.path(), &["worktree", "list", "--porcelain"]).contains("refs/heads/test"));
+        assert_eq!(
+            sha(dir.path(), "test").unwrap(),
+            entry.plan.repositories[0].source_sha
+        );
+        assert!(!worktree.exists());
+        entry.state.repositories[0].worktree_path.clear();
+        entry.state.repositories[0].status = "success".into();
+        entry.state.status = "success".into();
+        persist_entry_at(&base, &entry, |error| panic!("{error}")).unwrap();
+        assert!(
+            !operation.exists(),
+            "合并成功后不应留下仅含操作记录的目录"
+        );
+    }
+
+    #[test]
+    fn merge_cleanup_keeps_paused_records_and_nonempty_directories() {
+        let temporary = tempdir().unwrap();
+        let base = temporary.path().join("backend-worktrees");
+        let mut entry = paused_batch();
+        let operation = base.join(&entry.plan.plan_id);
+        let journal = operation.join("operation.json");
+        let persist = |entry| persist_entry_at(&base, entry, |error| panic!("{error}")).unwrap();
+        persist(&entry);
+        assert_eq!(restore_entry(&journal).unwrap().state.status, "paused");
+
+        entry.state.status = "success".into();
+        for repo in &mut entry.state.repositories {
+            repo.status = "success".into();
+        }
+        let leftover = operation.join("0").join(".idea");
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("workspace.xml"), "keep").unwrap();
+        persist(&entry);
+        assert_eq!(
+            fs::read_to_string(leftover.join("workspace.xml")).unwrap(),
+            "keep"
+        );
+        assert!(journal.is_file());
+
+        fs::remove_file(leftover.join("workspace.xml")).unwrap();
+        fs::remove_dir(&leftover).unwrap();
+        fs::remove_dir(leftover.parent().unwrap()).unwrap();
+        let source = paused_batch();
+        persist(&source);
+        entry.continuation = Some(Continuation {
+            source_plan_id: source.plan.plan_id.clone(),
+            started: true,
+        });
+        persist(&entry);
+        let mut restored = HashMap::new();
+        load_operations(&base, &mut restored, &entry.plan.project_id).unwrap();
+        assert!(continuation_source(&restored, &source.plan.plan_id).is_err());
+        assert!(journal.is_file());
+    }
+
     #[test]
     fn conflict_is_retained_and_abort_only_touches_operation_worktree() {
         let (dir, repo) = fixture();
@@ -6277,6 +6773,53 @@ mod tests {
     }
 
     #[test]
+    fn merge_uses_configured_development_without_switching_current_branch() {
+        let (dir, repo, _remote) = behind_development_fixture(false);
+        let local_dev = sha(dir.path(), "dev").unwrap();
+        let remote_dev = sha(dir.path(), "origin/dev").unwrap();
+        git(dir.path(), &["switch", "-c", "other"]);
+        change(dir.path(), "unrelated branch\n");
+        let other_head = sha(dir.path(), "HEAD").unwrap();
+        fs::write(dir.path().join("file"), "uncommitted work\n").unwrap();
+        let tmp = tempdir().unwrap();
+        let existing = tmp.path().join("existing");
+        git(dir.path(), &["worktree", "add", existing.to_str().unwrap(), "test"]);
+        let saved = snapshot(&repo, "merge").unwrap();
+        assert_eq!(saved.current_branch, "other");
+        assert_eq!(saved.source_sha, local_dev);
+        assert_eq!(merge_source(&saved), remote_dev);
+        perform(&saved, "merge", false, &tmp.path().join("temporary"), None, || Ok(())).unwrap();
+        assert_eq!(branch(dir.path()), "other");
+        assert_eq!(sha(dir.path(), "HEAD").unwrap(), other_head);
+        assert_eq!(sha(dir.path(), "dev").unwrap(), local_dev);
+        assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "uncommitted work\n");
+        git(&existing, &["merge-base", "--is-ancestor", &remote_dev, "HEAD"]);
+        assert!(run(&existing, &["merge-base", "--is-ancestor", &other_head, "HEAD"], None).is_err());
+    }
+
+    #[test]
+    fn merge_accepts_a_remote_only_development_branch_without_creating_it() {
+        let (dir, repo, _remote) = behind_development_fixture(false);
+        git(dir.path(), &["switch", "-c", "other"]);
+        git(dir.path(), &["branch", "-D", "dev"]);
+        let saved = snapshot(&repo, "merge").unwrap();
+        assert!(saved.development_remote_only);
+        let tmp = tempdir().unwrap();
+        perform(
+            &saved,
+            "merge",
+            false,
+            &tmp.path().join("temporary"),
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(sha(dir.path(), "refs/heads/dev").is_err());
+        assert_eq!(branch(dir.path()), "other");
+        assert_eq!(sha(dir.path(), "test^2").unwrap(), saved.development_remote_sha);
+    }
+
+    #[test]
     fn development_sync_old_journal_fields_default() {
         let (_dir, repo) = fixture();
         let mut json = serde_json::to_value(snapshot(&repo, "merge").unwrap()).unwrap();
@@ -6550,6 +7093,57 @@ mod tests {
     }
 
     #[test]
+    fn manual_completion_commits_staged_resolution() {
+        let (dir, repo) = fixture();
+        git(dir.path(), &["switch", "test"]);
+        change(dir.path(), "test edit\n");
+        git(dir.path(), &["switch", "dev"]);
+        change(dir.path(), "dev edit\n");
+        let saved = snapshot(&repo, "merge").unwrap();
+        let tmp = tempdir().unwrap();
+        let worktree = tmp.path().join("conflict");
+        assert!(perform(&saved, "merge", false, &worktree, None, || Ok(())).is_err());
+        fs::write(worktree.join("file"), "resolved\n").unwrap();
+        assert!(complete_worktree(&saved, &worktree, None)
+            .unwrap_err()
+            .contains("暂存"));
+        git(&worktree, &["add", "file"]);
+        fs::write(worktree.join("file"), "unstaged\n").unwrap();
+        assert!(complete_worktree(&saved, &worktree, None)
+            .unwrap_err()
+            .contains("未暂存"));
+        fs::write(worktree.join("file"), "resolved\n").unwrap();
+        fs::write(worktree.join("extra"), "keep").unwrap();
+        assert!(complete_worktree(&saved, &worktree, None)
+            .unwrap_err()
+            .contains("未暂存"));
+        fs::remove_file(worktree.join("extra")).unwrap();
+        fs::write(dir.path().join(".git/info/exclude"), "ignored\n").unwrap();
+        fs::write(worktree.join("ignored"), "keep").unwrap();
+        assert!(complete_worktree(&saved, &worktree, None)
+            .unwrap_err()
+            .contains("未跟踪"));
+        assert_eq!(fs::read_to_string(worktree.join("ignored")).unwrap(), "keep");
+        fs::remove_file(worktree.join("ignored")).unwrap();
+
+        let marker = git(&worktree, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+        let marker = worktree.join(marker);
+        let merge_head = fs::read(&marker).unwrap();
+        fs::write(&marker, format!("{}\n", saved.target_sha)).unwrap();
+        assert!(complete_worktree(&saved, &worktree, None)
+            .unwrap_err()
+            .contains("合并来源"));
+        assert_eq!(sha(&worktree, "HEAD").unwrap(), saved.target_sha);
+        fs::write(marker, merge_head).unwrap();
+
+        complete_worktree(&saved, &worktree, None).unwrap();
+        assert!(!worktree.exists());
+        assert_eq!(git(dir.path(), &["show", "test:file"]), "resolved");
+        assert_eq!(sha(dir.path(), "test^1").unwrap(), saved.target_sha);
+        assert_eq!(sha(dir.path(), "test^2").unwrap(), saved.source_sha);
+    }
+
+    #[test]
     fn manual_completion_requires_committed_clean_worktree() {
         let (dir, repo) = fixture();
         git(dir.path(), &["switch", "test"]);
@@ -6764,21 +7358,21 @@ mod tests {
         batch.state.repositories[1].worktree_path = worktree.to_string_lossy().into();
 
         assert_eq!(
-            retained_worktree_for_ide(tmp.path(), &batch.state, "failed").unwrap(),
+            retained_worktree_for_ide(tmp.path(), &batch, "failed").unwrap(),
             worktree
         );
         assert_eq!(
-            retained_worktree_for_ide(tmp.path(), &batch.state, "last").unwrap_err(),
+            retained_worktree_for_ide(tmp.path(), &batch, "last").unwrap_err(),
             "该仓库没有本次操作工作区"
         );
         assert_eq!(
-            retained_worktree_for_ide(tmp.path(), &batch.state, "unknown").unwrap_err(),
+            retained_worktree_for_ide(tmp.path(), &batch, "unknown").unwrap_err(),
             "仓库不在计划中"
         );
         for status in ["running", "aborting"] {
             batch.state.status = status.into();
             assert_eq!(
-                retained_worktree_for_ide(tmp.path(), &batch.state, "failed").unwrap_err(),
+                retained_worktree_for_ide(tmp.path(), &batch, "failed").unwrap_err(),
                 "请先等待任务结束"
             );
         }
@@ -6793,18 +7387,18 @@ mod tests {
         let other = operation.join("0");
         fs::create_dir_all(&other).unwrap();
         batch.state.repositories[1].worktree_path = other.to_string_lossy().into();
-        assert!(retained_worktree_for_ide(tmp.path(), &batch.state, "failed").is_err());
+        assert!(retained_worktree_for_ide(tmp.path(), &batch, "failed").is_err());
 
         batch.state.repositories[1].worktree_path = worktree.to_string_lossy().into();
-        assert!(retained_worktree_for_ide(tmp.path(), &batch.state, "failed").is_err());
+        assert!(retained_worktree_for_ide(tmp.path(), &batch, "failed").is_err());
         fs::write(&worktree, "not a directory").unwrap();
-        assert!(retained_worktree_for_ide(tmp.path(), &batch.state, "failed").is_err());
+        assert!(retained_worktree_for_ide(tmp.path(), &batch, "failed").is_err());
 
         #[cfg(unix)]
         {
             fs::remove_file(&worktree).unwrap();
             std::os::unix::fs::symlink(&other, &worktree).unwrap();
-            assert!(retained_worktree_for_ide(tmp.path(), &batch.state, "failed").is_err());
+            assert!(retained_worktree_for_ide(tmp.path(), &batch, "failed").is_err());
         }
     }
 

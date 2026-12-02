@@ -52,9 +52,11 @@ export interface BackendGitPlanRepository {
   targetSha: string;
   createTracking: boolean;
   syncTestBranch?: boolean;
+  existingWorktreePath?: string;
   remoteSha: string;
   // 可选以兼容旧的合并计划；新计划记录开发分支远端快照与快进需求。
   developmentRemoteSha?: string;
+  developmentRemoteOnly?: boolean;
   syncDevelopmentBranch?: boolean;
 }
 export interface BackendGitPlan {

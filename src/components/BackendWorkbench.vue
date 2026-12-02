@@ -20,7 +20,9 @@ import type {
 import ScmCreateProjectForm from './ScmCreateProjectForm.vue';
 import ScmProjectInput from './ScmProjectInput.vue';
 import ScmDeployDialog from './ScmDeployDialog.vue';
+import ScmDeployHistoryDialog from './ScmDeployHistoryDialog.vue';
 const deployProjectId = ref('');
+const showDeployHistory = ref(false);
 const props = defineProps<{
   project: Project;
   saving: boolean;
@@ -346,7 +348,11 @@ function disabledReason(operationType: BackendGitPlan['operation']): string {
   if (
     selectedRepositories.value.some((repo) => {
       const status = statusFor(repo.id);
-      return !status || !!status.error || status.dirty || status.merging || status.rebasing;
+      if (!status || status.error) return true;
+      // 只有原目录检出的开发分支可能被快进；目标工作树由后端单独检查。
+      if (operationType === 'merge' && status.currentBranch !== repo.developmentBranch.trim())
+        return false;
+      return status.dirty || status.merging || status.rebasing;
     })
   )
     return '所选仓库状态未就绪，请刷新并处理未提交更改、合并或变基。';
@@ -1123,6 +1129,11 @@ onBeforeUnmount(() => {
       :development-modules="developmentLoaded ? development : undefined"
       @close="deployProjectId = ''"
     />
+    <ScmDeployHistoryDialog
+      v-if="showDeployHistory"
+      :projects="projects"
+      @close="showDeployHistory = false"
+    />
     <p v-if="!desktop" class="hint">浏览器预览：可编辑映射，SCM 与 Git 操作需要桌面应用。</p>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <p v-if="waiting" role="status">
@@ -1170,6 +1181,14 @@ onBeforeUnmount(() => {
             @click="deployProjectId = sourceId(draft.scmTestProjectId)"
           >
             编译部署
+          </button>
+          <button
+            type="button"
+            class="button small tone-read"
+            :disabled="!desktop"
+            @click="showDeployHistory = true"
+          >
+            编译部署记录
           </button>
           <button
             v-if="desktop && connected"
@@ -1455,7 +1474,9 @@ onBeforeUnmount(() => {
           切换后只允许快进同步：执行时重新获取远端，以当时最新提交为准；本地领先时保留提交，分叉时停止，不创建合并提交。
           有未提交修改时拒绝操作；无远端的本地仓库仅切换，不进行远程同步。
         </p>
-        <p v-if="plan.operation === 'merge'">可逐处选择 pom.xml 冲突内容，其他冲突需手工处理。</p>
+        <p v-if="plan.operation === 'merge'">
+          从配置的开发分支合并，不切换当前分支。可逐处选择 pom.xml 冲突内容，其他冲突需手工处理。
+        </p>
         <ul>
           <li v-for="item in plan.repositories" :key="item.repository.id">
             <strong>{{ item.repository.name }}</strong>
@@ -1464,6 +1485,9 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="plan.operation === 'push-dev'" class="plan-branch">
               <span>本地开发分支：</span><code>{{ item.repository.developmentBranch }}</code>
+            </div>
+            <div v-if="plan.operation === 'merge'" class="plan-branch">
+              <span>合并来源：</span><code>{{ item.repository.developmentBranch }}</code>
             </div>
             <div class="plan-branch">
               <span>{{
@@ -1477,13 +1501,30 @@ onBeforeUnmount(() => {
                   : item.targetBranch
               }}</code>
             </div>
+            <template v-if="plan.operation === 'merge' && item.existingWorktreePath">
+              <div class="plan-branch">
+                <span>复用测试分支工作树：</span><code>{{ item.existingWorktreePath }}</code>
+              </div>
+              <p class="warning">确认计划即同意复用。合并成功或中止后均保留该工作树。</p>
+            </template>
             <p
               v-if="plan.operation === 'merge' && item.developmentRemoteSha !== undefined"
               data-development-sync
             >
-              <span v-if="item.syncDevelopmentBranch" class="warning">
-                开发分支落后于远端，确认执行后先快进同步开发分支，再合并到测试分支。
+              <span v-if="item.developmentRemoteOnly" class="warning">
+                本地没有开发分支，将使用远端开发分支提交，不创建本地分支。
+              </span>
+              <span
+                v-else-if="
+                  item.syncDevelopmentBranch && item.currentBranch === item.repository.developmentBranch
+                "
+                class="warning"
+              >
+                开发分支落后于远端，确认执行后先快进同步本地开发分支，再合并到测试分支。
                 后续合并失败或中止时，已完成的开发分支快进不会回滚。
+              </span>
+              <span v-else-if="item.syncDevelopmentBranch" class="warning">
+                开发分支落后于远端，本次直接合并预检确认的远端开发分支提交，不切换当前分支，也不更新本地开发分支。
               </span>
               <span v-else-if="!item.developmentRemoteSha">
                 远端未找到同名开发分支，本次使用本地已提交的开发代码。
@@ -1739,7 +1780,7 @@ onBeforeUnmount(() => {
                 v-model="cleanConfirmed[`${operation.planId}:${item.repoId}`]"
                 type="checkbox"
                 :disabled="locked"
-              />已手工提交并确认工作树干净</label
+              />已解决所有冲突并暂存，或已完成合并提交且工作树干净</label
             >
             <div class="toolbar">
               <button class="button small tone-read" @click="openPath(item.worktreePath)">
@@ -1774,7 +1815,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <small
-              >请在工作树中解决冲突并提交。确认干净后，点击「完成处理」继续原批次。手工提交需自行推送。</small
+              >在工作树中解决冲突并暂存后，可由应用完成合并提交；已手工提交时，请确认工作树干净。勾选确认后点击「完成处理」，原批次会继续处理后续仓库；当前仓库需自行推送。</small
             ></template
           >
         </div>

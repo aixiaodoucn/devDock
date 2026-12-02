@@ -3,6 +3,7 @@ use crate::scm::{
     self,
     deployment::{self, DeployModule, Stage},
 };
+use crate::{build_history::now_ms, scm_deploy_history as history};
 use futures_util::{future, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +23,7 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_MODULES: usize = 32;
 const MAX_PARALLEL: usize = 4;
 const MAX_LOG: usize = 128 * 1024;
+const MAVEN_LOG_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAN_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +90,45 @@ struct Job {
     state: Mutex<JobState>,
     confirmation: tokio::sync::Notify,
     cancelled: watch::Sender<bool>,
+    history: Option<JobHistory>,
+}
+struct JobHistory {
+    store: Arc<history::Store>,
+    task_id: String,
+    started_at: u64,
+}
+impl Job {
+    // 持有任务状态锁时保存，避免并行模块的旧快照覆盖新状态。
+    fn save_history(&self, state: &JobState) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let view = &state.view;
+        let record = history::Record {
+            task_id: history.task_id.clone(),
+            project_id: self.project.clone(),
+            started_at: history.started_at,
+            ended_at: (!active(&view.status)).then(now_ms),
+            status: view.status.clone(),
+            items: view
+                .items
+                .iter()
+                .map(|item| history::HistoryItem {
+                    module_name: item.module_name.clone(),
+                    action: item.action.clone(),
+                    stage: item.stage.clone(),
+                    status: item.status.clone(),
+                })
+                .collect(),
+        };
+        if let Err(error) = history.store.save(record) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SCM 部署历史保存失败（{}）：{error}",
+                history.task_id
+            );
+        }
+    }
 }
 struct JobState {
     view: Status,
@@ -191,7 +232,7 @@ pub fn describe_plan(app: &AppHandle, plan_id: &str) -> Result<Prepared> {
         .map(|(_, p)| p.clone())
         .ok_or_else(|| "计划已失效，请重新预检".into())
 }
-fn active(status: &str) -> bool {
+pub(super) fn active(status: &str) -> bool {
     status == "running" || paused(status)
 }
 fn paused(status: &str) -> bool {
@@ -241,9 +282,15 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
             start_failed: false,
         })
         .collect();
+    let id = Uuid::new_v4().to_string();
     let job = Arc::new(Job {
         project: p.project_id.clone(),
         created: Instant::now(),
+        history: Some(JobHistory {
+            store: app.state::<Arc<history::Store>>().inner().clone(),
+            task_id: id.clone(),
+            started_at: now_ms(),
+        }),
         state: Mutex::new(JobState {
             view: Status {
                 status: "running".into(),
@@ -260,7 +307,7 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
         confirmation: Default::default(),
         cancelled: watch::Sender::new(false),
     });
-    let id = Uuid::new_v4().to_string();
+    job.save_history(&job.state.lock().unwrap());
     db.tasks.insert(id.clone(), job.clone());
     drop(db);
     tauri::async_runtime::spawn(drive(app.clone(), job, p));
@@ -302,6 +349,7 @@ fn cancel_job(job: &Job) -> Status {
         s.pending_retry = None;
         s.view.status = "cancelled".into();
         job.cancelled.send_replace(true);
+        job.save_history(&s);
     }
     s.view.clone()
 }
@@ -334,7 +382,12 @@ fn update(job: &Job, name: &str, f: impl FnOnce(&mut Item)) {
         return;
     }
     if let Some(i) = s.view.items.iter_mut().find(|i| i.module_name == name) {
-        f(i)
+        let previous_status = i.status.clone();
+        f(i);
+        // 轮询只更新提示或日志链接时，无需写入历史。
+        if i.status != previous_status {
+            job.save_history(&s);
+        }
     }
 }
 fn truncate_log(log: &mut String, text: &str) {
@@ -373,7 +426,12 @@ where
     loop {
         match read().await {
             Ok(chunk) => return Ok(chunk),
-            Err(reason) if reason == deployment::MAVEN_LOG_RESPONSE_TOO_LARGE => {
+            Err(reason)
+                if matches!(
+                    reason.as_str(),
+                    deployment::MAVEN_LOG_RESPONSE_TOO_LARGE | deployment::INVALID_LOG_OFFSET
+                ) =>
+            {
                 return Err(reason)
             }
             Err(reason) => {
@@ -422,7 +480,16 @@ fn start_attempt(job: &Job, module: &DeployModule, label: &str, stage: &Stage) -
     if let Some(file) = s.exports.remove(&key) {
         keep_snapshot(&mut s, file);
     }
+    job.save_history(&s);
     Ok(())
+}
+fn maven_unverified(job: &Job, module: &DeployModule, reason: &str) {
+    // 无法关联日志时暂停后续批次，等待人工核对。
+    update(job, &module.module_name, |item| {
+        item.status = "unverified".into();
+        item.project_url = module.project_url();
+        item.message = format!("Maven deploy 已启动，{reason}，请到 SCM 核对结果。");
+    });
 }
 async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
     let rt = app.state::<scm::Runtime>();
@@ -458,15 +525,22 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                 stage_failure(stage, false, &e)
             })?;
         let key = (name.clone(), label.to_string());
+        let is_maven = stage == &Stage::Maven;
+        let mut offset = run.maven_offset.unwrap_or(0);
         job.state
             .lock()
             .unwrap()
             .runs
-            .insert(key.clone(), (run.clone(), 0, false));
+            .insert(key.clone(), (run.clone(), offset, false));
         update(&job, name, |i| i.log_url = run.log_url.clone());
-        let mut offset = 0;
+        if is_maven && run.maven_offset.is_none() {
+            maven_unverified(&job, &m.module, "无法取得提交前的日志偏移");
+            return Ok(());
+        }
+        let mut maven_result = deployment::MavenResult::default();
+        let mut deadline = tokio::time::Instant::now() + MAVEN_LOG_IDLE_TIMEOUT;
         loop {
-            let chunk = read_progress(
+            let read = read_progress(
                 || deployment::poll(&rt, &run, offset),
                 |reason, delay| {
                     update(&job, name, |i| {
@@ -476,24 +550,30 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                         )
                     });
                 },
-            )
-            .await;
+            );
+            let chunk = if is_maven {
+                tokio::time::timeout_at(deadline, read)
+                    .await
+                    .unwrap_or_else(|_| Err("120 秒内未读到新的发布日志".into()))
+            } else {
+                read.await
+            };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(reason) => {
-                    // 扩容补读也超限：暂停后续批次，等待人工核对，不重复提交 Maven 发布。
-                    update(&job, name, |i| {
-                        i.status = "unverified".into();
-                        i.project_url = m.module.project_url();
-                        i.message = format!(
-                            "Maven deploy 已启动，{reason}，已停止自动读取，请到 SCM 核对结果。"
-                        );
-                    });
+                    maven_unverified(&job, &m.module, &reason);
                     return Ok(());
                 }
             };
             update(&job, name, |i| i.message.clear());
-            if chunk.next_offset > offset || chunk.success.is_some() {
+            let advanced = chunk.next_offset > offset;
+            let success = if is_maven && advanced {
+                deadline = tokio::time::Instant::now() + MAVEN_LOG_IDLE_TIMEOUT;
+                maven_result.observe(&chunk.text, name, &m.module.project_id, &m.module.branch)
+            } else {
+                chunk.success
+            };
+            if advanced || success.is_some() {
                 let mut s = job.state.lock().unwrap();
                 truncate_log(
                     s.logs.entry((name.clone(), label.into())).or_default(),
@@ -502,22 +582,14 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
             }
             if let Some(saved) = job.state.lock().unwrap().runs.get_mut(&key) {
                 saved.1 = chunk.next_offset;
-                saved.2 = chunk.success.is_some();
+                saved.2 = success.is_some();
             }
             offset = chunk.next_offset;
-            if let Some(ok) = chunk.success {
-                // Maven 日志名固定，即使页面报告成功，也不能据此放行后续批次。
-                if label == "maven" {
-                    update(&job, name, |i| {
-                        i.status = "unverified".into();
-                        i.project_url = m.module.project_url();
-                        i.message = format!(
-                            "固定日志显示{}，请核对本次 Maven 发布结果",
-                            if ok { "成功" } else { "失败" }
-                        )
-                    });
-                    return Ok(());
-                }
+            if is_maven && maven_result.uncertain() {
+                maven_unverified(&job, &m.module, "日志出现其他发布，无法确认本轮结果");
+                return Ok(());
+            }
+            if let Some(ok) = success {
                 if !ok {
                     return Err(format!("SCM 报告{label}失败，请查看日志"));
                 }
@@ -638,7 +710,11 @@ async fn run_batches<T, F, Fut>(
                     .is_none()
                     .then(|| pause_status(&s.view.items))
                     .flatten();
-                s.view.status = waiting.unwrap_or("running").into();
+                let status = waiting.unwrap_or("running");
+                if s.view.status != status {
+                    s.view.status = status.into();
+                    job.save_history(&s);
+                }
                 (retry, waiting.is_some())
             };
             if let Some(retry) = retry {
@@ -656,6 +732,7 @@ async fn run_batches<T, F, Fut>(
     let mut s = job.state.lock().unwrap();
     if active(&s.view.status) {
         s.view.status = "success".into();
+        job.save_history(&s);
     }
 }
 
@@ -839,6 +916,7 @@ fn confirm_job(job: &Job, name: &str, success: bool) -> Result<()> {
     if task_paused {
         s.view.status = pause_status(&s.view.items).unwrap_or("running").into();
     }
+    job.save_history(&s);
     drop(s);
     job.confirmation.notify_one();
     Ok(())
@@ -862,6 +940,7 @@ fn request_retry(job: &Job, name: &str) -> Result<()> {
     }
     s.pending_retry = Some(name.into());
     s.view.status = "running".into();
+    job.save_history(&s);
     drop(s);
     job.confirmation.notify_one();
     Ok(())
@@ -958,7 +1037,11 @@ mod tests {
             });
     }
     fn mock_job() -> Arc<Job> {
+        mock_job_with_history(None)
+    }
+    fn mock_job_with_history(history: Option<JobHistory>) -> Arc<Job> {
         Arc::new(Job {
+            history,
             project: "1".into(),
             created: Instant::now(),
             confirmation: Default::default(),
@@ -989,6 +1072,80 @@ mod tests {
                 pending_retry: None,
             }),
         })
+    }
+    #[test]
+    fn scm_deploy_history_tracks_pause_resume_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(history::Store::new(dir.path()));
+        let job = mock_job_with_history(Some(JobHistory {
+            store: store.clone(),
+            task_id: "task".into(),
+            started_at: 42,
+        }));
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let runner = job.clone();
+                let worker = tokio::spawn(async move {
+                    schedule(
+                        runner.clone(),
+                        vec![vec!["a"]],
+                        |&n| n,
+                        |_| {
+                            update(&runner, "a", |i| i.status = "failed".into());
+                            std::future::ready(())
+                        },
+                    )
+                    .await;
+                });
+                tokio::task::yield_now().await;
+                let records = store.list().unwrap();
+                assert_eq!(records[0].status, "blocked");
+                assert_eq!(records[0].items[0].status, "failed");
+                assert_eq!(records[0].ended_at, None);
+                request_retry(&job, "a").unwrap();
+                assert_eq!(store.list().unwrap()[0].status, "running");
+                cancel_job(&job);
+                worker.await.unwrap();
+            });
+        let records = history::Store::new(dir.path()).list().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "cancelled");
+        assert_eq!(records[0].started_at, 42);
+        assert!(records[0].ended_at.unwrap() >= 42);
+        assert_eq!(records[0].items[1].status, "skipped");
+    }
+    #[test]
+    fn scm_deploy_history_write_failure_does_not_stop_task_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(history::Store::new(dir.path()));
+        let job = mock_job_with_history(Some(JobHistory {
+            store: store.clone(),
+            task_id: "task".into(),
+            started_at: 42,
+        }));
+        let path = dir.path().join("scm-deploy-history.json");
+        std::fs::create_dir(&path).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(schedule(
+                job.clone(),
+                vec![vec!["a"]],
+                |&n| n,
+                |_| {
+                    update(&job, "a", |i| i.status = "success".into());
+                    std::future::ready(())
+                },
+            ));
+        assert_eq!(job.state.lock().unwrap().view.status, "success");
+        assert!(path.is_dir());
+        std::fs::remove_dir(path).unwrap();
+        let records = store.list().unwrap();
+        assert_eq!(records[0].status, "success");
+        assert_eq!(records[0].items[0].status, "success");
+        assert!(records[0].ended_at.unwrap() >= 42);
     }
     #[test]
     fn failure_blocks_queue_until_manual_completion() {

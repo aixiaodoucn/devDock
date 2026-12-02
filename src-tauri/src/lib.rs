@@ -21,6 +21,7 @@ mod project_git;
 mod scm;
 mod scm_approval;
 mod scm_deploy;
+mod scm_deploy_history;
 mod sqlpad;
 mod system_tools;
 mod tasks;
@@ -39,7 +40,13 @@ use config::{Action, AppConfig, Project, Result, Settings};
 use serde::Serialize;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
-use std::{collections::HashMap, fs, path::Path, process::Command, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+};
 use tauri::{AppHandle, Emitter, Manager};
 #[derive(Default)]
 struct StartupLogs(Mutex<Vec<String>>);
@@ -487,6 +494,14 @@ fn scm_deploy_status(
 ) -> Result<scm_deploy::Status> {
     ensure_backend_window(&window)?;
     scm_deploy::status(&app, task_id)
+}
+#[tauri::command]
+fn scm_deploy_history(
+    window: tauri::WebviewWindow,
+    history: tauri::State<'_, Arc<scm_deploy_history::Store>>,
+) -> Result<Vec<scm_deploy_history::Record>> {
+    ensure_backend_window(&window)?;
+    history.list()
 }
 #[tauri::command]
 fn scm_deploy_cancel(
@@ -1174,6 +1189,15 @@ pub fn run() {
                 Err(error) => logs.push(format!("构建历史恢复失败：{error}")),
                 _ => {}
             }
+            let deploy_history = Arc::new(scm_deploy_history::Store::new(&dir));
+            match deploy_history.recover() {
+                Ok(count) if count > 0 => {
+                    logs.push(format!("已将 {count} 条未结束的 SCM 部署记录标记为中断"));
+                }
+                Err(error) => logs.push(format!("SCM 部署历史恢复失败：{error}")),
+                _ => {}
+            }
+            app.manage(deploy_history);
             *app.state::<StartupLogs>().0.lock().unwrap() = logs;
             // tray 初始化失败明确终止启动，避免主窗口隐藏后应用失联。
             tray::init(app.handle())?;
@@ -1261,6 +1285,7 @@ pub fn run() {
             scm_deploy_prepare,
             scm_deploy_execute,
             scm_deploy_status,
+            scm_deploy_history,
             scm_deploy_cancel,
             scm_deploy_confirm,
             scm_deploy_retry,

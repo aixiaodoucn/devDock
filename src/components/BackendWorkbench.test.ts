@@ -4,12 +4,14 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import BackendWorkbench from './BackendWorkbench.vue';
 import { api } from '../api';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { newProject, type BackendGitOperation, type Project } from '../types';
 const env = vi.hoisted(() => ({
   desktop: true,
   handler: null as null | ((event: { payload: { planId: string } }) => void),
   unlisten: vi.fn(),
 }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (_: string, handler: typeof env.handler) => {
     env.handler = handler;
@@ -140,6 +142,29 @@ function input(root: HTMLElement, selector: string, value: string) {
   field.value = value;
   field.dispatchEvent(new Event('input'));
 }
+it('编译部署记录按钮紧邻编译部署，SCM 未登录也能查看本机记录', async () => {
+  vi.mocked(api.scmStatus).mockResolvedValue({
+    connected: false,
+    baseUrl: null,
+    username: null,
+    remembered: false,
+    message: null,
+  });
+  vi.mocked(invoke).mockResolvedValueOnce([]);
+  const panel = await mount();
+  try {
+    const buttons = [...panel.root.querySelectorAll('.toolbar button')];
+    const deploy = buttons.findIndex((button) => button.textContent?.trim() === '编译部署');
+    expect(deploy).toBeGreaterThanOrEqual(0);
+    expect(buttons[deploy + 1].textContent?.trim()).toBe('编译部署记录');
+    click(panel.root, '编译部署记录');
+    await flush();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('scm_deploy_history');
+    expect(panel.root.querySelector('dialog')?.textContent).toContain('暂无编译部署记录');
+  } finally {
+    panel.close();
+  }
+});
 const createOptions = {
   users: [{ value: 'dev', label: '开发人员' }],
   defaultUser: 'dev',
@@ -1383,14 +1408,34 @@ it.each([true, false])(
 );
 
 it.each([
-  ['落后', 'remote-dev', true, '开发分支落后于远端'],
-  ['领先', 'remote-dev', false, '开发分支已有本地未推送提交'],
-  ['一致', 'local-dev', false, '开发分支已与远端同步'],
-  ['无远端开发分支', '', false, '使用本地已提交的开发代码'],
-  ['旧计划', undefined, undefined, ''],
+  ['落后且当前在开发分支', 'develop', 'remote-dev', true, false, '先快进同步本地开发分支'],
+  [
+    '落后且当前在其他分支',
+    'main',
+    'remote-dev',
+    true,
+    false,
+    '直接合并预检确认的远端开发分支提交',
+  ],
+  ['领先', 'main', 'remote-dev', false, false, '开发分支已有本地未推送提交'],
+  ['一致', 'main', 'local-dev', false, false, '开发分支已与远端同步'],
+  ['无远端开发分支', 'main', '', false, false, '使用本地已提交的开发代码'],
+  ['旧计划', 'main', undefined, undefined, false, ''],
+  ['仅远端开发分支', 'main', 'remote-dev', false, true, '不创建本地分支'],
 ] as const)(
   '合并计划展示开发分支状态：%s，确认前不执行同步',
-  async (_state, developmentRemoteSha, syncDevelopmentBranch, notice) => {
+  async (
+    _state,
+    currentBranch,
+    developmentRemoteSha,
+    syncDevelopmentBranch,
+    developmentRemoteOnly,
+    notice,
+  ) => {
+    const statuses = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
+    vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (...args) =>
+      (await statuses(...args)).map((item) => ({ ...item, currentBranch })),
+    );
     const prepare = vi.mocked(api.prepareBackendGit).getMockImplementation()!;
     vi.mocked(api.prepareBackendGit).mockImplementation(async (...args) => {
       const plan = await prepare(...args);
@@ -1398,24 +1443,113 @@ it.each([
         ...plan,
         repositories: plan.repositories.map((item) => ({
           ...item,
-          sourceSha: 'local-dev',
+          currentBranch,
+          sourceSha: developmentRemoteOnly ? 'remote-dev' : 'local-dev',
           developmentRemoteSha,
           syncDevelopmentBranch,
+          developmentRemoteOnly,
         })),
+      };
+    });
+    const panel = await ready();
+    try {
+      expect(button(panel.root, '合并到测试分支').disabled).toBe(false);
+      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(currentBranch !== 'develop');
+      click(panel.root, '合并到测试分支');
+      await flush();
+      const detail = panel.root.querySelector('[data-development-sync]');
+      if (notice) expect(detail?.textContent).toContain(notice);
+      else expect(detail).toBeNull();
+      if (syncDevelopmentBranch && currentBranch === 'main') {
+        expect(detail?.textContent).toContain('不切换当前分支，也不更新本地开发分支');
+      }
+      expect(panel.root.querySelector('.plan')?.textContent).toContain('合并来源：develop');
+      expect(api.executeBackendGit).not.toHaveBeenCalled();
+      click(panel.root, '取消计划');
+      click(panel.root, '切换开发分支');
+      await flush();
+      expect(panel.root.querySelector('[data-development-sync]')).toBeNull();
+    } finally {
+      panel.close();
+    }
+  },
+);
+
+it.each(['dirty', 'merging', 'rebasing'] as const)(
+  '只有合并可以忽略未检出开发分支的原目录状态：%s',
+  async (state) => {
+    const statuses = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
+    let currentBranch = 'main';
+    vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (...args) =>
+      (await statuses(...args)).map((item) => ({ ...item, currentBranch, [state]: true })),
+    );
+    const panel = await ready();
+    try {
+      expect(button(panel.root, '合并到测试分支').disabled).toBe(false);
+      expect(button(panel.root, '切换开发分支').disabled).toBe(true);
+      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
+      currentBranch = 'develop';
+      click(panel.root, '刷新仓库');
+      await flush();
+      expect(button(panel.root, '合并到测试分支').disabled).toBe(true);
+    } finally {
+      panel.close();
+    }
+  },
+);
+
+it.each([undefined, '/example/user worktree'])(
+  '合并预检按仓库展示待复用的工作树：%s',
+  async (existingWorktreePath) => {
+    const prepare = vi.mocked(api.prepareBackendGit).getMockImplementation()!;
+    vi.mocked(api.prepareBackendGit).mockImplementationOnce(async (...args) => {
+      const plan = await prepare(...args);
+      return {
+        ...plan,
+        repositories: plan.repositories.map((item) =>
+          existingWorktreePath ? { ...item, existingWorktreePath } : item,
+        ),
       };
     });
     const panel = await ready();
     try {
       click(panel.root, '合并到测试分支');
       await flush();
-      const detail = panel.root.querySelector('[data-development-sync]');
-      if (notice) expect(detail?.textContent).toContain(notice);
-      else expect(detail).toBeNull();
+      const repositoryPlan = panel.root.querySelector('.plan li')!;
+      if (existingWorktreePath) {
+        expect(
+          [...repositoryPlan.querySelectorAll('code')].map((code) => code.textContent),
+        ).toContain(existingWorktreePath);
+        expect(repositoryPlan.textContent).toContain('确认计划即同意复用');
+        expect(repositoryPlan.textContent).toContain('合并成功或中止后均保留该工作树');
+        vi.mocked(api.backendGitState).mockResolvedValueOnce({
+          planId: 'plan',
+          taskId: 'task',
+          status: 'paused',
+          repositories: [
+            {
+              repoId: 'repo',
+              status: 'error',
+              message: '合并冲突',
+              worktreePath: existingWorktreePath,
+            },
+          ],
+        });
+      } else {
+        expect(repositoryPlan.textContent).not.toContain('复用');
+      }
       expect(api.executeBackendGit).not.toHaveBeenCalled();
-      click(panel.root, '取消计划');
-      click(panel.root, '切换开发分支');
+      click(panel.root, '确认执行计划');
       await flush();
-      expect(panel.root.querySelector('[data-development-sync]')).toBeNull();
+      expect(api.executeBackendGit).toHaveBeenCalledExactlyOnceWith('plan');
+      if (existingWorktreePath) {
+        const result = panel.root.querySelector<HTMLElement>('.operation .result')!;
+        expect(result.textContent).toContain('合并冲突');
+        expect(button(result, '中止该次合并')).toBeDefined();
+        expect(button(result, '已手工解决，完成处理').disabled).toBe(true);
+        click(result, '打开工作树');
+        expect(api.openPath).toHaveBeenCalledExactlyOnceWith(existingWorktreePath);
+      }
     } finally {
       panel.close();
     }
@@ -2288,25 +2422,35 @@ it('预检失败可重试，恢复 paused 只显示结果不直接执行', async
     },
   ]);
   const panel = await ready();
-  expect(panel.root.textContent).toContain('已手工解决，完成处理');
-  expect(api.executeBackendGit).not.toHaveBeenCalled();
-  vi.mocked(api.prepareBackendGit).mockRejectedValueOnce(new Error('fetch failed'));
-  click(panel.root, '切换开发分支');
-  await flush();
-  expect(panel.root.textContent).toContain('fetch failed');
-  click(panel.root, '已手工解决，完成处理');
-  expect(api.completeBackendGit).not.toHaveBeenCalled();
-  const confirmation = [...panel.root.querySelectorAll('label')]
-    .find((label) => label.textContent?.includes('已手工提交并确认工作树干净'))!
-    .querySelector('input')!;
-  confirmation.checked = true;
-  confirmation.dispatchEvent(new Event('change'));
-  await flush();
-  click(panel.root, '已手工解决，完成处理');
-  await flush();
-  expect(api.completeBackendGit).toHaveBeenCalledWith('old', 'repo');
-  expect(api.executeBackendGit).not.toHaveBeenCalled();
-  panel.close();
+  try {
+    const completeButton = button(panel.root, '已手工解决，完成处理');
+    expect(completeButton.disabled).toBe(true);
+    expect(api.executeBackendGit).not.toHaveBeenCalled();
+    vi.mocked(api.prepareBackendGit).mockRejectedValueOnce(new Error('fetch failed'));
+    click(panel.root, '切换开发分支');
+    await flush();
+    expect(panel.root.textContent).toContain('fetch failed');
+    click(panel.root, '已手工解决，完成处理');
+    expect(api.completeBackendGit).not.toHaveBeenCalled();
+    expect(panel.root.textContent).toContain('解决冲突并暂存后，可由应用完成合并提交');
+    expect(panel.root.textContent).toContain('已手工提交时，请确认工作树干净');
+    expect(panel.root.textContent).toContain('当前仓库需自行推送');
+    const confirmation = [...panel.root.querySelectorAll('label')]
+      .find(
+        (label) => label.textContent?.trim() === '已解决所有冲突并暂存，或已完成合并提交且工作树干净',
+      )!
+      .querySelector('input')!;
+    confirmation.checked = true;
+    confirmation.dispatchEvent(new Event('change'));
+    await flush();
+    expect(completeButton.disabled).toBe(false);
+    click(panel.root, '已手工解决，完成处理');
+    await flush();
+    expect(api.completeBackendGit).toHaveBeenCalledWith('old', 'repo');
+    expect(api.executeBackendGit).not.toHaveBeenCalled();
+  } finally {
+    panel.close();
+  }
 });
 
 it('单一 SCM 项目与仓库按开发范围展示，关联仓库不重复且未关联模块不可选', async () => {

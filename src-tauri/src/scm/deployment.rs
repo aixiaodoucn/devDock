@@ -1,12 +1,14 @@
 //! SCM 测试项目部署协议。动作参数取自已登录项目页，不接受外部 URL、命令或日志文件名。
 use super::*;
 use serde_json::{json, Value};
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::LazyLock};
 
 const PROJECT_PATH: &str = "/kpi/project/project";
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_MAVEN_LOG_RESPONSE: usize = 8 * 1024 * 1024;
 pub(crate) const MAVEN_LOG_RESPONSE_TOO_LARGE: &str = "SCM Maven 日志响应超过 8 MiB 限制";
+pub(crate) const INVALID_LOG_OFFSET: &str = "SCM 日志偏移无效，不能确认本次结果";
+const MAX_MAVEN_MARKER_LINE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +69,7 @@ pub struct Run {
     module: DeployModule,
     stage: Stage,
     pub log_id: Option<String>,
+    pub(crate) maven_offset: Option<u64>,
     // getLog 原样接收启动响应的标识（部分 SCM 版本返回 JSON 数字）。
     raw_log_id: Value,
     pub log_url: String,
@@ -75,6 +78,125 @@ pub struct LogChunk {
     pub text: String,
     pub next_offset: u64,
     pub success: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct MavenResult {
+    phase: MavenPhase,
+    partial: String,
+    skip_line: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum MavenPhase {
+    #[default]
+    AwaitStart,
+    AwaitProject,
+    AwaitClone,
+    AwaitCheckout,
+    AwaitDeploy,
+    Running,
+    AwaitSuccess,
+    Uncertain,
+}
+
+impl MavenResult {
+    pub(crate) fn uncertain(&self) -> bool {
+        self.phase == MavenPhase::Uncertain
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        text: &str,
+        module: &str,
+        project: &str,
+        branch: &str,
+    ) -> Option<bool> {
+        static SEPARATOR: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)<br\s*/?>|[\r\n]").unwrap());
+        let mut input = std::mem::take(&mut self.partial);
+        input.push_str(text);
+        let mut lines = SEPARATOR.split(&input).peekable();
+        while let Some(line) = lines.next() {
+            if lines.peek().is_none() {
+                // Maven 下载进度可能合成超长行，只保留跨响应的行尾分隔符。
+                if line.len() > MAX_MAVEN_MARKER_LINE {
+                    self.skip_line = true;
+                    if let Some(index) = line.rfind('<').filter(|i| line.len() - i <= 5) {
+                        self.partial.push_str(&line[index..]);
+                    }
+                } else {
+                    self.partial.push_str(line);
+                }
+                break;
+            }
+            let skip = std::mem::take(&mut self.skip_line);
+            if !skip && line.len() <= MAX_MAVEN_MARKER_LINE {
+                if let Some(result) = self.observe_line(line.trim(), module, project, branch) {
+                    return Some(result);
+                }
+                if self.uncertain() {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    fn observe_line(
+        &mut self,
+        line: &str,
+        module: &str,
+        project: &str,
+        branch: &str,
+    ) -> Option<bool> {
+        use MavenPhase::*;
+        static SERVER_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"^\[ \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \]\s+(.+)$").unwrap()
+        });
+        let captures = SERVER_LINE.captures(line)?;
+        let message = captures.get(1)?.as_str();
+        if message
+            .strip_prefix("cd /")
+            .and_then(|dir| dir.rsplit('/').next())
+            == Some(module)
+        {
+            // 下一轮出现前必须已经取得本轮结尾，禁止跨轮匹配。
+            self.phase = if self.phase == AwaitStart {
+                AwaitProject
+            } else {
+                Uncertain
+            };
+            return None;
+        }
+        let (command, args) = message.split_once(' ').unwrap_or((message, ""));
+        let command = command.rsplit('/').next().unwrap_or(command);
+        self.phase = match (&self.phase, command, args) {
+            (AwaitProject, "cd", id) if id == project => AwaitClone,
+            (AwaitClone, "git", args) if args.starts_with("clone ") => AwaitCheckout,
+            (AwaitCheckout, "git", args) if args.strip_prefix("checkout ") == Some(branch) => {
+                AwaitDeploy
+            }
+            (AwaitCheckout, "git", args) if args.starts_with("checkout ") => Uncertain,
+            (AwaitDeploy, "mvn", args)
+                if args.split_ascii_whitespace().any(|arg| arg == "deploy") =>
+            {
+                Running
+            }
+            (Running, _, _) if message == "errno:0" => AwaitSuccess,
+            (Running | AwaitSuccess, _, _)
+                if message
+                    .strip_prefix("errno:")
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| code != 0) =>
+            {
+                return Some(false)
+            }
+            (AwaitSuccess, _, _) if message == "deploy success" => return Some(true),
+            _ => return None,
+        };
+        None
+    }
 }
 
 async fn session(runtime: &Runtime) -> Result<Session> {
@@ -417,6 +539,15 @@ pub async fn start(runtime: &Runtime, m: &DeployModule, stage: Stage) -> Result<
         ),
         _ => return Err("模块未提供该测试环境操作或仓库已锁定".into()),
     };
+    // 先取得固定日志的末尾偏移，旧日志可能在启动请求返回前就报告成功。
+    let maven_offset = if stage == Stage::Maven {
+        read_maven_log(&s, m, 0)
+            .await
+            .ok()
+            .and_then(|data| number(&data["offset"]))
+    } else {
+        None
+    };
     let data = post(&s, path, param).await?;
     let log_id = if stage == Stage::Maven {
         None
@@ -438,6 +569,7 @@ pub async fn start(runtime: &Runtime, m: &DeployModule, stage: Stage) -> Result<
         module: m.clone(),
         stage,
         log_id,
+        maven_offset,
         raw_log_id: data["logid"].clone(),
         log_url: m.log_url(stage),
     })
@@ -460,20 +592,38 @@ pub async fn finish_compile(runtime: &Runtime, run: &Run) -> Result<()> {
 pub async fn poll(runtime: &Runtime, run: &Run, offset: u64) -> Result<LogChunk> {
     let m = &run.module;
     let s = bound_session(runtime, m).await?;
-    let (path, param) = match run.stage {
-        // 固定日志不是本次运行的证明；上层应将 Maven 完成结果标为待人工核对。
-        Stage::Maven => (
-            "/kpi/scm/getLog",
-            json!({"offset":offset,"logfile":format!("mvn_deploy.{}.{}.dev",m.project_id,m.git_id)}),
-        ),
-        _ => (
-            "/kpi/compile/getLog",
-            json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}}),
-        ),
-    };
-    let data =
-        read_log_response(run.stage, |limit| post_with_limit(&s, path, &param, limit)).await?;
+    if run.stage == Stage::Maven {
+        return decode_maven_chunk(read_maven_log(&s, m, offset).await?, offset);
+    }
+    let param = json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}});
+    let data = read_log_response(run.stage, |limit| {
+        post_with_limit(&s, "/kpi/compile/getLog", &param, limit)
+    })
+    .await?;
     decode_chunk(data, offset)
+}
+
+async fn read_maven_log(s: &Session, m: &DeployModule, offset: u64) -> Result<Value> {
+    let param =
+        json!({"offset":offset,"logfile":format!("mvn_deploy.{}.{}.dev",m.project_id,m.git_id)});
+    read_log_response(Stage::Maven, |limit| {
+        post_with_limit(s, "/kpi/scm/getLog", &param, limit)
+    })
+    .await
+}
+
+fn decode_maven_chunk(data: Value, offset: u64) -> Result<LogChunk> {
+    // last/suc 对应固定日志，可能仍指向此前的发布。
+    Ok(LogChunk {
+        next_offset: number(&data["offset"])
+            .filter(|n| *n >= offset)
+            .ok_or(INVALID_LOG_OFFSET)?,
+        text: data["data"]
+            .as_str()
+            .ok_or("SCM 日志内容格式不正确")?
+            .into(),
+        success: None,
+    })
 }
 
 async fn read_log_response<F>(stage: Stage, mut request: impl FnMut(usize) -> F) -> Result<Value>
@@ -520,6 +670,78 @@ fn decode_chunk(data: Value, offset: u64) -> Result<LogChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAVEN_START: &str = "[ 2026-12-02 10:43:09 ] cd /home/www/scmbuild_dev/mryt-backend/pos-center-api<br>[ 2026-12-02 10:43:09 ] cd 9106<br>[ 2026-12-02 10:43:09 ] /data/server/git/bin/git clone git@example.invalid:mryt-backend/pos-center-api.git<br>";
+    const MAVEN_COMMAND: &str = "[ 2026-12-02 10:43:12 ] /data/server/git/bin/git checkout deploy-branch<br>[ 2026-12-02 10:43:12 ] /data/server/maven/bin/mvn clean deploy -U -Pdev<br>";
+    const MAVEN_SUCCESS: &str = "[INFO] BUILD SUCCESS<br>[ 2026-12-02 10:44:09 ] errno:0<br>[ 2026-12-02 10:44:09 ] deploy success<br>";
+
+    #[test]
+    fn maven_chunk_ignores_file_status_and_rejects_offset_rollback() {
+        let response = json!({"offset": 100, "data": MAVEN_SUCCESS, "last": 1, "suc": 0});
+        let chunk = decode_maven_chunk(response.clone(), 80).unwrap();
+        assert_eq!(chunk.text, MAVEN_SUCCESS);
+        assert_eq!(chunk.next_offset, 100);
+        assert_eq!(chunk.success, None);
+        assert_eq!(
+            decode_maven_chunk(response, 101).err().as_deref(),
+            Some(INVALID_LOG_OFFSET)
+        );
+    }
+
+    #[test]
+    fn maven_result_ignores_history_and_preserves_start_across_long_chunks() {
+        let mut result = MavenResult::default();
+        let mut read = |text: &str| result.observe(text, "pos-center-api", "9106", "deploy-branch");
+        assert_eq!(read(MAVEN_SUCCESS), None);
+        let split = MAVEN_START.find("<br>").unwrap() + 2;
+        assert_eq!(read(&MAVEN_START[..split]), None);
+        assert_eq!(read(&MAVEN_START[split..]), None);
+        assert_eq!(read(MAVEN_COMMAND), None);
+        assert_eq!(read(&"下载进度".repeat(50_000)), None);
+        assert_eq!(
+            read(&format!("<br>{MAVEN_SUCCESS}{MAVEN_START}")),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn maven_result_does_not_borrow_success_from_a_later_run() {
+        let mut result = MavenResult::default();
+        let first = format!("{MAVEN_START}{MAVEN_COMMAND}[ 2026-12-02 10:44:09 ] errno:0<br>");
+        assert_eq!(
+            result.observe(&first, "pos-center-api", "9106", "deploy-branch"),
+            None
+        );
+        let later =
+            format!("{MAVEN_START}{MAVEN_COMMAND}{MAVEN_SUCCESS}").replace("10:43", "10:47");
+        assert_eq!(
+            result.observe(&later, "pos-center-api", "9106", "deploy-branch"),
+            None
+        );
+        assert!(result.uncertain());
+    }
+
+    #[test]
+    fn maven_result_requires_matching_checkout_and_detects_nonzero_exit() {
+        let mut result = MavenResult::default();
+        let other = MAVEN_COMMAND.replace("deploy-branch", "other-branch");
+        let text = format!("{MAVEN_START}{other}{MAVEN_SUCCESS}");
+        assert_eq!(
+            result.observe(&text, "pos-center-api", "9106", "deploy-branch"),
+            None
+        );
+        assert!(result.uncertain());
+
+        let mut result = MavenResult::default();
+        let failed = format!(
+            "{MAVEN_START}{MAVEN_COMMAND}[INFO] BUILD FAILURE\n[ 2026-12-02 10:44:09 ] errno:1\n"
+        );
+        assert_eq!(
+            result.observe(&failed, "pos-center-api", "9106", "deploy-branch"),
+            Some(false)
+        );
+    }
+
     #[test]
     fn local_policy_blocks_only_matching_site_and_project_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
