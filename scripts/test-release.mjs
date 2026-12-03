@@ -331,6 +331,42 @@ test('macOS 缓存在默认分支预热，标签只恢复且预热不发布产�
   }
 });
 
+const releaseTestCommand = 'node --test scripts/test-release.mjs scripts/test-updater-manifest.mjs';
+const skipTagPush = "github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v')";
+
+// 按作业和步骤的缩进限定范围，避免相邻步骤或其他作业的同名步骤误满足断言。
+function getJobSteps(source, job) {
+  const body = source.split(/(?=^  [\w-]+:$)/m).find((part) => part.startsWith(`  ${job}:\n`));
+  assert.ok(body, `缺少作业 ${job}`);
+  return body.split(/^      - /m).slice(1);
+}
+
+function assertStep(steps, name, command, condition) {
+  const matches = steps.filter((step) => step.startsWith(`name: ${name}\n`));
+  assert.equal(matches.length, 1, `应有一个「${name}」步骤`);
+  const lines = matches[0].split('\n');
+  assert.ok(lines.includes(`        run: ${command}`), `「${name}」应执行 ${command}`);
+  assert.deepEqual(lines.filter((line) => line.startsWith('        if:')), condition ? [`        if: ${condition}`] : []);
+}
+
+for (const [platform, job, name, command] of [
+  ['windows', 'build-windows', '校验项目版本', 'node scripts/version.mjs check'],
+  ['macos', 'test-macos', '校验项目版本', 'node scripts/version.mjs check'],
+  ['macos', 'build-macos', '校验项目版本', 'node scripts/version.mjs check'],
+  ['macos', 'test-macos', '验证发布流程', releaseTestCommand],
+]) {
+  test(`${job} 仅在 v 标签 push 时跳过「${name}」`, () => {
+    const source = readFileSync(join(root, `.github/workflows/${platform}-installer.yml`), 'utf8');
+    assertStep(getJobSteps(source, job), name, command, skipTagPush);
+  });
+}
+
+test('Ubuntu 发布作业执行发布测试并按标签校验版本', () => {
+  const steps = getJobSteps(workflow, 'validate-version');
+  assertStep(steps, '验证发布流程', releaseTestCommand);
+  assertStep(steps, '检查版本并输出发布信息', 'node scripts/version.mjs check --tag "$RELEASE_TAG"');
+});
+
 test('Tag 发布必须经过版本检查和两个平台构建', () => {
   assert.match(workflow, /tags:\s*\n\s*- 'v\*'/);
   assert.match(workflow, /check --tag "\$RELEASE_TAG"/);

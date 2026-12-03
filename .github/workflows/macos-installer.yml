@@ -34,6 +34,10 @@ jobs:
   # 与打包并行；调用方的 macos reusable job 仍须等待全部 job 成功才能发布。
   test-macos:
     name: macOS Tests
+    # 发版提交由 v* 标签工作流验证，master 不重复占用 macOS runner。
+    if: &run-macos >-
+      github.event_name != 'push' || github.ref != 'refs/heads/master' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): 发布 ')
     runs-on: macos-latest
     timeout-minutes: 45
     defaults:
@@ -62,12 +66,15 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - name: 校验项目版本
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version.mjs check
 
       - name: 测试版本同步工具
         run: node --test scripts/test-version.mjs
 
+      # v* 标签已在 release.yml 的 validate-version 作业中执行同一套检查。
       - name: 验证发布流程
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v')
         run: node --test scripts/test-release.mjs scripts/test-updater-manifest.mjs
 
       - name: 配置原生测试 Rust 工具链
@@ -108,6 +115,7 @@ jobs:
 
   build-macos:
     name: macOS Universal DMG
+    if: *run-macos
     runs-on: macos-latest
     timeout-minutes: 90
     defaults:
@@ -149,6 +157,7 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - name: 校验项目版本
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version.mjs check
 
       - name: 配置 Intel 与 Apple Silicon Rust 目标
