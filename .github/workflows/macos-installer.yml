@@ -1,19 +1,7 @@
 name: macOS Installer
 
 on:
-  # GitHub 缓存按 ref 隔离；默认分支预热后，后续发布标签才可复用编译缓存。
-  push:
-    branches: [master]
-    paths:
-      - '.github/workflows/macos-installer.yml'
-      - 'src/**'
-      - 'src-tauri/**'
-      - 'scripts/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'index.html'
-      - 'vite.config.*'
-      - 'tsconfig*.json'
+  # 自动构建统一由 release.yml 在推送版本标签时调用。
   workflow_dispatch:
   workflow_call:
     secrets:
@@ -27,17 +15,12 @@ permissions:
 
 concurrency:
   group: macos-${{ github.workflow }}-${{ github.ref }}
-  # 只取消过时的默认分支预热，不中断发布标签或手动打包。
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+  cancel-in-progress: false
 
 jobs:
   # 与打包并行；调用方的 macos reusable job 仍须等待全部 job 成功才能发布。
   test-macos:
     name: macOS Tests
-    # 发版提交由 v* 标签工作流验证，master 不重复占用 macOS runner。
-    if: &run-macos >-
-      github.event_name != 'push' || github.ref != 'refs/heads/master' ||
-      !startsWith(github.event.head_commit.message, 'chore(release): 发布 ')
     runs-on: macos-latest
     timeout-minutes: 45
     defaults:
@@ -115,7 +98,6 @@ jobs:
 
   build-macos:
     name: macOS Universal DMG
-    if: *run-macos
     runs-on: macos-latest
     timeout-minutes: 90
     defaults:
@@ -129,7 +111,6 @@ jobs:
 
     steps:
       - name: 检查更新签名私钥
-        if: github.event_name != 'push' || github.ref != 'refs/heads/master'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
@@ -187,19 +168,13 @@ jobs:
       - name: 安装锁定版本的项目依赖
         run: pnpm install --frozen-lockfile
 
-      - name: 预热通用版编译缓存
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        run: pnpm exec tauri build --ci --target universal-apple-darwin --no-bundle
-
       - name: 构建通用版 DMG 安装包
-        if: github.event_name != 'push' || github.ref != 'refs/heads/master'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm exec tauri build --ci --target universal-apple-darwin --bundles app,dmg
 
       - name: 生成安装包 SHA256 校验文件
-        if: github.event_name != 'push' || github.ref != 'refs/heads/master'
         run: |
           shopt -s nullglob
           installers=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
@@ -214,7 +189,6 @@ jobs:
           done
 
       - name: 验证 app 更新包与签名
-        if: github.event_name != 'push' || github.ref != 'refs/heads/master'
         run: |
           # Tauri 2 的 app 更新归档在 bundle/macos，而非 bundle/dmg。
           archive='src-tauri/target/universal-apple-darwin/release/bundle/macos/DevDock.app.tar.gz'
@@ -225,7 +199,6 @@ jobs:
           tar -tzf "$archive" > /dev/null
 
       - name: 上传安装包
-        if: github.event_name != 'push' || github.ref != 'refs/heads/master'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: DevDock-macos-universal-${{ github.run_number }}

@@ -286,13 +286,16 @@ test('macOS 测试与打包并行，保留测试和发布产物校验', () => {
   assert.match(buildJob, /shasum -a 256/);
 });
 
-test('macOS 缓存在默认分支预热，标签只恢复且预热不发布产物', () => {
+test('仅 v* 标签推送自动触发发布，macOS 保留手动与复用入口和原缓存策略', () => {
   const macos = readFileSync(join(root, '.github/workflows/macos-installer.yml'), 'utf8');
-  assert.match(macos, /push:\s*\n\s*branches: \[master\]/);
-  assert.match(
-    macos,
-    /cancel-in-progress: \$\{\{ github.event_name == 'push' && github.ref == 'refs\/heads\/master' \}\}/,
-  );
+  const windows = readFileSync(join(root, '.github/workflows/windows-installer.yml'), 'utf8');
+  const triggerBlock = /^on:\n((?:[ \t].*\n|\n)*)/m;
+  for (const installer of [macos, windows]) {
+    const events = installer.match(triggerBlock)?.[1].match(/^  [\w-]+:/gm);
+    assert.deepEqual(events?.sort(), ['  workflow_call:', '  workflow_dispatch:']);
+  }
+  const releaseTrigger = workflow.match(triggerBlock)?.[1].replace(/^\s*#.*$/gm, '').trimEnd();
+  assert.equal(releaseTrigger, "  push:\n    tags:\n      - 'v*'");
   assert.equal((macos.match(/uses: Swatinem\/rust-cache@[a-f0-9]{40}/g) || []).length, 2);
   assert.equal((macos.match(/workspaces: src-tauri -> target/g) || []).length, 2);
   assert.equal(
@@ -301,10 +304,8 @@ test('macOS 缓存在默认分支预热，标签只恢复且预热不发布产�
   );
   assert.match(macos, /shared-key: macos-test/);
   assert.match(macos, /shared-key: macos-universal/);
-  assert.match(
-    macos,
-    /if: github.event_name == 'push' && github.ref == 'refs\/heads\/master'\s*\n\s*run: pnpm exec tauri build .*--no-bundle/,
-  );
+  const buildSteps = getJobSteps(macos, 'build-macos');
+  assert.doesNotMatch(macos, /预热通用版编译缓存|--no-bundle/);
   for (const name of [
     '检查更新签名私钥',
     '构建通用版 DMG 安装包',
@@ -312,13 +313,9 @@ test('macOS 缓存在默认分支预热，标签只恢复且预热不发布产�
     '验证 app 更新包与签名',
     '上传安装包',
   ]) {
-    // reusable workflow 继承调用方事件，发布标签也是 push，不能只按 event_name 排除打包。
-    assert.ok(
-      macos.includes(
-        `- name: ${name}\n        if: github.event_name != 'push' || github.ref != 'refs/heads/master'`,
-      ),
-      name,
-    );
+    const step = buildSteps.find((item) => item.startsWith(`name: ${name}\n`));
+    assert.ok(step, `缺少「${name}」步骤`);
+    assert.doesNotMatch(step, /^        if:/m, `「${name}」应直接执行`);
   }
   for (const job of ['test-macos', 'build-macos']) {
     const start = macos.indexOf(`  ${job}:`);
