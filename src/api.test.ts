@@ -44,11 +44,19 @@ describe('DevDock 预览配置迁移', () => {
     expect(config.settings).toMatchObject({
       theme: 'lavender',
       openOutputAfterBuild: true,
+      taskNotifications: 'all',
       aiTools: [],
       defaultAiToolId: '',
       jdkPath: '/local/jdk8',
       hbuilderxPath: '/local/HBuilderX.app',
     });
+  });
+
+  it.each(['all', 'failure', 'off'] as const)('预览配置保存后回读任务通知 %s', async (mode) => {
+    const config = defaultConfig();
+    config.settings.taskNotifications = mode;
+    await api.persist(config);
+    expect((await api.load()).settings.taskNotifications).toBe(mode);
   });
 
   it('旧项目缺少 Node 版本字段时沿用终端默认，不覆盖已有操作', async () => {

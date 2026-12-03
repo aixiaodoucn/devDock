@@ -114,6 +114,23 @@ function version(manager: 'nvm' | 'fnm', dir: string): NodeVersion {
   };
 }
 beforeEach(() => vi.clearAllMocks());
+it('任务通知默认全部，保存时提交当前选择', async () => {
+  const panel = mount();
+  try {
+    const selector = '#task-notifications';
+    expect(panel.root.querySelector<HTMLSelectElement>(selector)!.value).toBe('all');
+    for (const mode of ['failure', 'off', 'all']) {
+      await change(panel.root, selector, mode);
+      panel.submit();
+      expect(panel.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ taskNotifications: mode }),
+      );
+    }
+  } finally {
+    panel.dispose();
+  }
+});
+
 describe('SettingsPage 公共 Node.js 环境', () => {
   beforeEach(() => {
     vi.mocked(api.nodeVersions).mockResolvedValue([]);

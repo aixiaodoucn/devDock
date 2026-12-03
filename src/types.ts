@@ -376,6 +376,7 @@ export interface Settings {
   jdkPath: string;
   theme: ThemeName;
   openOutputAfterBuild: boolean;
+  taskNotifications: 'all' | 'failure' | 'off';
   aiTools: AiTool[];
   defaultAiToolId: string;
   nodeManager?: NodeManager | '';
@@ -480,6 +481,7 @@ export function defaultConfig(): AppConfig {
       jdkPath: '',
       theme: 'lavender',
       openOutputAfterBuild: true,
+      taskNotifications: 'all',
       aiTools: [],
       defaultAiToolId: '',
       nodeManager: '',

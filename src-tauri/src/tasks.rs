@@ -302,15 +302,37 @@ pub(crate) fn run_backend(
     project_id: String,
     work: impl FnOnce(&Task) -> Result<&'static str> + Send + 'static,
 ) -> Result<String> {
-    spawn(app, project_id, false, work)
+    spawn(app, project_id, TaskKind::Other, work)
+}
+
+enum TaskKind {
+    Build(String),
+    Menu,
+    Other,
+}
+
+impl TaskKind {
+    fn notification(&self, status: &str, cancelled: bool) -> Option<(bool, String, &'static str)> {
+        let Self::Build(name) = self else { return None };
+        if cancelled {
+            return None;
+        }
+        let (successful, body) = match status {
+            "success" => (true, "构建产物已生成。"),
+            "error" => (false, "构建失败，请在构建记录中查看详情。"),
+            _ => return None,
+        };
+        Some((successful, format!("本地构建 · {name}"), body))
+    }
 }
 
 fn spawn(
     app: AppHandle,
     project: String,
-    exclusive: bool,
+    kind: TaskKind,
     work: impl FnOnce(&Task) -> Result<&'static str> + Send + 'static,
 ) -> Result<String> {
+    let exclusive = matches!(kind, TaskKind::Build(_) | TaskKind::Menu);
     if exclusive || !cfg!(any(target_os = "macos", windows)) {
         mac_only()?;
     }
@@ -365,6 +387,11 @@ fn spawn(
         }
         runtime.tasks.lock().unwrap().remove(&task.id);
         task.emit("status", &message, Some(status), None);
+        if let Some((successful, title, body)) =
+            kind.notification(status, task.control.cancel.load(Ordering::SeqCst))
+        {
+            crate::task_notification::send(&task.app, successful, &title, body);
+        }
     });
     Ok(id)
 }
@@ -456,7 +483,12 @@ pub fn action_with_title(
     {
         return Err("菜单路径必须从运行/发行开始".into());
     }
-    spawn(app, project.id.clone(), exclusive, move |task| {
+    let kind = if exclusive {
+        TaskKind::Menu
+    } else {
+        TaskKind::Other
+    };
+    spawn(app, project.id.clone(), kind, move |task| {
         // Windows 终端交接不加载 macOS 自动化脚本。
         let scripts = if action.kind == "menu" || cfg!(target_os = "macos") {
             scripts(&task.app)?
@@ -706,7 +738,8 @@ pub fn build(
     let settings = load(&app)?.settings;
     hbuilder(&settings)?;
     app_vue(&project)?;
-    spawn(app, project.id.clone(), true, move |task| {
+    let kind = TaskKind::Build(fallback(&project.name, &project.id).to_owned());
+    spawn(app, project.id.clone(), kind, move |task| {
         let record = BuildRecord {
             id: task.id.clone(),
             project_id: project.id.clone(),
@@ -1032,6 +1065,22 @@ fn patch_gradle(text: &str, name: &str, code: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_completed_builds_notify() {
+        let build = TaskKind::Build("示例项目".into());
+        assert!(build.notification("success", false).unwrap().1.contains("示例项目"));
+        assert!(build.notification("success", false).unwrap().0);
+        assert!(!build.notification("error", false).unwrap().0);
+        for status in ["running", "triggered", "cancelled"] {
+            assert!(build.notification(status, false).is_none());
+        }
+        for status in ["success", "error"] {
+            assert!(build.notification(status, true).is_none());
+            assert!(TaskKind::Menu.notification(status, false).is_none());
+            assert!(TaskKind::Other.notification(status, false).is_none());
+        }
+    }
     #[test]
     fn appid_restore_runs_after_success_failure_cancel_and_panic() {
         for outcome in ["success", "error", "cancelled", "panic"] {

@@ -86,6 +86,7 @@ impl Store {
     }
 }
 struct Job {
+    app: Option<AppHandle>,
     project: String,
     created: Instant,
     state: Mutex<JobState>,
@@ -99,7 +100,47 @@ struct JobHistory {
     task_id: String,
     started_at: u64,
 }
+fn deployment_notification(
+    previous: &str,
+    next: &str,
+    items: &[Item],
+) -> Option<(bool, &'static str)> {
+    if previous == next {
+        return None;
+    }
+    match next {
+        "blocked" => Some((false, "任务已暂停，请检查失败模块后重试或人工确认。")),
+        "unverified" => Some((false, "任务已暂停，请核实 SCM 执行结果后继续。")),
+        "success" => {
+            // 人工确认编译阶段可结束整个模块，计划中的发布阶段可能没有执行。
+            let complete = items.iter().all(|item| {
+                item.status == "success"
+                    && stages(&item.action)
+                        .ok()
+                        .and_then(|s| s.last())
+                        .is_some_and(|(last, _)| *last == item.stage)
+            });
+            if complete {
+                Some((true, "所有模块已完成。"))
+            } else {
+                Some((false, "任务已结束，部分计划阶段未执行，请核对部署记录。"))
+            }
+        }
+        _ => None,
+    }
+}
+
 impl Job {
+    // 调度和人工确认共用此入口；只在任务级状态变化时投递。
+    fn set_status(&self, state: &mut JobState, next: &str) {
+        let notice = deployment_notification(&state.view.status, next, &state.view.items);
+        state.view.status = next.into();
+        if let (Some(app), Some((successful, body))) = (&self.app, notice) {
+            let title = format!("SCM 编译部署 · {}", self.project);
+            crate::task_notification::send(app, successful, &title, body);
+        }
+    }
+
     // 持有任务状态锁时保存，避免并行模块的旧快照覆盖新状态。
     fn save_history(&self, state: &JobState) {
         let Some(history) = &self.history else {
@@ -275,6 +316,7 @@ pub fn execute(app: &AppHandle, plan_id: String) -> Result<String> {
         .collect();
     let id = Uuid::new_v4().to_string();
     let job = Arc::new(Job {
+        app: Some(app.clone()),
         project: p.project_id.clone(),
         created: Instant::now(),
         history: Some(JobHistory {
@@ -344,7 +386,7 @@ fn cancel_job(job: &Job) -> Status {
             }
         }
         s.pending_retry = None;
-        s.view.status = "cancelled".into();
+        job.set_status(&mut s, "cancelled");
         job.cancelled.send_replace(true);
         job.save_history(&s);
     }
@@ -765,7 +807,7 @@ async fn run_batches<T, F, Fut>(
                     .flatten();
                 let status = waiting.unwrap_or("running");
                 if s.view.status != status {
-                    s.view.status = status.into();
+                    job.set_status(&mut s, status);
                     job.save_history(&s);
                 }
                 (retry, waiting.is_some())
@@ -784,7 +826,7 @@ async fn run_batches<T, F, Fut>(
     }
     let mut s = job.state.lock().unwrap();
     if active(&s.view.status) {
-        s.view.status = "success".into();
+        job.set_status(&mut s, "success");
         job.save_history(&s);
     }
 }
@@ -966,7 +1008,8 @@ fn confirm_job(job: &Job, name: &str, success: bool) -> Result<()> {
     }
     .into();
     if task_paused {
-        s.view.status = pause_status(&s.view.items).unwrap_or("running").into();
+        let next = pause_status(&s.view.items).unwrap_or("running");
+        job.set_status(&mut s, next);
     }
     job.save_history(&s);
     drop(s);
@@ -991,7 +1034,7 @@ fn request_retry(job: &Job, name: &str) -> Result<()> {
         return Err("只能重试当前批次中失败的模块；待核实时请先确认结果".into());
     }
     s.pending_retry = Some(name.into());
-    s.view.status = "running".into();
+    job.set_status(&mut s, "running");
     job.save_history(&s);
     drop(s);
     job.confirmation.notify_one();
@@ -1033,6 +1076,50 @@ pub fn open_log(app: &AppHandle, id: String, name: String, stage: String) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_notifications_follow_state_transitions() {
+        let job = mock_job();
+        let mut state = job.state.lock().unwrap();
+        for (before, after, expected) in [
+            ("running", "blocked", Some(false)),
+            ("blocked", "blocked", None),
+            ("blocked", "unverified", Some(false)),
+            ("unverified", "unverified", None),
+            ("unverified", "running", None),
+            ("running", "cancelled", None),
+        ] {
+            assert_eq!(
+                deployment_notification(before, after, &state.view.items).map(|n| n.0),
+                expected
+            );
+        }
+        for item in &mut state.view.items {
+            item.status = "success".into();
+            item.action = "compile-release".into();
+            item.stage = "release".into();
+        }
+        assert!(
+            deployment_notification("running", "success", &state.view.items)
+                .unwrap()
+                .0
+        );
+        state.view.items[0].stage = "compile".into();
+        assert!(
+            !deployment_notification("running", "success", &state.view.items)
+                .unwrap()
+                .0
+        );
+        state.view.items[0].stage = "release".into();
+        state.view.items[0].status = "skipped".into();
+        assert!(
+            !deployment_notification("running", "success", &state.view.items)
+                .unwrap()
+                .0
+        );
+        assert!(deployment_notification("blocked", "cancelled", &state.view.items).is_none());
+    }
+
     #[test]
     fn maven_start_and_read_failures_are_distinct() {
         let reason = "SCM HTTP 200，错误码 -1：无权限";
@@ -1235,6 +1322,7 @@ mod tests {
     }
     fn mock_job_with_history(history: Option<JobHistory>) -> Arc<Job> {
         Arc::new(Job {
+            app: None,
             history,
             project: "1".into(),
             created: Instant::now(),

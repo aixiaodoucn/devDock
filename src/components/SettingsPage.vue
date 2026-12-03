@@ -213,6 +213,7 @@ watch(
       value.hbuilderxPath !== previous.hbuilderxPath ||
       value.terminal !== previous.terminal ||
       value.jdkPath !== previous.jdkPath ||
+      value.taskNotifications !== previous.taskNotifications ||
       value.nodeManager !== previous.nodeManager ||
       value.nvmDir !== previous.nvmDir ||
       value.fnmDir !== previous.fnmDir ||
@@ -332,6 +333,18 @@ watch(
                   label="默认 JDK 路径"
                   @error="emit('error', $event)"
                 />
+                <label for="task-notifications">
+                  任务通知
+                  <select
+                    id="task-notifications"
+                    v-model="draft.taskNotifications"
+                    :disabled="saving || busy"
+                  >
+                    <option value="all">全部通知</option>
+                    <option value="failure">仅失败时通知</option>
+                    <option value="off">关闭通知</option>
+                  </select>
+                </label>
                 <fieldset class="settings-node-fields form-stack" :disabled="saving || busy">
                   <div class="settings-node-heading">
                     <label for="settings-node-manager" class="field-label">公共 Node.js 环境</label>

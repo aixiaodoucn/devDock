@@ -4,6 +4,26 @@ use std::{
     path::{Path, PathBuf},
 };
 pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskNotifications {
+    #[default]
+    All,
+    Failure,
+    Off,
+}
+
+impl TaskNotifications {
+    pub fn allows(self, successful: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Failure => !successful,
+            Self::Off => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
@@ -15,6 +35,8 @@ pub struct Settings {
     pub theme: String,
     #[serde(default = "default_open_output_after_build")]
     pub open_output_after_build: bool,
+    #[serde(default)]
+    pub task_notifications: TaskNotifications,
     // 保留 aiTools/defaultAiToolId 字段兼容旧配置，现承载通用终端命令。
     #[serde(default)]
     pub ai_tools: Vec<AiTool>,
@@ -71,6 +93,7 @@ impl Default for Settings {
             jdk_path: String::new(),
             theme: default_theme(),
             open_output_after_build: default_open_output_after_build(),
+            task_notifications: TaskNotifications::default(),
             ai_tools: vec![],
             default_ai_tool_id: String::new(),
             node_manager: String::new(),
@@ -1213,6 +1236,35 @@ mod tests {
         let created = dir.path().join("new.json");
         atomic_write(&created, "{}").unwrap();
         assert!(created.is_file());
+    }
+    #[test]
+    fn task_notifications_default_filter_and_roundtrip() {
+        let legacy = r#"{"schemaVersion":1,"projects":[],"settings":{"hbuilderxPath":"","terminal":"Terminal","jdkPath":""}}"#;
+        let mut config = parse(legacy).unwrap();
+        assert_eq!(config.settings.task_notifications, TaskNotifications::All);
+        assert_eq!(
+            AppConfig::default().settings.task_notifications,
+            TaskNotifications::All
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for (mode, wire, success, failure) in [
+            (TaskNotifications::All, "all", true, true),
+            (TaskNotifications::Failure, "failure", false, true),
+            (TaskNotifications::Off, "off", false, false),
+        ] {
+            assert_eq!(mode.allows(true), success);
+            assert_eq!(mode.allows(false), failure);
+            config.settings.task_notifications = mode;
+            atomic_write(&path, &serialize(&config).unwrap()).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["settings"]["taskNotifications"], wire);
+            assert_eq!(parse(&text).unwrap().settings.task_notifications, mode);
+        }
+        let mut value = serde_json::to_value(config).unwrap();
+        value["settings"]["taskNotifications"] = "unknown".into();
+        assert!(parse(&value.to_string()).is_err());
     }
     #[test]
     fn output_preference_defaults_and_roundtrips() {

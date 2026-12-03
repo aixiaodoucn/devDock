@@ -36,6 +36,8 @@ cookie_store = "0.22.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "rustls", "form", "query", "charset"] }
 scraper = "0.24"
 tauri-plugin-updater = "2"
+# 2.5 起要求 Rust 1.90，项目最低支持 1.89。
+tauri-plugin-notification = "~2.4.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"

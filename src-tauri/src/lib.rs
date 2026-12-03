@@ -24,6 +24,7 @@ mod scm_deploy_history;
 mod scm_execution_history;
 mod sqlpad;
 mod system_tools;
+mod task_notification;
 mod tasks;
 mod terminal_launch;
 mod tray;
@@ -1199,6 +1200,7 @@ pub fn run() {
     app_identity::configure(context.config_mut(), cfg!(debug_assertions));
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::UpdateState::default())
         .manage(build_history::Store::default())
