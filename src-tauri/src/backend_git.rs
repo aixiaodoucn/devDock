@@ -6928,11 +6928,20 @@ mod tests {
         let tmp = tempdir().unwrap();
         let existing = tmp.path().join("existing worktree");
         let temporary = tmp.path().join("application worktree");
-        git(dir.path(), &["worktree", "add", existing.to_str().unwrap(), "test"]);
-        fs::write(dir.path().join(".git/info/exclude"), "ide-file\n").unwrap();
+        git(
+            dir.path(),
+            &["worktree", "add", existing.to_str().unwrap(), "test"],
+        );
+        // 使用空模板初始化仓库时，Git 不保证创建 info 目录。
+        let info = dir.path().join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join("exclude"), "ide-file\n").unwrap();
         fs::write(existing.join("ide-file"), "keep").unwrap();
         let saved = snapshot(&repo, "merge").unwrap();
-        assert_eq!(saved.existing_worktree_path.as_deref(), Some(canonical(&existing).unwrap().as_str()));
+        assert_eq!(
+            saved.existing_worktree_path.as_deref(),
+            Some(canonical(&existing).unwrap().as_str())
+        );
         fs::write(existing.join("file"), "dirty").unwrap();
         assert!(revalidate(&saved, "merge").is_err());
         git(&existing, &["restore", "file"]);
@@ -7816,27 +7825,34 @@ mod tests {
         );
     }
     #[test]
-    fn attached_target_and_stale_source_are_rejected() {
+    fn merge_rejects_stale_source_or_changed_worktree_and_preflight_rejects_duplicates() {
         let (dir, repo) = fixture();
         let saved = snapshot(&repo, "merge").unwrap();
         change(dir.path(), "changed source\n");
-        assert!(revalidate(&saved, "merge").is_err());
+        assert_eq!(
+            revalidate(&saved, "merge").unwrap_err(),
+            "仓库已变化，请重新准备操作"
+        );
+        // 干净的现有工作树可以复用，但在计划生成后才出现的工作树需要重新确认。
+        let saved = snapshot(&repo, "merge").unwrap();
         let external = tempdir().unwrap();
+        let worktree = external.path().join("test");
         git(
             dir.path(),
-            &[
-                "worktree",
-                "add",
-                external.path().join("test").to_str().unwrap(),
-                "test",
-            ],
+            &["worktree", "add", worktree.to_str().unwrap(), "test"],
         );
-        assert!(snapshot(&repo, "merge").is_err());
+        assert_eq!(
+            revalidate(&saved, "merge").unwrap_err(),
+            "仓库已变化，请重新准备操作"
+        );
         let mut duplicate = repo.clone();
         duplicate.id = "other-worktree".into();
-        duplicate.path = external.path().join("test").to_string_lossy().into();
+        duplicate.path = worktree.to_string_lossy().into();
         duplicate.development_branch = "test".into();
-        assert!(preflight(&[repo, duplicate], "switch").is_err());
+        assert_eq!(
+            preflight(&[repo, duplicate], "switch").err().unwrap(),
+            "存在重复 Git 根或仓库 id"
+        );
     }
     #[test]
     fn cancellation_stops_a_managed_query_without_modifying_files() {
