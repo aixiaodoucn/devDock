@@ -19,6 +19,31 @@ const repository: BackendRepository = {
 
 describe('后端 Git 与 SCM 桌面接口', () => {
   beforeEach(() => vi.resetAllMocks());
+  it.each(['log', 'project'] as const)('按 %s 类别读取 SCM 执行记录', async (kind) => {
+    vi.mocked(invoke).mockResolvedValueOnce([]);
+    await expect(api.scmExecutionHistory(kind)).resolves.toEqual([]);
+    expect(invoke).toHaveBeenCalledWith('scm_execution_history', { kind });
+  });
+  it.each(['log', 'project'] as const)(
+    '按 %s 类别获取详情、管理保留上限和删除记录',
+    async (kind) => {
+      const id = 'record-1';
+      const detail = { operation: 'scan', source: 'mcp', status: 'success' };
+      vi.mocked(invoke).mockResolvedValueOnce(detail);
+      await expect(api.scmExecutionDetail(kind, id)).resolves.toBe(detail);
+      expect(invoke).toHaveBeenLastCalledWith('scm_execution_detail', { kind, id });
+      vi.mocked(invoke).mockResolvedValueOnce(37);
+      await expect(api.scmHistoryLimit(kind)).resolves.toBe(37);
+      expect(invoke).toHaveBeenLastCalledWith('scm_history_limit', { kind });
+      vi.mocked(invoke).mockResolvedValueOnce(12);
+      await expect(api.scmSetHistoryLimit(kind, 12)).resolves.toBe(12);
+      expect(invoke).toHaveBeenLastCalledWith('scm_set_history_limit', { kind, limit: 12 });
+      await api.scmDeleteExecution(kind, id);
+      expect(invoke).toHaveBeenLastCalledWith('scm_delete_execution', { kind, id });
+      await api.scmClearHistory(kind);
+      expect(invoke).toHaveBeenLastCalledWith('scm_clear_history', { kind });
+    },
+  );
   it('创建 SCM 项目通过桌面命令加载选项并传递表单快照', async () => {
     await api.scmCreateProjectOptions();
     expect(invoke).toHaveBeenLastCalledWith('scm_create_project_options', undefined);

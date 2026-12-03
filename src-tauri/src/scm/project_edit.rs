@@ -29,6 +29,106 @@ pub struct EditOptions {
     revision: String,
 }
 
+#[derive(Default)]
+pub(crate) struct ProjectAudit {
+    pub project_name: Option<String>,
+    pub module_name: Option<String>,
+    // None 表示尚未确认任何步骤；成功但无差异用 Some([])。
+    pub changes: Option<Vec<FieldChange>>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FieldChange {
+    pub field: &'static str,
+    pub before: String,
+    pub after: String,
+}
+
+impl EditOptions {
+    fn choice_label(choices: &[Choice], id: &str) -> Option<String> {
+        let mut labels = choices
+            .iter()
+            .filter(|c| c.value == id)
+            .map(|c| c.label.trim());
+        let label = labels.next()?;
+        // 缺少或互相矛盾的名称不能作为审计证据，但也不阻止解除关联。
+        (!label.is_empty() && labels.all(|other| label == other)).then(|| label.to_owned())
+    }
+
+    fn module_name(&self, id: &str) -> Option<String> {
+        Self::choice_label(&self.options.modules, id)
+    }
+
+    fn project_type_label(&self, id: &str) -> String {
+        Self::choice_label(&self.options.types, id)
+            .filter(|s| s != id)
+            .map_or_else(|| id.to_owned(), |label| format!("{label} ({id})"))
+    }
+
+    fn module_change(&self, id: &str, remove: bool) -> FieldChange {
+        let label = self.module_name(id).unwrap_or_else(|| id.to_owned());
+        if remove {
+            FieldChange {
+                field: "removeModuleIds",
+                before: label,
+                after: String::new(),
+            }
+        } else {
+            FieldChange {
+                field: "addModuleIds",
+                before: String::new(),
+                after: label,
+            }
+        }
+    }
+
+    // 只比较 modifySmt 真正写入的字段；日期、隐藏控件和请求中的其他键不会进入历史。
+    fn changes(&self, target: &CreateInput, authors: &[String], branch: &str) -> Vec<FieldChange> {
+        let mut changes = Vec::new();
+        for (field, before, after) in [
+            ("name", self.input.name.as_str(), target.name.as_str()),
+            ("branchSuffix", &self.input.branch_suffix, branch),
+            ("details", &self.input.details, &target.details),
+            (
+                "projectType",
+                &self.input.project_type,
+                &target.project_type,
+            ),
+            ("user", &self.input.user, &target.user),
+        ] {
+            if before != after {
+                changes.push(FieldChange {
+                    field,
+                    before: if field == "projectType" {
+                        self.project_type_label(before)
+                    } else {
+                        before.into()
+                    },
+                    after: if field == "projectType" {
+                        self.project_type_label(after)
+                    } else {
+                        after.into()
+                    },
+                });
+            }
+        }
+        if self.authors != authors {
+            changes.push(FieldChange {
+                field: "authors",
+                before: self.authors.join(", "),
+                after: authors.join(", "),
+            });
+        }
+        changes.extend(
+            target
+                .modules
+                .iter()
+                .map(|id| self.module_change(id, false)),
+        );
+        changes
+    }
+}
+
 struct EditForm {
     data: EditOptions,
     // 保留原页字段，不接收前端传来的日期、等级或项目 ID。
@@ -182,7 +282,7 @@ impl CreateOptions {
 }
 
 impl EditForm {
-    fn payload(self, input: &CreateInput, authors: &[String], revision: &str) -> Result<Value> {
+    fn payload(&self, input: &CreateInput, authors: &[String], revision: &str) -> Result<Value> {
         if self.data.revision != revision {
             return Err("Conflict: 项目已被修改，请重新打开表单核对".into());
         }
@@ -242,16 +342,22 @@ impl Session {
         input: &CreateInput,
         authors: &[String],
         revision: &str,
+        audit: &mut ProjectAudit,
     ) -> Result<()> {
         // 在当前会话中重新 GET，权限、原值、候选项与 revision 均通过后才允许 POST。
-        let param = self
-            .edit_form(id)
-            .await?
-            .payload(input, authors, revision)?;
+        let form = self.edit_form(id).await?;
+        audit.project_name = Some(form.data.input.name.clone());
+        let param = form.payload(input, authors, revision)?;
+        let changes = form
+            .data
+            .changes(input, authors, input.branch_suffix.trim());
         let body = self
             .submit_form("/kpi/project/modifySmt", param.to_string(), "修改")
             .await?;
-        write_response(&body, "修改").map(|_| ())
+        write_response(&body, "修改")?;
+        audit.project_name = Some(input.name.clone());
+        audit.changes = Some(changes);
+        Ok(())
     }
 }
 
@@ -260,15 +366,18 @@ impl Runtime {
         self.project_form_session(async |s| Ok(s.edit_form(&id).await?.data))
             .await
     }
-    pub async fn update(
+    pub(crate) async fn update_audited(
         &self,
         id: String,
         input: CreateInput,
         authors: Vec<String>,
         revision: String,
+        audit: &mut ProjectAudit,
     ) -> Result<()> {
+        *audit = ProjectAudit::default();
         self.project_form_session(async |s| {
-            s.update_project(&id, &input, &authors, &revision).await
+            s.update_project(&id, &input, &authors, &revision, audit)
+                .await
         })
         .await
     }
@@ -325,6 +434,33 @@ mod tests {
             json!(["2"])
         );
     }
+    #[test]
+    fn desktop_diff_uses_the_accepted_payload_and_not_all_submitted_fields() {
+        let form = parse_edit(&page(), "11", "a").unwrap();
+        let data = &form.data;
+        let mut input = data.input.clone();
+        input.branch_suffix = " v1 ".into();
+        let diff = |input: &CreateInput, authors: &[String]| {
+            form.payload(input, authors, &data.revision).unwrap();
+            json!(data.changes(input, authors, input.branch_suffix.trim()))
+        };
+        assert_eq!(diff(&input, &data.authors), json!([]));
+        input.name = "更名".into();
+        input.user = "b".into();
+        input.details.clear();
+        input.project_type = "1".into();
+        assert_eq!(
+            diff(&input, &["b".into()]),
+            json!([
+                {"field":"name","before":"项目&测试","after":"更名"},
+                {"field":"details","before":" 说明 ","after":""},
+                {"field":"projectType","before":"三 (3)","after":"一 (1)"},
+                {"field":"user","before":"a","after":"b"},
+                {"field":"authors","before":"a, b","after":"b"}
+            ])
+        );
+    }
+
     #[test]
     fn refuses_stale_revision_invalid_choices_and_duplicate_modules() {
         let page = page();

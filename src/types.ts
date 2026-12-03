@@ -136,6 +136,47 @@ export interface McpCatalogTool {
   };
 }
 
+export type ScmHistoryKind = 'log' | 'project';
+export interface ScmHistorySummary {
+  operation: 'search' | 'scan' | 'create' | 'update' | 'removeModule';
+  source: 'mcp' | 'desktop';
+  status: 'success' | 'failure' | 'partial' | 'unknown';
+  projectId?: string;
+  projectName?: string;
+  moduleId?: string;
+  moduleName?: string;
+  keyword?: string;
+}
+export interface ScmHistoryRecord {
+  id: string;
+  timestamp: number;
+  summary: ScmHistorySummary;
+}
+export interface ScmHistoryDetail extends ScmHistorySummary {
+  changes?: Array<{ field: string; before: string; after: string }>;
+  logId?: 'info' | 'wf';
+  archiveHour?: string;
+  scope?: 'single' | 'first' | 'all';
+  targetIps?: string[];
+  failedTargetIps?: string[];
+  targetIds?: string[];
+  failedTargetIds?: string[];
+  returnedLines?: number;
+  logLines?: string[];
+  historyTruncated?: boolean;
+  countOnly?: boolean;
+  submittedFields?: string[];
+  moduleCount?: number;
+  addModuleCount?: number;
+  removeModuleCount?: number;
+  totalMatches?: number;
+  targetCount?: number;
+  successCount?: number;
+  failureCount?: number;
+  truncated?: boolean;
+  removedCount?: number;
+}
+
 export interface SqlpadExecutionSummary {
   id: string;
   canRerun?: boolean;

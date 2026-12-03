@@ -22,6 +22,9 @@ import type {
   BackendGitOperation,
   PomBlockChoice,
   LogMcpStatus,
+  ScmHistoryDetail,
+  ScmHistoryKind,
+  ScmHistoryRecord,
   SqlpadExecutionDetail,
   SqlpadExecutionSummary,
   SqlpadPendingApproval,
@@ -135,6 +138,24 @@ export const api = {
   },
   mcpToolCatalog() {
     return native<McpCatalogTool[]>('mcp_tool_catalog');
+  },
+  scmExecutionHistory(kind: ScmHistoryKind) {
+    return native<ScmHistoryRecord[]>('scm_execution_history', { kind });
+  },
+  scmExecutionDetail(kind: ScmHistoryKind, id: string) {
+    return native<ScmHistoryDetail>('scm_execution_detail', { kind, id });
+  },
+  scmHistoryLimit(kind: ScmHistoryKind) {
+    return native<number>('scm_history_limit', { kind });
+  },
+  scmSetHistoryLimit(kind: ScmHistoryKind, limit: number) {
+    return native<number>('scm_set_history_limit', { kind, limit });
+  },
+  scmDeleteExecution(kind: ScmHistoryKind, id: string) {
+    return native<void>('scm_delete_execution', { kind, id });
+  },
+  scmClearHistory(kind: ScmHistoryKind) {
+    return native<void>('scm_clear_history', { kind });
   },
   sqlpadExecutionHistory() {
     return native<SqlpadExecutionSummary[]>('sqlpad_execution_history');

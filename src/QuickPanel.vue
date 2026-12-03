@@ -13,6 +13,7 @@ import {
   Square,
 } from 'lucide-vue-next';
 import { api, desktop, type QuickPanelStatuses } from './api';
+import QuickProjectBranch from './components/QuickProjectBranch.vue';
 import { applyTheme } from './theme';
 import { stopMenuAction } from './actions';
 import { resolveAiTool } from './ai';
@@ -149,13 +150,10 @@ async function refresh(focus = false) {
     if (disposed || request !== requestId) return;
     config.value = next;
     loadError.value = '';
-    if (!initialized) {
-      expanded.value = next.projects[0] ? [next.projects[0].id] : [];
-      initialized = true;
-    } else
-      expanded.value = expanded.value.filter((id) =>
-        next.projects.some((project) => project.id === id),
-      );
+    initialized = true;
+    expanded.value = expanded.value.filter((id) =>
+      next.projects.some((project) => project.id === id),
+    );
   } catch (error) {
     if (!disposed && request === requestId) loadError.value = message(error);
   } finally {
@@ -270,6 +268,7 @@ onMounted(async () => {
           'quick-panel-opened',
           () => {
             query.value = '';
+            expanded.value = [];
             mcpError.value = '';
             void refreshServices();
             refresh(true);
@@ -396,6 +395,7 @@ onUnmounted(() => {
           </button>
         </div>
         <div v-if="isExpanded(project.id)" class="quick-actions">
+          <QuickProjectBranch :project="project" />
           <div v-for="action in projectActions(project)" :key="action.id" class="quick-action-line">
             <button
               class="quick-action"

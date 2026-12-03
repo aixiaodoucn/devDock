@@ -19,6 +19,7 @@ import ScmConnection from './ScmConnection.vue';
 import LogMcpConnection from './LogMcpConnection.vue';
 import SqlpadConnection from './SqlpadConnection.vue';
 import SqlpadExecutionHistory from './SqlpadExecutionHistory.vue';
+import ScmExecutionHistory from './ScmExecutionHistory.vue';
 import McpToolCatalog from './McpToolCatalog.vue';
 import PathInput from './PathInput.vue';
 import AiToolsEditor from './AiToolsEditor.vue';
@@ -48,10 +49,15 @@ const draft = ref(cloneSettings(props.settings));
 const terminalNotice = computed(() => terminalFeedback(draft.value.terminal));
 // 日志登录变化后重建卡片，立即丢弃旧会话令牌和在途请求。
 const logSessionRevision = ref(0);
+const SCM_HISTORY_TABS = [
+  { id: 'log', label: 'SCM 生产日志查询' },
+  { id: 'project', label: 'SCM 项目变更' },
+] as const;
 const MCP_TABS = [
   { id: 'connections', label: '连接与权限' },
   { id: 'catalog', label: '工具目录' },
-  { id: 'history', label: '执行记录' },
+  { id: 'history', label: 'SQLPad 执行记录' },
+  ...SCM_HISTORY_TABS,
 ] as const;
 const mcpTab = ref<(typeof MCP_TABS)[number]['id']>(MCP_TABS[0].id);
 function navigateMcpTabs(event: KeyboardEvent) {
@@ -523,6 +529,16 @@ watch(
               <SqlpadExecutionHistory v-if="mcpTab === 'history'" />
             </section>
             <section
+              v-for="tab in SCM_HISTORY_TABS"
+              :key="tab.id"
+              role="tabpanel"
+              :id="`mcp-${tab.id}-panel`"
+              :aria-labelledby="`mcp-${tab.id}-tab`"
+              :hidden="mcpTab !== tab.id"
+            >
+              <ScmExecutionHistory v-if="mcpTab === tab.id" :kind="tab.id" :label="tab.label" />
+            </section>
+            <section
               role="tabpanel"
               id="mcp-catalog-panel"
               aria-labelledby="mcp-catalog-tab"
@@ -677,7 +693,8 @@ watch(
 }
 .mcp-tabs {
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 0 18px;
   border-bottom: 1px solid var(--line);
 }
 .mcp-tabs button {

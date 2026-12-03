@@ -35,7 +35,7 @@ impl EditForm {
         project_revision(&self.original, &self.data.input, &self.data.authors, &ids)
     }
 
-    fn prepare_patch(&mut self, patch: &ProjectPatch) -> Result<Option<Value>> {
+    fn prepare_patch(&mut self, patch: &ProjectPatch) -> Result<Option<(Value, Vec<FieldChange>)>> {
         let ProjectPatch {
             changes,
             add_module_ids: add,
@@ -125,12 +125,13 @@ impl EditForm {
         let before = self.state_digest()?;
         target.modules.clone_from(add);
         let param = self.modify_param(&target, &authors, &target.branch_suffix);
+        let changes = self.data.changes(&target, &authors, &target.branch_suffix);
         // modifySmt 的 git_pids 只传新增项，回读模型则保留所有未动的关联。
         target.modules.clear();
         self.data.input = target;
         self.data.authors = authors;
         self.data.existing_modules.extend_from_slice(add);
-        Ok((self.state_digest()? != before).then_some(param))
+        Ok((self.state_digest()? != before).then_some((param, changes)))
     }
 }
 
@@ -141,9 +142,10 @@ impl Session {
         Ok((html, form))
     }
 
-    async fn patch_project(&self, patch: &ProjectPatch) -> Result<Value> {
+    async fn patch_project(&self, patch: &ProjectPatch, audit: &mut ProjectAudit) -> Result<Value> {
         let id = &patch.project_id;
         let (mut html, mut form) = self.edit_page(id).await?;
+        audit.project_name = Some(form.data.input.name.clone());
         let mut modify = form.prepare_patch(patch)?;
         // 在首次写入之前确认每个删除控件可用，避免先添加、再发现删除目标无效。
         for module in &patch.remove_module_ids {
@@ -162,14 +164,18 @@ impl Session {
                 }
             };
             let is_removal = modify.is_none();
-            let (path, param) = if let Some(param) = modify.take() {
-                ("/kpi/project/modifySmt", param)
+            let (path, param, changes) = if let Some((param, changes)) = modify.take() {
+                ("/kpi/project/modifySmt", param, changes)
             } else if let Some(module) = removals.next() {
-                let (param, _) =
+                let (param, _, _) =
                     unlink_payload(&html, id, module, &form.data.revision, &self.username)
                         .map_err(|e| if verified { failure() } else { e })?;
                 form.data.existing_modules.retain(|m| m != module);
-                ("/kpi/project/deleteMode", param)
+                (
+                    "/kpi/project/deleteMode",
+                    param,
+                    vec![form.data.module_change(module, true)],
+                )
             } else {
                 break;
             };
@@ -186,8 +192,12 @@ impl Session {
             if is_removal {
                 removed += 1;
             }
+            // 读回核对成功后才将历史名称推进到本步确认的项目名。
+            audit.project_name = Some(form.data.input.name.clone());
+            audit.changes.get_or_insert_with(Vec::new).extend(changes);
             verified = true;
         }
+        audit.changes.get_or_insert_with(Vec::new);
         Ok(json!({"projectId":id,"status":"updated","revision":form.data.revision}))
     }
 }
@@ -221,7 +231,7 @@ mod tests {
             (json!({"details":""}), json!(["a", "b"])),
         ] {
             let mut form = make();
-            let param = form
+            let (param, _) = form
                 .prepare_patch(&patch(&html, changes.clone()))
                 .unwrap()
                 .unwrap();
@@ -244,7 +254,10 @@ mod tests {
     }
 
     // 以本地脚本化响应检查真实 Session 的请求顺序、载荷与读回边界，不连接 SCM。
-    fn run(steps: Vec<(&'static str, String)>, patch: ProjectPatch) -> (Result<Value>, Vec<Value>) {
+    fn run(
+        steps: Vec<(&'static str, String)>,
+        patch: ProjectPatch,
+    ) -> (Result<Value>, Vec<Value>, ProjectAudit) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let base = Url::parse(&format!("http://{address}/")).unwrap();
@@ -297,12 +310,34 @@ mod tests {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        let result = tauri::async_runtime::block_on(session.patch_project(&patch));
+        let mut audit = ProjectAudit::default();
+        let result = tauri::async_runtime::block_on(session.patch_project(&patch, &mut audit));
         std::net::TcpStream::connect(address)
             .unwrap()
             .write_all(b"END\n")
             .unwrap();
-        (result, server.join().unwrap())
+        (result, server.join().unwrap(), audit)
+    }
+
+    #[test]
+    fn unchanged_patch_reports_empty_diff_without_posting() {
+        let initial = page();
+        let mut request = patch(&initial, json!({"name":"项目&测试"}));
+        request.add_module_ids.clear();
+        request.remove_module_ids.clear();
+        let (result, params, audit) = run(
+            vec![
+                ("GET /kpi/project/modify?id=11", initial),
+                (
+                    "GET /kpi/project/add",
+                    super::super::super::tests::FORM.into(),
+                ),
+            ],
+            request,
+        );
+        assert!(result.is_ok());
+        assert!(params.is_empty());
+        assert_eq!(json!(audit.changes), json!([]));
     }
 
     #[test]
@@ -315,7 +350,7 @@ mod tests {
         request.remove_module_ids.push("7".into());
         let read = "GET /kpi/project/modify?id=11";
         let delete = "POST /kpi/project/deleteMode";
-        let (result, params) = run(
+        let (result, params, audit) = run(
             vec![
                 (read, initial),
                 (
@@ -330,6 +365,10 @@ mod tests {
             request,
         );
         assert_eq!(result.unwrap_err(), "PartialUpdate:1");
+        assert_eq!(
+            json!(audit.changes),
+            json!([{"field":"removeModuleIds","before":"旧模块","after":""}])
+        );
         assert_eq!(
             params
                 .iter()
@@ -346,7 +385,9 @@ mod tests {
         const REMOVE: &str = "POST /kpi/project/deleteMode";
         let ok = r#"{"status":{"status_code":0}}"#;
         let initial = page();
-        let after_add = initial.replace(" 说明 ", "updated")
+        let after_add = initial
+            .replace("项目&amp;测试", "更名")
+            .replace(" 说明 ", "updated")
             + "<div><span><button class='del_mode' git_pid='2'></button></span></div>";
         let after_remove = after_add.replace(" git_pid='1'", "");
         for case in [
@@ -365,7 +406,7 @@ mod tests {
             } else {
                 initial.clone()
             };
-            let mut request = patch(&html, json!({"details":"updated"}));
+            let mut request = patch(&html, json!({"details":"updated", "name":"更名"}));
             let mut steps = vec![
                 (READ, html),
                 (
@@ -418,7 +459,27 @@ mod tests {
                     }
                 }
             }
-            let (result, params) = run(steps, request);
+            let (result, params, audit) = run(steps, request);
+            let renamed = matches!(case, "success" | "partial" | "delete_rejected");
+            assert_eq!(
+                audit.project_name.as_deref(),
+                Some(if renamed { "更名" } else { "项目&测试" }),
+                "{case}"
+            );
+            let mut expected = vec![];
+            if renamed {
+                expected.push(json!({"field":"name","before":"项目&测试","after":"更名"}));
+                expected.push(json!({"field":"details","before":" 说明 ","after":"updated"}));
+                expected.push(json!({"field":"addModuleIds","before":"","after":"新模块"}));
+            }
+            if matches!(case, "success" | "remove_only") {
+                expected.push(json!({"field":"removeModuleIds","before":"旧模块","after":""}));
+            }
+            assert_eq!(
+                json!(audit.changes),
+                json!((!expected.is_empty()).then_some(expected)),
+                "{case}"
+            );
             match case {
                 "success" => {
                     assert_eq!(
@@ -450,8 +511,13 @@ mod tests {
 }
 
 impl Runtime {
-    pub(crate) async fn patch_project(&self, patch: ProjectPatch) -> Result<Value> {
-        self.project_form_session(async |s| s.patch_project(&patch).await)
+    pub(crate) async fn patch_project_audited(
+        &self,
+        patch: ProjectPatch,
+        audit: &mut ProjectAudit,
+    ) -> Result<Value> {
+        *audit = ProjectAudit::default();
+        self.project_form_session(async |s| s.patch_project(&patch, audit).await)
             .await
     }
 }

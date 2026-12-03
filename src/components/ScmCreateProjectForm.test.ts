@@ -3,6 +3,7 @@ import { createApp, h, nextTick } from 'vue';
 import { afterEach, expect, it, vi } from 'vitest';
 import ScmCreateProjectForm from './ScmCreateProjectForm.vue';
 
+const LONG_MODULE_NAME = `支付-${'payment'.repeat(16)}-service`;
 const options = {
   users: [
     { value: 'dev', label: '开发' },
@@ -10,7 +11,7 @@ const options = {
   ],
   types: [{ value: 'feature', label: '需求' }],
   modules: [
-    { value: '1', label: '支付' },
+    { value: '1', label: LONG_MODULE_NAME },
     { value: '2', label: '仓库' },
   ],
   defaultUser: 'dev',
@@ -119,8 +120,20 @@ it('已有模块仅在二次确认后立即发出解除关联事件，取消保�
   await nextTick();
   const confirm = get<HTMLDialogElement>('[role=alertdialog]');
   expect(confirm.open).toBe(true);
-  expect(confirm.textContent).toMatch(/立即解除.*不会删除.*仓库/s);
-  confirm.querySelector<HTMLButtonElement>('[data-action=cancel]')!.click();
+  expect(get('#scm-unlink-module').textContent).toBe(LONG_MODULE_NAME);
+  expect(confirm.textContent).toContain('仅解除此模块与当前项目的关联，Git 仓库会保留');
+  expect(confirm.textContent).toContain('确认后立即生效，无需保存表单');
+  const cancelButton = get<HTMLButtonElement>('[role=alertdialog] [data-action=cancel]');
+  expect(document.activeElement).toBe(cancelButton);
+  confirm.dispatchEvent(new Event('cancel', { bubbles: true, cancelable: true }));
+  expect(confirm.open).toBe(false);
+  expect(document.activeElement).toBe(request);
+  expect(get<HTMLDialogElement>('.project-dialog').open).toBe(true);
+  request.click();
+  await nextTick();
+  cancelButton.click();
+  expect(confirm.open).toBe(false);
+  expect(document.activeElement).toBe(request);
   expect(remove).not.toHaveBeenCalled();
   expect(cancel).not.toHaveBeenCalled();
   request.click();

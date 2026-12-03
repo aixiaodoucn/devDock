@@ -193,6 +193,12 @@ a:focus-visible {
   outline: 3px solid var(--accent-border);
   outline-offset: 3px;
 }
+/* 确认弹框用文字下划线提示焦点，避免自动聚焦时出现蓝色外框。 */
+:is([role='alertdialog'], .confirm-modal, dialog.approval) button:focus-visible {
+  outline: none;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
 input:focus,
 select:focus,
 textarea:focus {

@@ -28,15 +28,14 @@ function onToggle(event: Event) {
 <template>
   <details @toggle="onToggle">
     <summary>
-      <span class="record-title">
-        <strong>{{ record.connection }}</strong>
-        <span class="record-status" :class="{ returned: record.hasResult }">{{
-          record.hasResult ? '已返回结果' : '未取得结果'
-        }}</span>
-      </span>
-      <span class="record-meta"
-        >{{ new Date(record.startedAt).toLocaleString() }} · <code>{{ record.tool }}</code></span
-      >
+      <strong>{{ record.connection }}</strong>
+      <span class="record-status" :class="{ returned: record.hasResult }">{{
+        record.hasResult ? '已返回结果' : '未取得结果'
+      }}</span>
+      <code>{{ record.tool }}</code>
+      <time :datetime="new Date(record.startedAt).toISOString()">{{
+        new Date(record.startedAt).toLocaleString('zh-CN', { hour12: false })
+      }}</time>
     </summary>
     <p v-if="loading" role="status">正在读取详情…</p>
     <div v-else-if="failed" role="alert">
@@ -64,15 +63,17 @@ function onToggle(event: Event) {
 </template>
 
 <style scoped>
-.record-meta {
-  color: var(--muted);
-  font-size: 12px;
+details {
+  min-width: 0;
 }
 summary {
-  display: grid;
-  grid-template-columns: 12px minmax(0, 1fr);
-  gap: 3px 8px;
-  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 0;
+  color: var(--muted);
+  font-size: 12px;
   cursor: pointer;
   overflow-wrap: anywhere;
   list-style: none;
@@ -91,14 +92,13 @@ summary::before {
 details[open] summary::before {
   transform: rotate(45deg);
 }
-.record-title {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 8px;
+summary strong {
+  color: var(--ink);
+  font-size: 14px;
 }
-.record-meta {
-  grid-column: 2;
+time {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
 }
 .record-status {
   font-size: 12px;

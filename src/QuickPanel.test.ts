@@ -10,6 +10,7 @@ vi.mock('./api', () => ({
   desktop: true,
   api: {
     load: vi.fn(),
+    gitBranch: vi.fn(),
     quickPanelStatuses: vi.fn(),
     quickPanelSetMcpEnabled: vi.fn(),
     runAction: vi.fn(),
@@ -71,6 +72,10 @@ async function flush() {
   for (let i = 0; i < 8; i++) await Promise.resolve();
   await nextTick();
 }
+async function toggleFirstProject(root: HTMLElement) {
+  root.querySelector<HTMLButtonElement>('.quick-project-toggle')!.click();
+  await nextTick();
+}
 async function mount() {
   const root = document.createElement('div');
   document.body.append(root);
@@ -90,6 +95,13 @@ describe('菜单栏快捷弹框', () => {
     vi.clearAllMocks();
     handlers.clear();
     vi.mocked(api.load).mockResolvedValue(config);
+    vi.mocked(api.gitBranch).mockResolvedValue('main');
+    vi.mocked(api.quickPanelStatuses).mockResolvedValue({
+      mcp: false,
+      projectScm: false,
+      logScm: false,
+      sqlpad: false,
+    });
     vi.mocked(api.runAction).mockResolvedValue('task-1');
     vi.mocked(api.openProjectTerminal).mockResolvedValue('task-1');
     vi.mocked(api.openProjectCommand).mockResolvedValue('task-2');
@@ -206,12 +218,84 @@ describe('菜单栏快捷弹框', () => {
       const open = () => handlers.get('quick-panel-opened')?.({ payload: null });
       open();
       await flush();
+      await toggleFirstProject(panel.root);
       expect(panel.root.querySelector<HTMLButtonElement>('.quick-action')?.disabled).toBe(false);
       open();
       await flush();
       finish({ mcp: false, projectScm: false, logScm: false, sqlpad: false });
       await flush();
       expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(4);
+    } finally {
+      panel.dispose();
+    }
+  });
+  it('首次显示和重新打开弹框时所有项目都收起', async () => {
+    const panel = await mount();
+    const states = () =>
+      Array.from(panel.root.querySelectorAll('.quick-project-toggle'), (button) =>
+        button.getAttribute('aria-expanded'),
+      );
+    try {
+      expect(states()).toEqual(['false', 'false']);
+      await toggleFirstProject(panel.root);
+      expect(states()).toEqual(['true', 'false']);
+      handlers.get('quick-panel-opened')?.({ payload: null });
+      await flush();
+      expect(states()).toEqual(['false', 'false']);
+    } finally {
+      panel.dispose();
+    }
+  });
+  it('展开才读分支，允许立即执行命令，重开后忽略上次读取', async () => {
+    const fullName = `feature/${'long-branch-name-'.repeat(12)}end`;
+    let finish!: (branch: string) => void;
+    vi.mocked(api.gitBranch)
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce(fullName);
+    const panel = await mount();
+    try {
+      expect(api.gitBranch).not.toHaveBeenCalled();
+      await toggleFirstProject(panel.root);
+      expect(api.gitBranch).toHaveBeenCalledExactlyOnceWith(node.path);
+      expect(panel.root.querySelector<HTMLButtonElement>('.quick-action')?.disabled).toBe(false);
+      await toggleFirstProject(panel.root);
+      expect(panel.root.querySelector('.quick-branch')).toBeNull();
+      await toggleFirstProject(panel.root);
+      finish('obsolete');
+      await flush();
+      const row = panel.root.querySelector<HTMLElement>('.quick-branch')!;
+      expect(row.title).toBe(fullName);
+      expect(row.textContent).toBe(fullName);
+    } finally {
+      panel.dispose();
+    }
+  });
+  it('按子仓库显示实际分支，单个仓库失败仍显示其他结果', async () => {
+    const subProjects = ['订单', '库存'].map((name, index) => ({
+      id: String(index),
+      name,
+      path: `/tmp/repo-${index}`,
+      remote: 'origin',
+      scmGitId: '',
+      scmModuleName: '',
+      developmentBranch: 'configured-dev',
+      testBranch: 'configured-test',
+    }));
+    vi.mocked(api.load).mockResolvedValueOnce({
+      ...config,
+      projects: [{ ...node, type: 'backend', subProjects }],
+    });
+    vi.mocked(api.gitBranch)
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValueOnce('release/next');
+    const panel = await mount();
+    try {
+      await toggleFirstProject(panel.root);
+      await flush();
+      expect(vi.mocked(api.gitBranch).mock.calls).toEqual(subProjects.map(({ path }) => [path]));
+      expect(panel.root.querySelector<HTMLElement>('.quick-branch')?.title).toBe(
+        '订单 · 分支读取失败；库存 · release/next',
+      );
     } finally {
       panel.dispose();
     }
@@ -305,6 +389,7 @@ describe('菜单栏快捷弹框', () => {
       expect(panel.root.querySelector('.quick-project-title small')?.textContent).toContain(
         'v16.20.2',
       );
+      await toggleFirstProject(panel.root);
       panel.root.querySelector<HTMLButtonElement>('.quick-action')!.click();
       await flush();
       expect(api.runAction).toHaveBeenCalledWith(fnm, fnm.commands[0], config.settings);
@@ -318,6 +403,7 @@ describe('菜单栏快捷弹框', () => {
     const panel = await mount();
     try {
       expect(panel.root.querySelector('.quick-project-title small')?.textContent).toContain('fnm');
+      await toggleFirstProject(panel.root);
       panel.root.querySelector<HTMLButtonElement>('.quick-action')!.click();
       await flush();
       expect(api.runAction).toHaveBeenCalledWith(node, node.commands[0], settings);
@@ -341,6 +427,7 @@ describe('菜单栏快捷弹框', () => {
   it('快捷执行复用项目完整配置，包括所选 nvm 版本', async () => {
     const panel = await mount();
     try {
+      await toggleFirstProject(panel.root);
       panel.root.querySelector<HTMLButtonElement>('.quick-action')!.click();
       await flush();
       expect(api.runAction).toHaveBeenCalledWith(node, node.commands[0], config.settings);
@@ -431,6 +518,7 @@ describe('菜单栏快捷弹框', () => {
     });
     const panel = await mount();
     try {
+      await toggleFirstProject(panel.root);
       panel.root.querySelector<HTMLButtonElement>('.quick-action')!.click();
       await flush();
       expect(panel.root.querySelector('[role="status"]')?.textContent).toContain('example-project');
@@ -454,6 +542,7 @@ describe('菜单栏快捷弹框', () => {
     });
     const panel = await mount();
     try {
+      await toggleFirstProject(panel.root);
       panel.root.querySelector<HTMLButtonElement>('.quick-action')!.click();
       await flush();
       expect(panel.root.querySelector('[role="status"]')?.textContent).toContain('Node 版本不存在');

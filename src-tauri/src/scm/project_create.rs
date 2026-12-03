@@ -30,6 +30,12 @@ pub struct CreateInput {
     modules: Vec<String>,
 }
 
+impl CreateInput {
+    pub(crate) fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+}
+
 struct Form {
     options: CreateOptions,
     level: String,
@@ -164,8 +170,14 @@ fn write_response(body: &str, action: &str) -> Result<Value> {
     Ok(res)
 }
 
-fn created_id(body: &str) -> Result<String> {
+fn confirmed_creation(
+    body: &str,
+    submitted_name: &str,
+    audit: &mut edit::ProjectAudit,
+) -> Result<String> {
     let res = write_response(body, "创建")?;
+    // 旧站点可确认创建却不返回 pid；名称取自这次实际提交的载荷。
+    audit.project_name = Some(submitted_name.trim().to_owned());
     let id = res["pid"]
         .as_str()
         .map(str::to_owned)
@@ -225,6 +237,7 @@ impl Session {
         &self,
         input: &CreateInput,
         authors: Option<&[String]>,
+        audit: &mut edit::ProjectAudit,
     ) -> Result<String> {
         let authors = authors.unwrap_or_else(|| std::slice::from_ref(&input.user));
         let param = self
@@ -237,7 +250,7 @@ impl Session {
         let body = self
             .submit_form("/kpi/project/addSmt", param, "创建")
             .await?;
-        let id = created_id(&body)?;
+        let id = confirmed_creation(&body, &input.name, audit)?;
         if !id.is_empty() {
             return Ok(id);
         }
@@ -316,9 +329,17 @@ impl Runtime {
         self.project_form_session(async |session| Ok(session.create_form().await?.options))
             .await
     }
-    pub async fn create(&self, input: CreateInput, authors: Option<Vec<String>>) -> Result<String> {
+    pub(crate) async fn create_audited(
+        &self,
+        input: CreateInput,
+        authors: Option<Vec<String>>,
+        audit: &mut edit::ProjectAudit,
+    ) -> Result<String> {
+        *audit = Default::default();
         self.project_form_session(async |session| {
-            session.create_project(&input, authors.as_deref()).await
+            session
+                .create_project(&input, authors.as_deref(), audit)
+                .await
         })
         .await
     }
@@ -418,16 +439,29 @@ mod tests {
     }
     #[test]
     fn requires_confirmed_success_and_valid_project_id() {
-        assert_eq!(
-            created_id(r#"{"status":{"status_code":"0"},"pid":123}"#).unwrap(),
-            "123"
-        );
-        assert_eq!(created_id(r#"{"status":{"status_code":0}}"#).unwrap(), "");
-        assert!(
-            created_id(r#"{"status":{"status_code":1,"status_reason":"名称重复"}}"#)
+        for (body, expected_id) in [
+            (r#"{"status":{"status_code":"0"},"pid":123}"#, "123"),
+            (r#"{"status":{"status_code":0}}"#, ""),
+        ] {
+            let mut audit = edit::ProjectAudit::default();
+            assert_eq!(
+                confirmed_creation(body, " 项目 ", &mut audit).unwrap(),
+                expected_id
+            );
+            assert_eq!(audit.project_name.as_deref(), Some("项目"));
+        }
+        for (body, reason) in [
+            (
+                r#"{"status":{"status_code":1,"status_reason":"名称重复"}}"#,
+                "名称重复",
+            ),
+            ("{}", "结果未确认"),
+        ] {
+            let mut audit = edit::ProjectAudit::default();
+            assert!(confirmed_creation(body, "未创建的名字", &mut audit)
                 .unwrap_err()
-                .contains("名称重复")
-        );
-        assert!(created_id("{}").is_err());
+                .contains(reason));
+            assert!(audit.project_name.is_none());
+        }
     }
 }

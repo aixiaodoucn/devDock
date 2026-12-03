@@ -1,7 +1,9 @@
 //! 在 MCP 协议层与 SCM 之间实施本机仓库映射授权，不向模型枚举整个工作台。
+mod execution_summary;
 mod preferences;
 use crate::log_bridge::{LocalStore, Record, Store};
 use crate::{config::Result, ensure_backend_window, log_mcp, scm, tasks};
+pub(crate) use execution_summary::record_desktop_project;
 use preferences::Preferences;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -135,13 +137,32 @@ fn resolve_ids<'a>(
     Ok(ids.into_iter().collect())
 }
 
+fn authorized_log_module<'a>(
+    catalog: &'a [(String, String)],
+    names: &BTreeSet<&str>,
+    module: &str,
+) -> Result<Option<&'a str>> {
+    resolve_ids(catalog, names, Some(module))
+        .map_err(|_| "模块不在当前已保存的后端仓库映射内".to_owned())?;
+    // 日志站点目录已校验 ID 唯一；保留完整模块名，包括命名空间。
+    Ok(catalog
+        .iter()
+        .find(|(id, _)| id == module)
+        .map(|(_, name)| name.as_str()))
+}
+
 fn field<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args.get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| "工具参数不完整".into())
 }
 
-async fn project_call(runtime: &scm::Runtime, tool: &str, args: Value) -> Result<Value> {
+async fn project_call(
+    runtime: &scm::Runtime,
+    tool: &str,
+    args: Value,
+    audit: &mut scm::project_create::edit::ProjectAudit,
+) -> Result<Value> {
     if tool == "scm_project_modules" {
         let id = field(&args, "projectId")?;
         // MCP 仅输出关联清单，不向客户端传递仓库地址或编辑表单。
@@ -168,10 +189,11 @@ async fn project_call(runtime: &scm::Runtime, tool: &str, args: Value) -> Result
         let project_id = field(&args, "projectId")?.to_owned();
         let module_id = field(&args, "moduleId")?.to_owned();
         runtime
-            .remove_module(
+            .remove_module_audited(
                 project_id.clone(),
                 module_id.clone(),
                 field(&args, "revision")?.into(),
+                audit,
             )
             .await?;
         return Ok(json!({"projectId":project_id,"moduleId":module_id}));
@@ -180,11 +202,11 @@ async fn project_call(runtime: &scm::Runtime, tool: &str, args: Value) -> Result
         "scm_create_project" => {
             let input =
                 serde_json::from_value(args["input"].clone()).map_err(|_| "项目参数无效")?;
-            Ok(json!({"projectId": runtime.create(input, None).await?}))
+            Ok(json!({"projectId": runtime.create_audited(input, None, audit).await?}))
         }
         "scm_update_project" => {
             let patch = serde_json::from_value(args).map_err(|_| "InvalidInput: 项目参数无效")?;
-            runtime.patch_project(patch).await
+            runtime.patch_project_audited(patch, audit).await
         }
         _ => Err("未知项目工具".into()),
     }
@@ -273,11 +295,28 @@ async fn dispatch(
             | "scm_update_project"
             | "scm_remove_project_module"
     ) {
-        return while_service_active(
+        let mut history = execution_summary::Pending::new(
+            (
+                execution_summary::project_request(tool, &args),
+                Default::default(),
+            ),
+            |(summary, audit)| {
+                if let Some(mut summary) = summary {
+                    execution_summary::attach_project_audit(&mut summary, audit);
+                    crate::scm_execution_history::record(&app, "project", summary);
+                }
+            },
+        );
+        let (summary, audit) = &mut history.summary;
+        let result = while_service_active(
             lease,
-            project_call(&app.state::<scm::Runtime>(), tool, args),
+            project_call(&app.state::<scm::Runtime>(), tool, args, audit),
         )
         .await;
+        if let Some(summary) = summary {
+            execution_summary::project_result(summary, &result);
+        }
+        return result;
     }
     if matches!(
         tool,
@@ -306,10 +345,51 @@ async fn dispatch(
         return crate::sqlpad::history::execute_recorded(&app, tool, prepared, None).await;
     }
     // 日志默认可返回原文；停用服务或切换日志账号时，在途查询也必须失效。
-    while_service_active(lease, dispatch_logs(&app, tool, &args)).await
+    let mut history = execution_summary::Pending::new(
+        (
+            execution_summary::log_request(tool, &args),
+            scm::prodlog::LogTargetAudit::default(),
+        ),
+        |(summary, audit)| {
+            if let Some(mut summary) = summary {
+                execution_summary::attach_log_targets(&mut summary, audit);
+                crate::scm_execution_history::record(&app, "log", summary);
+            }
+        },
+    );
+    let (summary, audit) = &mut history.summary;
+    let result = while_service_active(lease, async {
+        let scan_all = tool == "scan_prod_logs" && app.state::<Runtime>().0.lock().await.scan_all;
+        if scan_all && args["targetId"].is_null() {
+            if let Some(summary) = summary.as_mut() {
+                summary["scope"] = json!("all");
+            }
+        }
+        dispatch_logs(
+            &app,
+            tool,
+            &args,
+            scan_all,
+            summary.as_mut(),
+            audit,
+        )
+        .await
+    })
+    .await;
+    if let Some(summary) = summary {
+        execution_summary::log_result(summary, &result);
+    }
+    result
 }
 
-async fn dispatch_logs(app: &AppHandle, tool: &str, args: &Value) -> Result<Value> {
+async fn dispatch_logs(
+    app: &AppHandle,
+    tool: &str,
+    args: &Value,
+    scan_all: bool,
+    summary: Option<&mut Value>,
+    audit: &mut scm::prodlog::LogTargetAudit,
+) -> Result<Value> {
     let cfg = tasks::load(app).map_err(|_| "无法读取工作台映射".to_owned())?;
     let repos = cfg
         .projects
@@ -354,19 +434,19 @@ async fn dispatch_logs(app: &AppHandle, tool: &str, args: &Value) -> Result<Valu
                 .map_err(|_| "无法编码查询目标".into())
         }
         "search_prod_logs" | "scan_prod_logs" => {
-            let runtime = app.state::<Runtime>();
-            let scope = runtime.0.lock().await.scan_all;
             let module = field(args, "moduleId")?;
             // 直接调用 search 也必须重新检查当前映射；删除配置后不能继续查询。
             let names = repos
                 .map(|r| r.scm_module_name.trim())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if resolve_ids(&scm.log_modules().await?, &names, Some(module)).is_err() {
-                return Err("模块不在当前已保存的后端仓库映射内".into());
+            let catalog = scm.log_modules().await?;
+            let name = authorized_log_module(&catalog, &names, module)?;
+            if let (Some(summary), Some(name)) = (summary, name) {
+                summary["moduleName"] = json!(name);
             }
             if tool == "scan_prod_logs" {
-                let targets = scan_targets(scope, args)?;
+                let targets = scan_targets(scan_all, args)?;
                 let result = scm
                     .scan_prodlog(
                         module.into(),
@@ -378,6 +458,7 @@ async fn dispatch_logs(app: &AppHandle, tool: &str, args: &Value) -> Result<Valu
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         true,
+                        audit,
                     )
                     .await?;
                 return serde_json::to_value(result).map_err(|_| "无法编码查询结果".into());
@@ -393,6 +474,7 @@ async fn dispatch_logs(app: &AppHandle, tool: &str, args: &Value) -> Result<Valu
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     true,
+                    audit,
                 )
                 .await?;
             serde_json::to_value(result).map_err(|_| "无法编码查询结果".into())
@@ -621,6 +703,20 @@ pub async fn log_mcp_disable(app: AppHandle, window: WebviewWindow) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_history_uses_the_authorized_catalog_name() {
+        let catalog = vec![
+            ("7".into(), "team/service".into()),
+            ("9".into(), "other".into()),
+        ];
+        let names = BTreeSet::from(["service"]);
+        assert_eq!(
+            authorized_log_module(&catalog, &names, "7").unwrap(),
+            Some("team/service")
+        );
+        assert!(authorized_log_module(&catalog, &names, "9").is_err());
+    }
 
     #[test]
     fn quick_panel_mcp_rejects_other_windows_before_changing_state() {

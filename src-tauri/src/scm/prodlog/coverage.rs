@@ -80,6 +80,7 @@ impl LogRuntime {
         max_lines: usize,
         archive_hour: Option<String>,
         raw: bool,
+        audit: &mut LogTargetAudit,
     ) -> Result<ProdlogScan> {
         full_file::validate_scan_keyword(&keyword)?;
         if !numeric_id(&module_id)
@@ -159,6 +160,7 @@ impl LogRuntime {
                     (0..catalog.targets.len()).collect()
                 }
             };
+            audit.select(indices.iter().map(|&i| &catalog.targets[i]));
             let target_count = indices.len();
             let mut report = ProdlogScan {
                 module_id,
@@ -245,6 +247,7 @@ impl LogRuntime {
                             }
                         }
                         row.error = None;
+                        audit.succeeded(slot);
                         report.success_count += 1;
                     }
                 }
@@ -362,7 +365,10 @@ mod tests {
                                         entered.send(()).unwrap();
                                         gate.acquire().await.unwrap().forget();
                                     }
-                                    let output = if command.contains("'LONG'") {
+                                    let no_match = is_count && key == "private-2" && command.contains("'ERR'");
+                                    let output = if no_match {
+                                        "0\n".into()
+                                    } else if command.contains("'LONG'") {
                                         format!("INFO: 2025-01-01 00:00:00.001 LONG order=demo token=fixture\t{}\n", "长".repeat(400)).repeat(39) + "INFO: 2025-01-01 00:00:00.000 LONG old\n"
                                     } else if is_count {
                                         "3\n".to_owned()
@@ -374,7 +380,7 @@ mod tests {
                                     match key {
                                         "private-3" if command.contains("'ERR'") => json!({"status":{"status_code":17},"message":"private diagnostic"}).to_string(),
                                         "private-4" if command.contains("'ERR'") => {status = 503; "private diagnostic".into()},
-                                        _ => json!({"status":{"status_code":0},"results":[{"ip":format!("192.0.2.{}",key.strip_prefix("private-").unwrap()),"user":"demo","module_name":"sample","return_code":0,"truncated":false,"output":output}]}).to_string(),
+                                        _ => json!({"status":{"status_code":0},"results":[{"ip":format!("192.0.2.{}",key.strip_prefix("private-").unwrap()),"user":"demo","module_name":"sample","return_code":i32::from(no_match),"truncated":false,"output":output}]}).to_string(),
                                     }
                                 }
                             };
@@ -399,8 +405,8 @@ mod tests {
                 state.loaded = true;
                 state.session = Some(session);
             }
-            let scan = |module: &str, id, limit| {
-                runtime.scan_prodlog(module.into(), id, "info".into(), "ERR".into(), limit, None, false)
+            let scan = async |module: &str, id, limit| {
+                runtime.scan_prodlog(module.into(), id, "info".into(), "ERR".into(), limit, None, false, &mut LogTargetAudit::default()).await
             };
             let all = scan("7", ScanTargets::All, 3).await.unwrap();
             assert_eq!(
@@ -421,8 +427,22 @@ mod tests {
                 assert_eq!(view["latestMatches"][i], json!({"timestamp": timestamp, "targetId": all.targets[slot].target_id, "line": format!("INFO: {timestamp} ERR GOOD sample")}));
             }
             assert_eq!(view["latestMatches"].as_array().unwrap().len(), 3);
+            let mut audit = LogTargetAudit::default();
+            let counts = runtime.scan_prodlog("7".into(), ScanTargets::All, "info".into(), "ERR".into(), 0, None, true, &mut audit).await.unwrap();
+            assert_eq!(counts.targets[1].total_matches, Some(0));
+            assert_eq!(json!(audit.ips().collect::<Vec<_>>()), json!(["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"]));
+            assert_eq!(json!(audit.failed_ips().collect::<Vec<_>>()), json!(["192.0.2.3", "192.0.2.4"]));
+            let wire = serde_json::to_string(&counts).unwrap();
+            for local in ["192.0.2.", "targetIps", "failedTargetIps"] {
+                assert!(!wire.contains(local));
+            }
+            let mut audit = LogTargetAudit::default();
+            let failed = runtime.search_prodlog("7".into(), all.targets[2].target_id.clone(), "info".into(), "ERR".into(), 1, None, true, &mut audit).await;
+            assert!(failed.is_err());
+            assert_eq!(json!(audit.ips().collect::<Vec<_>>()), json!(["192.0.2.3"]));
+            assert_eq!(json!(audit.failed_ips().collect::<Vec<_>>()), json!(["192.0.2.3"]));
             // 第四台在首批任务后才调度，仍须索取样本并参与并列排序。
-            let late = runtime.scan_prodlog("7".into(), ScanTargets::All, "info".into(), "GOOD".into(), 5, None, true).await.unwrap();
+            let late = runtime.scan_prodlog("7".into(), ScanTargets::All, "info".into(), "GOOD".into(), 5, None, true, &mut LogTargetAudit::default()).await.unwrap();
             assert_eq!(serde_json::to_value(&late).unwrap()["latestMatches"][4]["targetId"], late.targets[3].target_id);
             assert!(all.targets[2..]
                 .iter()
@@ -461,6 +481,7 @@ mod tests {
                     50,
                     None,
                     true,
+                    &mut LogTargetAudit::default(),
                 )
                 .await
                 .unwrap();
@@ -476,13 +497,13 @@ mod tests {
                     && lines.iter().map(String::len).sum::<usize>() <= SAMPLE_BYTES
             );
 
-            let complete = runtime.scan_prodlog("7".into(), ScanTargets::All, "info".into(), "GOOD".into(), 0, None, true).await.unwrap();
+            let complete = runtime.scan_prodlog("7".into(), ScanTargets::All, "info".into(), "GOOD".into(), 0, None, true, &mut LogTargetAudit::default()).await.unwrap();
             assert!(complete.complete && complete.target_count == 4 && complete.success_count == 4 && complete.failure_count == 0 && complete.total_matches == 12);
             assert!(complete.targets.iter().all(|row| row.lines.is_empty() && row.total_matches == Some(3)));
 
             // 人工推进时钟，超过总预算时必须保留未排到的第四台机器。
             let scanning = runtime.clone();
-            let expired = tokio::spawn(async move {scanning.scan_prodlog("7".into(), ScanTargets::All, "wf".into(), "WAIT".into(), 0, None, true).await});
+            let expired = tokio::spawn(async move {scanning.scan_prodlog("7".into(), ScanTargets::All, "wf".into(), "WAIT".into(), 0, None, true, &mut LogTargetAudit::default()).await});
             for _ in 0..CONCURRENCY { assert!(tokio::time::timeout(Duration::from_secs(3), started.recv()).await.unwrap().is_some()); }
             tokio::time::pause();
             tokio::time::advance(SCAN_BUDGET + Duration::from_secs(1)).await;
@@ -503,6 +524,7 @@ mod tests {
                         0,
                         None,
                         false,
+                        &mut LogTargetAudit::default(),
                     )
                     .await
             });

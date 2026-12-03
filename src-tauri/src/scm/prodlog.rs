@@ -6,6 +6,7 @@ use super::{
     SESSION_EXPIRED,
 };
 pub(crate) use coverage::ScanTargets;
+pub(crate) use full_file::validate_scan_keyword;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -29,6 +30,32 @@ static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 pub struct LogOption {
     pub id: String,
     pub label: String,
+}
+
+/// 本机历史沿用授权清单的顺序。已选中但未完成的实例也保留在失败清单中。
+#[derive(Default)]
+pub(crate) struct LogTargetAudit {
+    targets: Vec<(IpAddr, bool)>,
+}
+
+impl LogTargetAudit {
+    fn select<'a>(&mut self, targets: impl Iterator<Item = &'a Target>) {
+        self.targets = targets.map(|t| (t.ip, false)).collect();
+    }
+
+    fn succeeded(&mut self, slot: usize) {
+        self.targets[slot].1 = true;
+    }
+
+    pub(crate) fn ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.targets.iter().map(|&(ip, _)| ip)
+    }
+
+    pub(crate) fn failed_ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.targets
+            .iter()
+            .filter_map(|&(ip, ok)| (!ok).then_some(ip))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -307,6 +334,7 @@ impl LogRuntime {
         max_lines: usize,
         archive_hour: Option<String>,
         raw: bool,
+        audit: &mut LogTargetAudit,
     ) -> Result<ProdlogSearch> {
         archive_hour
             .as_deref()
@@ -330,6 +358,7 @@ impl LogRuntime {
                 .iter()
                 .find(|t| t.id == target_id)
                 .ok_or(INVALID_TARGET)?;
+            audit.select(std::iter::once(target));
             let found = full_file::scan_one(
                 session,
                 &cat,
@@ -341,6 +370,7 @@ impl LogRuntime {
                 raw,
             )
             .await?;
+            audit.succeeded(0);
             let scope = SearchScope {
                 module_id,
                 target_id,
@@ -506,28 +536,35 @@ mod tests {
             );
             let catalog = runtime.resolve_prodlog("7".into()).await.unwrap();
             let target = &catalog.targets[0].id;
-            let search = |log: &str, hour: Option<String>, raw| {
-                runtime.search_prodlog(
-                    "7".into(),
-                    target.clone(),
-                    log.into(),
-                    keyword.into(),
-                    1,
-                    hour,
-                    raw,
-                )
-            };
-            assert!(search("info", Some("2023-02-29-00".into()), false)
-                .await
-                .unwrap_err()
-                .starts_with("InvalidInput:"));
-            let result = search("info", None, false).await.unwrap();
+            let search =
+                async |log: &str, hour: Option<String>, raw, audit: &mut LogTargetAudit| {
+                    runtime
+                        .search_prodlog(
+                            "7".into(),
+                            target.clone(),
+                            log.into(),
+                            keyword.into(),
+                            1,
+                            hour,
+                            raw,
+                            audit,
+                        )
+                        .await
+                };
+            let mut audit = LogTargetAudit::default();
+            assert!(
+                search("info", Some("2023-02-29-00".into()), false, &mut audit)
+                    .await
+                    .unwrap_err()
+                    .starts_with("InvalidInput:")
+            );
+            let result = search("info", None, false, &mut audit).await.unwrap();
             assert_eq!(json!(result.scope)["fileScope"], "fullFile");
             assert!(json!(result.scope).get("tailLines").is_none());
             assert_eq!(json!(result.scope).get("archiveHour"), Some(&Value::Null));
             assert_eq!(result.lines, vec!["[敏感内容已隐藏]"]);
             assert!(result.truncated);
-            let archive = search("wf", Some("2024-02-29-23".into()), true)
+            let archive = search("wf", Some("2024-02-29-23".into()), true, &mut audit)
                 .await
                 .unwrap();
             assert_eq!(json!(archive.scope)["archiveHour"], "2024-02-29-23");
@@ -539,7 +576,7 @@ mod tests {
             );
             assert!(archive.truncated);
             assert_eq!(
-                search("wf", Some("2024-02-29-23".into()), true)
+                search("wf", Some("2024-02-29-23".into()), true, &mut audit)
                     .await
                     .unwrap_err(),
                 INVALID_TARGET

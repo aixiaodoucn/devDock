@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { api } from '../api';
+import ExecutionDeleteDialog from './ExecutionDeleteDialog.vue';
 import SqlpadExecutionDetails from './SqlpadExecutionDetails.vue';
 import type { SqlpadExecutionSummary } from '../types';
 
@@ -15,6 +16,8 @@ const limitLoading = ref(false);
 const limitError = ref(false);
 const actionError = ref('');
 const pending = ref<{ kind: 'delete'; id: string } | { kind: 'clear' } | null>(null);
+const deleteDialog = ref<InstanceType<typeof ExecutionDeleteDialog> | null>(null);
+const refreshButton = ref<HTMLButtonElement | null>(null);
 const saving = ref(false);
 const busy = computed(() => loading.value || saving.value || rerunningId.value !== null);
 const validLimit = computed(
@@ -51,6 +54,11 @@ async function saveLimit() {
   } finally {
     saving.value = false;
   }
+}
+
+function requestDelete(id: string, event: MouseEvent) {
+  pending.value = { kind: 'delete', id };
+  deleteDialog.value?.open(event.currentTarget as HTMLButtonElement);
 }
 
 async function confirmRemoval() {
@@ -93,7 +101,12 @@ async function refresh() {
   loading.value = true;
   failed.value = false;
   try {
-    records.value = await api.sqlpadExecutionHistory();
+    const history = await api.sqlpadExecutionHistory();
+    // 历史记录按「来源 · 库名 [连接 ID]」保存，列表和重跑提示只展示库名。
+    records.value = history.map((record) => ({
+      ...record,
+      connection: record.connection.replace(/^https?:\/\/\S+ · (.*) \[[^\]]+\]$/u, '$1'),
+    }));
   } catch {
     // 读取失败时不显示旧连接的数据，也不泄露底层错误详情。
     records.value = [];
@@ -115,7 +128,15 @@ onMounted(() => {
         <h3>SQLPad 执行记录</h3>
         <p class="history-note">本机保存查询的实际 SQL 和返回的业务数据。</p>
       </div>
-      <button class="button small" type="button" :disabled="busy" @click="refresh">刷新记录</button>
+      <button
+        ref="refreshButton"
+        class="button small"
+        type="button"
+        :disabled="busy"
+        @click="refresh"
+      >
+        刷新记录
+      </button>
     </header>
     <div class="history-actions retention">
       <label
@@ -197,29 +218,21 @@ onMounted(() => {
           class="button small"
           type="button"
           :disabled="busy"
-          @click="pending = { kind: 'delete', id: record.id }"
+          @click="requestDelete(record.id, $event)"
         >
           删除
-        </button>
-      </div>
-      <div
-        v-if="pending?.kind === 'delete' && pending.id === record.id"
-        class="history-actions confirm-delete"
-        role="group"
-        aria-label="确认删除记录"
-      >
-        <span>删除这条执行记录后无法恢复。</span>
-        <button type="button" class="button small" :disabled="busy" @click="pending = null">
-          取消
-        </button>
-        <button type="button" class="button small danger" :disabled="busy" @click="confirmRemoval">
-          确认删除
         </button>
       </div>
       <small v-if="record.canRerun !== true" :id="`rerun-reason-${record.id}`"
         >此记录缺少安全重新执行所需的信息。</small
       >
     </div>
+    <ExecutionDeleteDialog
+      ref="deleteDialog"
+      :confirm="confirmRemoval"
+      :fallback="refreshButton"
+      @cancel="pending = null"
+    />
   </section>
 </template>
 
@@ -252,7 +265,6 @@ onMounted(() => {
   padding: 12px 0;
   border-top: 1px solid var(--line);
 }
-.confirm-delete,
 .history-row small {
   grid-column: 1 / -1;
 }

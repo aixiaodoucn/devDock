@@ -8,8 +8,18 @@ pub(super) fn unlink_payload(
     module: &str,
     revision: &str,
     account: &str,
-) -> Result<(Value, String)> {
-    let mut form = parse_edit(html, project, account)?;
+) -> Result<(Value, String, Option<String>)> {
+    let form = parse_edit(html, project, account)?;
+    unlink_form_payload(form, html, project, module, revision)
+}
+
+fn unlink_form_payload(
+    mut form: EditForm,
+    html: &str,
+    project: &str,
+    module: &str,
+    revision: &str,
+) -> Result<(Value, String, Option<String>)> {
     if form.data.revision != revision {
         return Err("Conflict: 项目已变化，请重新读取编辑选项".into());
     }
@@ -67,16 +77,18 @@ pub(super) fn unlink_payload(
         &form.data.authors,
         &form.data.existing_modules,
     )?;
-    Ok((param, next))
+    Ok((param, next, form.data.module_name(module)))
 }
 
 impl Runtime {
-    pub async fn remove_module(
+    pub(crate) async fn remove_module_audited(
         &self,
         project_id: String,
         module_id: String,
         revision: String,
+        audit: &mut ProjectAudit,
     ) -> Result<String> {
+        *audit = ProjectAudit::default();
         if !numeric_id(&project_id) || !numeric_id(&module_id) {
             return Err("InvalidInput: 项目和模块 ID 必须是数字".into());
         }
@@ -84,8 +96,11 @@ impl Runtime {
             let html = session
                 .get("/kpi/project/modify", &[("id", &project_id)])
                 .await?;
-            let (param, next) =
-                unlink_payload(&html, &project_id, &module_id, &revision, &session.username)?;
+            let form = parse_edit(&html, &project_id, &session.username)?;
+            audit.project_name = Some(form.data.input.name.clone());
+            let (param, next, name) =
+                unlink_form_payload(form, &html, &project_id, &module_id, &revision)?;
+            audit.module_name = name;
             let body = session
                 .submit_form("/kpi/project/deleteMode", param.to_string(), "解除模块关联")
                 .await?;
@@ -107,10 +122,11 @@ mod tests {
     fn unlinks_only_the_selected_association_in_the_current_revision() {
         let html = fixture();
         let revision = parse_edit(&html, "11", "a").unwrap().data.revision;
-        let (param, next) = unlink_payload(&html, "11", "1", &revision, "a").unwrap();
+        let (param, next, name) = unlink_payload(&html, "11", "1", &revision, "a").unwrap();
         let after = html.replace(" git_pid='1'", "");
         assert_eq!(next, parse_edit(&after, "11", "a").unwrap().data.revision);
         assert_ne!(next, revision);
+        assert_eq!(name.as_deref(), Some("旧模块"));
         assert_eq!(param, json!({"id":11,"git_pid":"1","mode":"1"}));
         for (project, module, version) in [
             ("12", "1", revision.as_str()),

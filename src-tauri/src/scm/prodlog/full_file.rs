@@ -23,7 +23,7 @@ enum Query {
     Sample(usize),
 }
 
-pub(super) fn validate_scan_keyword(keyword: &str) -> Result<()> {
+pub(crate) fn validate_scan_keyword(keyword: &str) -> Result<()> {
     validate_keyword(keyword)?;
     // -e 后的模式由单引号包裹；ASCII 双引号与逗号是普通数据，不允许单引号或控制字符。
     if !keyword

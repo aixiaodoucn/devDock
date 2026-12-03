@@ -21,6 +21,7 @@ mod project_git;
 mod scm;
 mod scm_deploy;
 mod scm_deploy_history;
+mod scm_execution_history;
 mod sqlpad;
 mod system_tools;
 mod tasks;
@@ -405,7 +406,22 @@ async fn scm_create_project(
     authors: Option<Vec<String>>,
 ) -> Result<String> {
     ensure_backend_window(&window)?;
-    app.state::<scm::Runtime>().create(input, authors).await
+    let module_count = input.module_count();
+    let mut audit = Default::default();
+    let result = app
+        .state::<scm::Runtime>()
+        .create_audited(input, authors, &mut audit)
+        .await;
+    log_access::record_desktop_project(
+        &app,
+        "create",
+        result.as_deref().ok(),
+        None,
+        Some(module_count),
+        audit,
+        &result,
+    );
+    result
 }
 #[tauri::command]
 async fn scm_edit_project_options(
@@ -426,9 +442,22 @@ async fn scm_update_project(
     revision: String,
 ) -> Result<()> {
     ensure_backend_window(&window)?;
-    app.state::<scm::Runtime>()
-        .update(project_id, input, authors, revision)
-        .await
+    let module_count = input.module_count();
+    let mut audit = Default::default();
+    let result = app
+        .state::<scm::Runtime>()
+        .update_audited(project_id.clone(), input, authors, revision, &mut audit)
+        .await;
+    log_access::record_desktop_project(
+        &app,
+        "update",
+        Some(&project_id),
+        None,
+        Some(module_count),
+        audit,
+        &result,
+    );
+    result
 }
 #[tauri::command]
 async fn scm_remove_project_module(
@@ -439,9 +468,21 @@ async fn scm_remove_project_module(
     revision: String,
 ) -> Result<String> {
     ensure_backend_window(&window)?;
-    app.state::<scm::Runtime>()
-        .remove_module(project_id, module_id, revision)
-        .await
+    let mut audit = Default::default();
+    let result = app
+        .state::<scm::Runtime>()
+        .remove_module_audited(project_id.clone(), module_id.clone(), revision, &mut audit)
+        .await;
+    log_access::record_desktop_project(
+        &app,
+        "removeModule",
+        Some(&project_id),
+        Some(&module_id),
+        None,
+        audit,
+        &result,
+    );
+    result
 }
 #[tauri::command]
 async fn scm_project_modules(
@@ -1205,6 +1246,7 @@ pub fn run() {
                 _ => {}
             }
             app.manage(deploy_history);
+            app.manage(scm_execution_history::Store::new(&dir));
             *app.state::<StartupLogs>().0.lock().unwrap() = logs;
             // tray 初始化失败明确终止启动，避免主窗口隐藏后应用失联。
             tray::init(app.handle())?;
@@ -1259,6 +1301,12 @@ pub fn run() {
             log_access::log_mcp_token,
             db_approval::sqlpad_pending_approval,
             db_approval::sqlpad_decide_approval,
+            scm_execution_history::scm_execution_history,
+            scm_execution_history::scm_execution_detail,
+            scm_execution_history::scm_history_limit,
+            scm_execution_history::scm_set_history_limit,
+            scm_execution_history::scm_delete_execution,
+            scm_execution_history::scm_clear_history,
             sqlpad::history::sqlpad_execution_history,
             sqlpad::history::sqlpad_execution_detail,
             sqlpad::history::sqlpad_history_limit,

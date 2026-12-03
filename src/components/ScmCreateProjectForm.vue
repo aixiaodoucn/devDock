@@ -66,13 +66,22 @@ onBeforeUnmount(() => {
   confirmation.value?.close();
   dialog.value?.close();
 });
-function requestRemoval(id: string) {
+const cancelRemovalButton = ref<HTMLButtonElement>();
+let removalTrigger: HTMLButtonElement | undefined;
+async function requestRemoval(id: string, event: MouseEvent) {
   if (props.disabled || !existingModules.value.has(id)) return;
+  removalTrigger = event.currentTarget as HTMLButtonElement;
   pendingModule.value = id;
+  // 让完整模块名先进入对话框的无障碍描述，再打开模态层。
+  await nextTick();
+  if (pendingModule.value !== id || confirmation.value?.open) return;
   confirmation.value?.showModal();
+  cancelRemovalButton.value?.focus();
 }
 function closeConfirmation() {
   confirmation.value?.close();
+  removalTrigger?.focus();
+  removalTrigger = undefined;
   pendingModule.value = '';
 }
 function confirmRemoval() {
@@ -258,7 +267,7 @@ function removeModule(value: string) {
                     type="button"
                     class="button small"
                     :aria-label="`解除关联 ${moduleLabels.get(id) || id}`"
-                    @click="requestRemoval(id)"
+                    @click="requestRemoval(id, $event)"
                   >
                     解除关联
                   </button>
@@ -329,19 +338,19 @@ function removeModule(value: string) {
       ref="confirmation"
       role="alertdialog"
       class="confirmation"
-      aria-label="确认解除模块关联"
-      aria-describedby="scm-unlink-note"
+      aria-labelledby="scm-unlink-title"
+      aria-describedby="scm-unlink-module scm-unlink-scope scm-unlink-timing"
       @cancel.stop.prevent="closeConfirmation"
     >
-      <h3>解除模块关联？</h3>
-      <p id="scm-unlink-note">
-        将立即解除「{{ moduleLabels.get(pendingModule) || pendingModule }}」与本项目的关联，不会删除
-        Git 仓库。无需保存表单。
-      </p>
+      <h3 id="scm-unlink-title">解除模块关联？</h3>
+      <strong id="scm-unlink-module">{{ moduleLabels.get(pendingModule) || pendingModule }}</strong>
+      <p id="scm-unlink-scope">仅解除此模块与当前项目的关联，Git 仓库会保留。</p>
+      <p id="scm-unlink-timing">确认后立即生效，无需保存表单。</p>
       <div class="actions">
         <button
+          ref="cancelRemovalButton"
           type="button"
-          class="button small"
+          class="button"
           data-action="cancel"
           autofocus
           @click="closeConfirmation"
@@ -349,7 +358,7 @@ function removeModule(value: string) {
           取消</button
         ><button
           type="button"
-          class="button small"
+          class="button danger"
           data-action="confirm"
           :disabled="disabled"
           @click="confirmRemoval"
@@ -508,19 +517,42 @@ legend small {
   font-size: 12px;
 }
 .confirmation {
-  width: min(25rem, calc(100vw - 32px));
-  padding: 18px;
+  width: min(27rem, calc(100vw - 32px));
+  padding: 20px;
 }
 .confirmation h3 {
   margin: 0;
+  font-size: 18px;
 }
-.confirmation p {
-  font-size: 13px;
-  line-height: 1.6;
+.confirmation strong {
+  display: block;
+  margin: 14px 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  font: 600 14px/1.5 var(--mono);
   overflow-wrap: anywhere;
 }
-.confirmation [data-action='confirm'] {
-  color: var(--danger);
+.confirmation p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.confirmation p + p {
+  margin-top: 4px;
+}
+.confirmation .actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.confirmation .button.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, black);
+  border-color: var(--danger);
 }
 fieldset {
   min-width: 0;
