@@ -117,10 +117,20 @@ beforeEach(() => vi.clearAllMocks());
 it('任务通知默认全部，保存时提交当前选择', async () => {
   const panel = mount();
   try {
-    const selector = '#task-notifications';
-    expect(panel.root.querySelector<HTMLSelectElement>(selector)!.value).toBe('all');
+    const radios = Array.from(
+      panel.root.querySelectorAll<HTMLInputElement>(
+        'input[type="radio"][name="task-notifications"]',
+      ),
+    );
+    expect(radios.map((radio) => radio.value)).toEqual(['all', 'failure', 'off']);
+    expect(radios[0].checked).toBe(true);
+    expect(panel.root.querySelector('#task-notifications-help')?.textContent).toContain(
+      'SCM 编译部署',
+    );
     for (const mode of ['failure', 'off', 'all']) {
-      await change(panel.root, selector, mode);
+      radios.find((radio) => radio.value === mode)!.click();
+      await flush();
+      expect(radios.filter((radio) => radio.checked).map((radio) => radio.value)).toEqual([mode]);
       panel.submit();
       expect(panel.save).toHaveBeenLastCalledWith(
         expect.objectContaining({ taskNotifications: mode }),
@@ -727,26 +737,29 @@ it.each([
   { status: 'success', totalMatches: 23, returnedLines: 0, logLines: [] },
   { status: 'failure', totalMatches: 0 },
   { status: 'success', returnedLines: 8 },
-] satisfies Partial<ScmHistoryDetail>[])('缺少正文时保留已知查询信息 $status $returnedLines', async (fields) => {
-  const summary = { operation: 'scan', source: 'mcp', status: fields.status } as const;
-  vi.mocked(api.scmExecutionHistory).mockResolvedValue([{ id: 'empty', timestamp: 1, summary }]);
-  vi.mocked(api.scmExecutionDetail).mockResolvedValue({ ...summary, ...fields });
-  const panel = mount();
-  try {
-    await flush();
-    const log = await openScmTab(panel.root, 'log');
-    const row = log.querySelector('details')!;
-    await toggleScm(row);
-    expect(row.textContent).toContain('未保存日志正文');
-    expect(row.textContent).not.toMatch(/无匹配|累计匹配 0/);
-    if (fields.status === 'failure') expect(row.textContent).toContain('查询失败');
-    if (fields.returnedLines != null)
-      expect(row.textContent).toContain(`查询返回 ${fields.returnedLines} 行`);
-    if (fields.totalMatches === 23) expect(row.textContent).toContain('累计匹配 23');
-  } finally {
-    panel.dispose();
-  }
-});
+] satisfies Partial<ScmHistoryDetail>[])(
+  '缺少正文时保留已知查询信息 $status $returnedLines',
+  async (fields) => {
+    const summary = { operation: 'scan', source: 'mcp', status: fields.status } as const;
+    vi.mocked(api.scmExecutionHistory).mockResolvedValue([{ id: 'empty', timestamp: 1, summary }]);
+    vi.mocked(api.scmExecutionDetail).mockResolvedValue({ ...summary, ...fields });
+    const panel = mount();
+    try {
+      await flush();
+      const log = await openScmTab(panel.root, 'log');
+      const row = log.querySelector('details')!;
+      await toggleScm(row);
+      expect(row.textContent).toContain('未保存日志正文');
+      expect(row.textContent).not.toMatch(/无匹配|累计匹配 0/);
+      if (fields.status === 'failure') expect(row.textContent).toContain('查询失败');
+      if (fields.returnedLines != null)
+        expect(row.textContent).toContain(`查询返回 ${fields.returnedLines} 行`);
+      if (fields.totalMatches === 23) expect(row.textContent).toContain('累计匹配 23');
+    } finally {
+      panel.dispose();
+    }
+  },
+);
 
 it('项目历史区分已确认的差异和提交字段，解除记录优先展示模块名', async () => {
   const base = { operation: 'update', source: 'mcp' } as const;

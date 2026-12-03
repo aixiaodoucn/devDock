@@ -49,6 +49,11 @@ const draft = ref(cloneSettings(props.settings));
 const terminalNotice = computed(() => terminalFeedback(draft.value.terminal));
 // 日志登录变化后重建卡片，立即丢弃旧会话令牌和在途请求。
 const logSessionRevision = ref(0);
+const NOTIFICATION_MODES = {
+  all: '全部通知',
+  failure: '仅失败时通知',
+  off: '关闭通知',
+} satisfies Record<Settings['taskNotifications'], string>;
 const SCM_HISTORY_TABS = [
   { id: 'log', label: 'SCM 生产日志查询' },
   { id: 'project', label: 'SCM 项目变更' },
@@ -333,18 +338,28 @@ watch(
                   label="默认 JDK 路径"
                   @error="emit('error', $event)"
                 />
-                <label for="task-notifications">
-                  任务通知
-                  <select
-                    id="task-notifications"
-                    v-model="draft.taskNotifications"
-                    :disabled="saving || busy"
-                  >
-                    <option value="all">全部通知</option>
-                    <option value="failure">仅失败时通知</option>
-                    <option value="off">关闭通知</option>
-                  </select>
-                </label>
+                <fieldset
+                  class="task-notifications"
+                  aria-describedby="task-notifications-help"
+                  :disabled="saving || busy"
+                >
+                  <legend class="field-label">任务通知</legend>
+                  <div class="notification-options">
+                    <label v-for="(label, mode) in NOTIFICATION_MODES" :key="mode">
+                      <input
+                        v-model="draft.taskNotifications"
+                        type="radio"
+                        name="task-notifications"
+                        :value="mode"
+                      />
+                      {{ label }}
+                    </label>
+                  </div>
+                  <p id="task-notifications-help" class="field-help">
+                    本地 App 构建和 SCM 编译部署成功或失败时发送系统通知。SCM
+                    任务暂停待核实或有阶段未执行时也会提醒；主动取消不提醒。
+                  </p>
+                </fieldset>
                 <fieldset class="settings-node-fields form-stack" :disabled="saving || busy">
                   <div class="settings-node-heading">
                     <label for="settings-node-manager" class="field-label">公共 Node.js 环境</label>
@@ -772,6 +787,22 @@ watch(
 }
 .settings-terminal-fields > label:last-child {
   grid-column: 3 / -1;
+}
+.task-notifications {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.notification-options {
+  display: flex;
+  gap: 12px;
+  margin-top: 6px;
+}
+.notification-options label {
+  flex-direction: row;
+  align-items: center;
+  white-space: nowrap;
 }
 .settings-node-fields {
   min-width: 0;
