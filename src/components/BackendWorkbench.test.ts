@@ -3268,8 +3268,8 @@ it('工具栏按顺序提供六个 Git 操作', async () => {
     const buttons = toolbar.querySelectorAll('button');
     expect([...buttons].map((item) => item.textContent?.trim())).toEqual([
       'pull(current)',
-      'checkout(dev)',
       'push(current)',
+      'checkout(dev)',
       'checkout(test)',
       'checkout(master)',
       'merge(dev->test)',

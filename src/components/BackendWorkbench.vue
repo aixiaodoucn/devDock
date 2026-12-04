@@ -1422,13 +1422,6 @@ onBeforeUnmount(() => {
           pull(current)
         </button>
         <button
-          class="button small tone-change"
-          :disabled="!!switchDisabledReason"
-          :title="switchDisabledReason || '获取远端并预检，确认计划后切换开发分支。'"
-          @click="prepare('switch')"
-        >
-          checkout(dev)</button
-        ><button
           class="button small tone-caution"
           :disabled="!!pushCurrentDisabledReason"
           :title="
@@ -1438,6 +1431,13 @@ onBeforeUnmount(() => {
           @click="prepare('push-current')"
         >
           push(current)</button
+        ><button
+          class="button small tone-change"
+          :disabled="!!switchDisabledReason"
+          :title="switchDisabledReason || '获取远端并预检，确认计划后切换开发分支。'"
+          @click="prepare('switch')"
+        >
+          checkout(dev)</button
         ><button
           class="button small tone-change"
           :disabled="!!switchTestDisabledReason"
