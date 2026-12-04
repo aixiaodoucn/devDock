@@ -549,7 +549,7 @@ it('只为无 Git ID 仓库查远端，手动刷新与操作结束复用范围�
       status: 'success',
       repositories: [],
     });
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     click(panel.root, '确认执行计划');
     await flush();
@@ -670,16 +670,14 @@ it('Git 确认计划保留分支文字与标签，不提供点击复制', async 
   vi.stubGlobal('navigator', { clipboard: { writeText } });
   const panel = await ready();
   try {
-    click(panel.root, '推送开发分支到远程');
+    click(panel.root, 'push(current)');
     await flush();
     const rows = [...panel.root.querySelectorAll<HTMLElement>('.plan-branch')];
     expect(rows.map((row) => row.querySelector('span')?.textContent)).toEqual([
       '当前分支：',
-      '本地开发分支：',
       '目标远程分支：',
     ]);
     expect(rows.map((row) => row.querySelector('code')?.textContent)).toEqual([
-      'develop',
       'develop',
       'origin/develop',
     ]);
@@ -756,10 +754,10 @@ it('拉取当前分支只预检勾选仓库，不按开发分支切换或推送'
   try {
     click(panel.root, '取消全选');
     await flush();
-    expect(button(panel.root, '拉取当前分支').disabled).toBe(true);
+    expect(button(panel.root, 'pull(current)').disabled).toBe(true);
     click(panel.root, '全选');
     await flush();
-    click(panel.root, '拉取当前分支');
+    click(panel.root, 'pull(current)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
       'example',
@@ -772,7 +770,7 @@ it('拉取当前分支只预检勾选仓库，不按开发分支切换或推送'
     expect(api.executeBackendGit).not.toHaveBeenCalled();
     click(panel.root, '确认执行计划');
     await flush();
-    expect(panel.task).toHaveBeenCalledWith('task', '拉取当前分支');
+    expect(panel.task).toHaveBeenCalledWith('task', 'pull(current)');
   } finally {
     panel.close();
   }
@@ -792,7 +790,7 @@ it('切换master不依赖测试目标，预检后确认执行且不采用合并�
       checkbox.dispatchEvent(new Event('change'));
       await flush();
     }
-    click(panel.root, '切换master分支');
+    click(panel.root, 'checkout(master)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
       'example',
@@ -801,7 +799,7 @@ it('切换master不依赖测试目标，预检后确认执行且不采用合并�
       false,
       false,
     );
-    expect(panel.root.querySelector('.plan')?.textContent).toContain('切换master分支');
+    expect(panel.root.querySelector('.plan')?.textContent).toContain('checkout(master)');
     expect(panel.root.querySelector('.plan')?.textContent).toContain('只允许快进');
     expect(panel.root.querySelector('.plan')?.textContent).toContain('执行时重新获取远端');
     expect([...panel.root.querySelectorAll('.plan-branch code')].at(-1)?.textContent).toBe(
@@ -811,7 +809,7 @@ it('切换master不依赖测试目标，预检后确认执行且不采用合并�
     click(panel.root, '确认执行计划');
     await flush();
     expect(api.executeBackendGit).toHaveBeenCalledExactlyOnceWith('plan');
-    expect(panel.task).toHaveBeenCalledWith('task', '切换master分支');
+    expect(panel.task).toHaveBeenCalledWith('task', 'checkout(master)');
   } finally {
     panel.close();
   }
@@ -829,13 +827,13 @@ it('切换master在工作区脏或保存期间不可执行', async () => {
       );
       click(panel.root, '刷新仓库');
       await flush();
-      expect(button(panel.root, '切换master分支').disabled).toBe(true);
-      click(panel.root, '切换master分支');
+      expect(button(panel.root, 'checkout(master)').disabled).toBe(true);
+      click(panel.root, 'checkout(master)');
       expect(api.prepareBackendGit).not.toHaveBeenCalled();
     }
     panel.saving.value = true;
     await flush();
-    expect(button(panel.root, '切换master分支').disabled).toBe(true);
+    expect(button(panel.root, 'checkout(master)').disabled).toBe(true);
   } finally {
     panel.close();
   }
@@ -979,7 +977,7 @@ it('仅开发 SCM ID 时只请求开发模块、清空旧测试分支并禁止�
     await flush();
     expect(panel.root.textContent).toContain('映射已保存');
     expect(panel.root.querySelector('[data-test]')).toBeNull();
-    for (const name of ['切换到测试分支', '合并到测试分支']) {
+    for (const name of ['checkout(test)', 'merge(dev->test)']) {
       expect(button(panel.root, name).disabled).toBe(true);
       expect(button(panel.root, name).title).toContain('请填写测试 SCM 项目 ID');
       click(panel.root, name);
@@ -1090,11 +1088,13 @@ it.each(['', 'develop'])('测试分支为 %j 时合并仍被拦截，开发切�
   );
   const panel = await ready(initial);
   try {
-    click(panel.root, '合并到测试分支');
+    click(panel.root, 'merge(dev->test)');
     await flush();
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
-    expect(button(panel.root, '合并到测试分支').title).toContain('明确且不同的开发分支和测试分支');
-    click(panel.root, '切换开发分支');
+    expect(button(panel.root, 'merge(dev->test)').title).toContain(
+      '明确且不同的开发分支和测试分支',
+    );
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledWith(
       'example',
@@ -1155,7 +1155,7 @@ it.each(['path', 'remote'] as const)('外部改变仓库 %s 后重新匹配 SCM 
       developmentBranch: 'develop',
       scmGitId: '42',
     });
-    expect(button(panel.root, '切换开发分支').title).toContain('等待保存确认');
+    expect(button(panel.root, 'checkout(dev)').title).toContain('等待保存确认');
   } finally {
     panel.close();
   }
@@ -1163,7 +1163,7 @@ it.each(['path', 'remote'] as const)('外部改变仓库 %s 后重新匹配 SCM 
 it('连续外部原地更新使用独立快照并移除失效计划', async () => {
   const panel = await ready();
   try {
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(panel.root.textContent).toContain('确认执行计划');
     panel.project.value.subProjects[0].name = 'Renamed';
@@ -1234,7 +1234,7 @@ it('新增仓库加入选择、删除仓库剔除，保留取消选择且排除�
     await flush();
     const checkboxes = panel.root.querySelectorAll<HTMLInputElement>('.repository-title input');
     expect([...checkboxes].map((node) => node.checked)).toEqual([false, true]);
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledWith(
       'example',
@@ -1256,7 +1256,7 @@ it('同项目外部更新后忽略尚未完成的旧预检', async () => {
   );
   const panel = await ready();
   try {
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     panel.project.value = { ...fixture(), subProjects: [] };
     await flush();
@@ -1296,7 +1296,7 @@ it('外部结构更新不冒充精确保存回执，失败保留 SCM 草稿和�
     await flush();
     expect(panel.root.textContent).toContain('等待保存确认');
     expect(panel.root.textContent).not.toContain('映射已保存');
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     panel.saving.value = false;
     await flush();
@@ -1395,7 +1395,7 @@ it.each([true, false])(
     });
     const panel = await ready();
     try {
-      click(panel.root, '合并到测试分支');
+      click(panel.root, 'merge(dev->test)');
       await flush();
       const text = panel.root.querySelector('.plan')?.textContent || '';
       expect(text.includes('先快进同步远端最新代码')).toBe(syncTestBranch);
@@ -1409,14 +1409,7 @@ it.each([true, false])(
 
 it.each([
   ['落后且当前在开发分支', 'develop', 'remote-dev', true, false, '先快进同步本地开发分支'],
-  [
-    '落后且当前在其他分支',
-    'main',
-    'remote-dev',
-    true,
-    false,
-    '直接合并预检确认的远端开发分支提交',
-  ],
+  ['落后且当前在其他分支', 'main', 'remote-dev', true, false, '直接合并预检确认的远端开发分支提交'],
   ['领先', 'main', 'remote-dev', false, false, '开发分支已有本地未推送提交'],
   ['一致', 'main', 'local-dev', false, false, '开发分支已与远端同步'],
   ['无远端开发分支', 'main', '', false, false, '使用本地已提交的开发代码'],
@@ -1453,9 +1446,9 @@ it.each([
     });
     const panel = await ready();
     try {
-      expect(button(panel.root, '合并到测试分支').disabled).toBe(false);
-      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(currentBranch !== 'develop');
-      click(panel.root, '合并到测试分支');
+      expect(button(panel.root, 'merge(dev->test)').disabled).toBe(false);
+      expect(button(panel.root, 'push(current)').disabled).toBe(false);
+      click(panel.root, 'merge(dev->test)');
       await flush();
       const detail = panel.root.querySelector('[data-development-sync]');
       if (notice) expect(detail?.textContent).toContain(notice);
@@ -1466,7 +1459,7 @@ it.each([
       expect(panel.root.querySelector('.plan')?.textContent).toContain('合并来源：develop');
       expect(api.executeBackendGit).not.toHaveBeenCalled();
       click(panel.root, '取消计划');
-      click(panel.root, '切换开发分支');
+      click(panel.root, 'checkout(dev)');
       await flush();
       expect(panel.root.querySelector('[data-development-sync]')).toBeNull();
     } finally {
@@ -1485,13 +1478,13 @@ it.each(['dirty', 'merging', 'rebasing'] as const)(
     );
     const panel = await ready();
     try {
-      expect(button(panel.root, '合并到测试分支').disabled).toBe(false);
-      expect(button(panel.root, '切换开发分支').disabled).toBe(true);
-      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
+      expect(button(panel.root, 'merge(dev->test)').disabled).toBe(false);
+      expect(button(panel.root, 'checkout(dev)').disabled).toBe(true);
+      expect(button(panel.root, 'push(current)').disabled).toBe(true);
       currentBranch = 'develop';
       click(panel.root, '刷新仓库');
       await flush();
-      expect(button(panel.root, '合并到测试分支').disabled).toBe(true);
+      expect(button(panel.root, 'merge(dev->test)').disabled).toBe(true);
     } finally {
       panel.close();
     }
@@ -1513,7 +1506,7 @@ it.each([undefined, '/example/user worktree'])(
     });
     const panel = await ready();
     try {
-      click(panel.root, '合并到测试分支');
+      click(panel.root, 'merge(dev->test)');
       await flush();
       const repositoryPlan = panel.root.querySelector('.plan li')!;
       if (existingWorktreePath) {
@@ -1807,7 +1800,7 @@ beforeEach(() => {
         root: repository.path,
         commonDir: '',
         currentBranch:
-          operation === 'push-dev' || operation === 'push-test'
+          operation === 'push-current' || operation === 'push-test'
             ? repository.developmentBranch
             : 'main',
         sourceSha: 'abc123',
@@ -1816,7 +1809,7 @@ beforeEach(() => {
             ? 'main'
             : operation === 'switch-master'
               ? 'master'
-              : operation === 'switch' || operation === 'push-dev'
+              : operation === 'switch' || operation === 'push-current'
                 ? repository.developmentBranch
                 : repository.testBranch,
         targetSha: 'def',
@@ -1835,7 +1828,7 @@ beforeEach(() => {
 });
 it('预检不执行，push 默认关闭，确认后执行且与保存互斥', async () => {
   const panel = await ready();
-  click(panel.root, '切换开发分支');
+  click(panel.root, 'checkout(dev)');
   await flush();
   expect(api.prepareBackendGit).toHaveBeenCalledWith(
     'example',
@@ -1881,7 +1874,7 @@ it('映射字段只读且没有保存映射按钮，SCM 自动保存不导出凭
       /password|session|username|fixture-user/,
     );
     expect(panel.root.textContent).toContain('等待保存确认');
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     panel.project.value = panel.save.mock.calls[0][0];
     await flush();
@@ -1943,7 +1936,7 @@ it('切换项目忽略旧计划并清理监听', async () => {
     }),
   );
   const panel = await ready();
-  click(panel.root, '切换开发分支');
+  click(panel.root, 'checkout(dev)');
   await flush();
   panel.project.value = { ...fixture(), id: 'other' };
   await flush();
@@ -1974,7 +1967,7 @@ it('监听异步注册晚于卸载时立即清理', async () => {
 });
 it('事件乱序响应不会把成功覆盖为旧的运行状态', async () => {
   const panel = await ready();
-  click(panel.root, '切换开发分支');
+  click(panel.root, 'checkout(dev)');
   await flush();
   click(panel.root, '确认执行计划');
   await flush();
@@ -2006,7 +1999,7 @@ it('清除前须明确确认，成功后关闭已删除的结果并刷新待处�
   vi.mocked(api.backendClearGitOperations).mockResolvedValue(['plan']);
   const panel = await ready();
   try {
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     vi.mocked(api.backendGitState).mockResolvedValueOnce({
       planId: 'plan',
@@ -2203,7 +2196,7 @@ it('保存中与预检中均禁止重复提交操作，合并默认不推送', a
   const panel = await ready();
   panel.saving.value = true;
   await flush();
-  click(panel.root, '切换开发分支');
+  click(panel.root, 'checkout(dev)');
   expect(api.prepareBackendGit).not.toHaveBeenCalled();
   panel.saving.value = false;
   await flush();
@@ -2213,9 +2206,9 @@ it('保存中与预检中均禁止重复提交操作，合并默认不推送', a
       resolve = done;
     }),
   );
-  click(panel.root, '合并到测试分支');
+  click(panel.root, 'merge(dev->test)');
   await flush();
-  click(panel.root, '合并到测试分支');
+  click(panel.root, 'merge(dev->test)');
   expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
   expect(api.prepareBackendGit).toHaveBeenLastCalledWith(
     'example',
@@ -2376,7 +2369,7 @@ it('执行中的仓库显示等待执行说明，不显示内部 pending 状态'
   });
   const panel = await ready();
   try {
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     click(panel.root, '确认执行计划');
     await flush();
@@ -2430,7 +2423,7 @@ it('预检失败可重试，恢复 paused 只显示结果不直接执行', async
     expect(completeButton.disabled).toBe(true);
     expect(api.executeBackendGit).not.toHaveBeenCalled();
     vi.mocked(api.prepareBackendGit).mockRejectedValueOnce(new Error('fetch failed'));
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(panel.root.textContent).toContain('fetch failed');
     click(panel.root, '已手工解决，完成处理');
@@ -2442,7 +2435,8 @@ it('预检失败可重试，恢复 paused 只显示结果不直接执行', async
     expect(panel.root.textContent).toContain('当前仓库需自行推送');
     const confirmation = [...panel.root.querySelectorAll('label')]
       .find(
-        (label) => label.textContent?.trim() === '已解决所有冲突并暂存，或已完成合并提交且工作树干净',
+        (label) =>
+          label.textContent?.trim() === '已解决所有冲突并暂存，或已完成合并提交且工作树干净',
       )!
       .querySelector('input')!;
     confirmation.checked = true;
@@ -2573,11 +2567,11 @@ it('开发源子集只展示与预检关联仓库，自动保存保留全部配�
       unrelated,
     ]);
     expect(panel.root.textContent).toContain('等待保存确认');
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     panel.project.value = panel.save.mock.calls[0][0];
     await flush();
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledWith(
       'example',
@@ -2594,7 +2588,7 @@ it('开发源子集只展示与预检关联仓库，自动保存保留全部配�
 it('修改测试源保留开发范围并要求加载测试目标，修改开发源立刻清空范围与计划', async () => {
   const panel = await ready();
   try {
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(panel.root.querySelector('.plan')).not.toBeNull();
     input(panel.root, '.scm-projects label:nth-child(2) input', '789');
@@ -2602,22 +2596,22 @@ it('修改测试源保留开发范围并要求加载测试目标，修改开发�
     expect(panel.root.querySelector('.plan')).toBeNull();
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(1);
     expect(panel.save).not.toHaveBeenCalled();
-    expect(button(panel.root, '合并到测试分支').title).toContain('请重新加载模块并等待自动保存');
-    expect(button(panel.root, '切换开发分支').disabled).toBe(true);
+    expect(button(panel.root, 'merge(dev->test)').title).toContain('请重新加载模块并等待自动保存');
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(true);
     click(panel.root, '加载模块');
     await flush();
     panel.project.value = panel.save.mock.calls.at(-1)![0];
     await flush();
-    expect(button(panel.root, '切换开发分支').disabled).toBe(false);
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(false);
     input(panel.root, '.scm-projects label:nth-child(1) input', '789');
     await flush();
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(0);
-    expect(button(panel.root, '切换开发分支').title).toContain('请先加载当前开发 SCM');
+    expect(button(panel.root, 'checkout(dev)').title).toContain('请先加载当前开发 SCM');
   } finally {
     panel.close();
   }
 });
-it.each(['合并到测试分支', '切换到测试分支'])(
+it.each(['merge(dev->test)', 'checkout(test)'])(
   '%s 预检后清空测试 ID 立即隐藏测试分支并清除计划，开发加载清空全部旧测试目标',
   async (operation) => {
     const initial = fixture();
@@ -2649,7 +2643,7 @@ it.each(['合并到测试分支', '切换到测试分支'])(
       expect(panel.root.querySelector('[data-test]')).toBeNull();
       expect(panel.root.querySelector('.plan')).toBeNull();
       vi.mocked(api.prepareBackendGit).mockClear();
-      for (const name of ['切换到测试分支', '合并到测试分支']) {
+      for (const name of ['checkout(test)', 'merge(dev->test)']) {
         expect(button(panel.root, name).disabled).toBe(true);
         click(panel.root, name);
       }
@@ -2690,9 +2684,9 @@ it('缺失测试匹配清空目标并警告，开发切换仍可预检', async (
     expect(panel.root.querySelector<HTMLElement>('[data-test]')!.textContent).toBe('未配置');
     panel.project.value = panel.save.mock.calls[0][0];
     await flush();
-    expect(button(panel.root, '切换开发分支').disabled).toBe(false);
-    expect(button(panel.root, '合并到测试分支').disabled).toBe(true);
-    expect(button(panel.root, '合并到测试分支').title).toContain('明确且不同');
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(false);
+    expect(button(panel.root, 'merge(dev->test)').disabled).toBe(true);
+    expect(button(panel.root, 'merge(dev->test)').title).toContain('明确且不同');
   } finally {
     panel.close();
   }
@@ -2715,7 +2709,7 @@ it('开发 URL 歧义与未匹配模块提示维护路径，保留所有配置�
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(0);
     expect(panel.root.textContent).toContain('核对');
     expect(panel.root.textContent).toContain('添加');
-    expect(button(panel.root, '切换开发分支').disabled).toBe(true);
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(true);
     expect(panel.project.value.subProjects).toEqual(initial.subProjects);
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
   } finally {
@@ -2739,7 +2733,7 @@ it('已加载范围的新增外部仓库自动匹配并保存，普通状态刷�
       ),
     ).toEqual(['develop', 'develop']);
     expect(panel.save).toHaveBeenCalledOnce();
-    expect(button(panel.root, '切换开发分支').title).toContain('等待保存确认');
+    expect(button(panel.root, 'checkout(dev)').title).toContain('等待保存确认');
     panel.project.value = panel.save.mock.calls[0][0];
     await flush();
     click(panel.root, '刷新仓库');
@@ -2809,7 +2803,7 @@ it('加载使用配置 remote 的最新状态，自动保存失败保留分支�
       scmGitId: '77',
       developmentBranch: 'feature/latest',
     });
-    expect(button(panel.root, '切换开发分支').title).toContain('等待保存确认');
+    expect(button(panel.root, 'checkout(dev)').title).toContain('等待保存确认');
     panel.saving.value = true;
     await flush();
     panel.saving.value = false;
@@ -2818,7 +2812,7 @@ it('加载使用配置 remote 的最新状态，自动保存失败保留分支�
     expect(panel.root.querySelector<HTMLElement>('[data-development]')!.textContent).toBe(
       'feature/latest',
     );
-    click(panel.root, '切换开发分支');
+    click(panel.root, 'checkout(dev)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     click(panel.root, '加载模块');
     await flush();
@@ -2828,7 +2822,7 @@ it('加载使用配置 remote 的最新状态，自动保存失败保留分支�
     panel.project.value = panel.save.mock.calls[1][0];
     await flush();
     expect(panel.root.textContent).toContain('映射已保存');
-    expect(button(panel.root, '切换开发分支').disabled).toBe(false);
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(false);
   } finally {
     panel.close();
   }
@@ -2858,16 +2852,16 @@ it.each(['dirty', 'merging', 'rebasing', 'error', 'missing'] as const)(
       );
       click(panel.root, '刷新仓库');
       await flush();
-      expect(button(panel.root, '切换开发分支').disabled).toBe(true);
-      expect(button(panel.root, '切换到测试分支').disabled).toBe(true);
-      click(panel.root, '切换到测试分支');
+      expect(button(panel.root, 'checkout(dev)').disabled).toBe(true);
+      expect(button(panel.root, 'checkout(test)').disabled).toBe(true);
+      click(panel.root, 'checkout(test)');
       expect(panel.root.querySelector('[data-local-branch]')?.textContent || '').not.toContain(
         '尚未切换',
       );
-      expect(button(panel.root, '切换开发分支').title).not.toBe('');
-      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
-      click(panel.root, '推送开发分支到远程');
-      click(panel.root, '切换开发分支');
+      expect(button(panel.root, 'checkout(dev)').title).not.toBe('');
+      expect(button(panel.root, 'push(current)').disabled).toBe(true);
+      click(panel.root, 'push(current)');
+      click(panel.root, 'checkout(dev)');
       expect(api.prepareBackendGit).not.toHaveBeenCalled();
     } finally {
       panel.close();
@@ -2917,13 +2911,13 @@ it('完整开发 SCM 链接加载并规范保存后，父回执保留关联范�
     expect(panel.save).toHaveBeenCalledOnce();
     expect(panel.save.mock.calls[0][0].scmDevelopmentProjectId).toBe('123');
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(1);
-    expect(button(panel.root, '切换开发分支').title).toContain('等待保存确认');
+    expect(button(panel.root, 'checkout(dev)').title).toContain('等待保存确认');
     panel.project.value = panel.save.mock.calls[0][0];
     await flush();
     expect(panel.root.textContent).toContain('映射已保存');
     expect(panel.root.querySelectorAll('.repository')).toHaveLength(1);
-    expect(button(panel.root, '切换开发分支').disabled).toBe(false);
-    click(panel.root, '切换开发分支');
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(false);
+    click(panel.root, 'checkout(dev)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledWith(
       'example',
@@ -2965,7 +2959,7 @@ it('没有本地配置的开发模块仍显示未关联卡片和同 Git ID 测�
     expect(card.querySelector('[type="checkbox"]')).toBeNull();
     click(card as HTMLElement, '关联本地目录');
     expect(panel.edit).toHaveBeenCalledOnce();
-    expect(button(panel.root, '切换开发分支').disabled).toBe(true);
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(true);
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
   } finally {
     panel.close();
@@ -2993,10 +2987,10 @@ it('同一模块匹配多个本地目录时每个仓库只显示一次', async (
 });
 
 it.each([
-  ['切换开发分支', 'switch', 'develop'],
-  ['切换到测试分支', 'switch-test', 'test'],
-  ['推送开发分支到远程', 'push-dev', 'origin/develop'],
-  ['合并到测试分支', 'merge', 'test'],
+  ['checkout(dev)', 'switch', 'develop'],
+  ['checkout(test)', 'switch-test', 'test'],
+  ['push(current)', 'push-current', 'origin/develop'],
+  ['merge(dev->test)', 'merge', 'test'],
 ] as const)('%s 的确认操作、目标分支与任务标题准确', async (label, operation, target) => {
   const panel = await ready();
   try {
@@ -3006,15 +3000,15 @@ it.each([
       'example',
       expect.any(Array),
       operation,
-      operation === 'push-dev',
+      operation === 'push-current',
       false,
     );
     const plan = panel.root.querySelector('.plan')!;
     expect(plan.querySelector('p')?.textContent).toContain(label);
     expect(plan.textContent?.includes('执行时重新获取远端')).toBe(operation === 'switch-test');
     expect([...plan.querySelectorAll('.plan-branch code')].at(-1)?.textContent).toBe(target);
-    if (operation === 'push-dev') {
-      expect(plan.textContent).toContain('本地开发分支：develop');
+    if (operation === 'push-current') {
+      expect(plan.textContent).toContain('将推送当前分支');
       expect(plan.querySelector('.plan-branch')?.textContent).toContain('develop');
       expect(plan.textContent).not.toContain('将推送测试分支');
     }
@@ -3070,7 +3064,7 @@ it('测试切换仅预检选中仓库，即使勾选推送与 pom 策略仍传 f
       checkbox.dispatchEvent(new Event('change'));
     }
     await flush();
-    click(panel.root, '切换到测试分支');
+    click(panel.root, 'checkout(test)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
       'example',
@@ -3079,7 +3073,7 @@ it('测试切换仅预检选中仓库，即使勾选推送与 pom 策略仍传 f
       false,
       false,
     );
-    expect(panel.root.querySelector('.plan')?.textContent).toContain('切换到测试分支');
+    expect(panel.root.querySelector('.plan')?.textContent).toContain('checkout(test)');
     expect(panel.root.querySelector('.plan')?.textContent).not.toContain('pom.xml');
     expect(api.executeBackendGit).not.toHaveBeenCalled();
     excluded.checked = true;
@@ -3093,8 +3087,8 @@ it('测试切换仅预检选中仓库，即使勾选推送与 pom 策略仍传 f
       checkbox.dispatchEvent(new Event('change'));
       await flush();
     }
-    expect(button(panel.root, '切换到测试分支').title).toContain('请至少勾选');
-    click(panel.root, '切换到测试分支');
+    expect(button(panel.root, 'checkout(test)').title).toContain('请至少勾选');
+    click(panel.root, 'checkout(test)');
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
   } finally {
     panel.close();
@@ -3116,9 +3110,9 @@ it('测试切换允许当前位于其他分支且开发与测试目标相同', a
   );
   const panel = await ready(initial);
   try {
-    expect(button(panel.root, '合并到测试分支').disabled).toBe(true);
-    expect(button(panel.root, '切换到测试分支').disabled).toBe(false);
-    click(panel.root, '切换到测试分支');
+    expect(button(panel.root, 'merge(dev->test)').disabled).toBe(true);
+    expect(button(panel.root, 'checkout(test)').disabled).toBe(false);
+    click(panel.root, 'checkout(test)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledWith(
       'example',
@@ -3144,9 +3138,9 @@ it('缺少测试分支时禁止测试切换，空目标显示未配置', async (
   const panel = await ready(initial);
   try {
     expect(panel.root.querySelector('code[data-test]')?.textContent).toBe('未配置');
-    expect(button(panel.root, '切换到测试分支').disabled).toBe(true);
-    expect(button(panel.root, '切换到测试分支').title).toContain('配置明确的测试分支');
-    click(panel.root, '切换到测试分支');
+    expect(button(panel.root, 'checkout(test)').disabled).toBe(true);
+    expect(button(panel.root, 'checkout(test)').title).toContain('配置明确的测试分支');
+    click(panel.root, 'checkout(test)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
   } finally {
     panel.close();
@@ -3158,14 +3152,14 @@ it('测试源草稿与已保存但未加载的测试源均阻止测试切换', a
   try {
     input(panel.root, '.scm-projects label:nth-child(2) input', '789');
     await flush();
-    expect(button(panel.root, '切换到测试分支').title).toContain('请重新加载模块并等待自动保存');
-    click(panel.root, '切换到测试分支');
+    expect(button(panel.root, 'checkout(test)').title).toContain('请重新加载模块并等待自动保存');
+    click(panel.root, 'checkout(test)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     panel.project.value = { ...panel.project.value, scmTestProjectId: '789' };
     await flush();
-    expect(button(panel.root, '切换开发分支').disabled).toBe(false);
-    expect(button(panel.root, '切换到测试分支').title).toContain('请先加载测试目标');
-    click(panel.root, '切换到测试分支');
+    expect(button(panel.root, 'checkout(dev)').disabled).toBe(false);
+    expect(button(panel.root, 'checkout(test)').title).toContain('请先加载测试目标');
+    click(panel.root, 'checkout(test)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     vi.mocked(api.scmProjectModules).mockImplementation(async (id) => [
       {
@@ -3177,10 +3171,10 @@ it('测试源草稿与已保存但未加载的测试源均阻止测试切换', a
     ]);
     click(panel.root, '加载模块');
     await flush();
-    expect(button(panel.root, '切换到测试分支').title).toContain('等待保存确认');
+    expect(button(panel.root, 'checkout(test)').title).toContain('等待保存确认');
     panel.project.value = panel.save.mock.calls.at(-1)![0];
     await flush();
-    click(panel.root, '切换到测试分支');
+    click(panel.root, 'checkout(test)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledWith(
       'example',
@@ -3200,15 +3194,15 @@ it('测试切换在保存和预检锁定期间禁止重复操作', async () => {
   try {
     panel.saving.value = true;
     await flush();
-    click(panel.root, '切换到测试分支');
+    click(panel.root, 'checkout(test)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     panel.saving.value = false;
     await flush();
     vi.mocked(api.prepareBackendGit).mockReturnValueOnce(new Promise(() => {}));
-    click(panel.root, '切换到测试分支');
+    click(panel.root, 'checkout(test)');
     await flush();
-    expect(button(panel.root, '切换到测试分支').disabled).toBe(true);
-    click(panel.root, '切换到测试分支');
+    expect(button(panel.root, 'checkout(test)').disabled).toBe(true);
+    click(panel.root, 'checkout(test)');
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
     expect(api.executeBackendGit).not.toHaveBeenCalled();
   } finally {
@@ -3216,7 +3210,7 @@ it('测试切换在保存和预检锁定期间禁止重复操作', async () => {
   }
 });
 
-it.each([false, true])('开发推送仅包含选中可见仓库且不受合并选项 %s 影响', async (checked) => {
+it.each([false, true])('当前分支推送仅包含选中可见仓库且不受合并选项 %s 影响', async (checked) => {
   const initial = fixture();
   initial.subProjects.push(
     { ...initial.subProjects[0], id: 'excluded', name: 'Excluded' },
@@ -3235,12 +3229,12 @@ it.each([false, true])('开发推送仅包含选中可见仓库且不受合并�
     }
     await flush();
     const before = JSON.stringify(panel.project.value);
-    click(panel.root, '推送开发分支到远程');
+    click(panel.root, 'push(current)');
     await flush();
     expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
       'example',
       [expect.objectContaining({ id: 'repo', developmentBranch: 'develop' })],
-      'push-dev',
+      'push-current',
       true,
       false,
     );
@@ -3259,117 +3253,86 @@ it.each([false, true])('开发推送仅包含选中可见仓库且不受合并�
       checkbox.dispatchEvent(new Event('change'));
       await flush();
     }
-    expect(button(panel.root, '推送开发分支到远程').title).toContain('请至少勾选');
-    click(panel.root, '推送开发分支到远程');
+    expect(button(panel.root, 'push(current)').title).toContain('请至少勾选');
+    click(panel.root, 'push(current)');
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
   } finally {
     panel.close();
   }
 });
 
-it.each([false, true])('测试推送使用已加载的测试映射和选中仓库，合并选项为 %s', async (checked) => {
-  const initial = fixture();
-  initial.subProjects[0].testBranch = 'test/stale';
-  initial.subProjects.push(
-    { ...initial.subProjects[0], id: 'excluded', name: 'Excluded' },
-    { ...initial.subProjects[0], id: 'hidden', name: 'Hidden', scmGitId: '99' },
-  );
-  vi.mocked(api.scmProjectModules).mockImplementation(async (id) => [
-    {
-      gitId: '42',
-      moduleName: 'service',
-      gitRemoteUrl: null,
-      branch: id === '456' ? 'test/release' : 'develop',
-    },
-  ]);
-  const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
-  vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
-    (await readStatus(repositories)).map((status) => ({
-      ...status,
-      branches: ['develop', 'test/release'],
-    })),
-  );
-  const panel = await ready(initial);
+it('工具栏按顺序提供六个 Git 操作', async () => {
+  const panel = await ready();
   try {
-    const excluded = panel.root.querySelectorAll<HTMLInputElement>('.repository-title input')[1];
-    excluded.checked = false;
-    excluded.dispatchEvent(new Event('change'));
-    const mergePush = panel.root.querySelector<HTMLInputElement>('.toolbar label.checkbox input')!;
-    mergePush.checked = checked;
-    mergePush.dispatchEvent(new Event('change'));
-    await flush();
-
-    const label = '推送测试分支到远程';
-    expect(button(panel.root, label).disabled).toBe(false);
-    click(panel.root, label);
-    await flush();
-    expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
-      'example',
-      [expect.objectContaining({ id: 'repo', testBranch: 'test/release' })],
-      'push-test',
-      true,
-      false,
-    );
-    const text = panel.root.querySelector('.plan')?.textContent;
-    expect(text).toContain(label);
-    expect(text).toContain('将推送测试分支');
-    expect(text).toContain('当前检出分支保持不变');
-    expect(text).toContain('当前分支：develop');
-    expect(text).toContain('本地测试分支：test/release');
-    expect(text).toContain('目标远程分支：origin/test/release');
-    expect(api.executeBackendGit).not.toHaveBeenCalled();
-
-    vi.mocked(api.backendGitState).mockResolvedValueOnce({
-      planId: 'plan',
-      taskId: 'task',
-      status: 'success',
-      repositories: [{ repoId: 'repo', status: 'success', message: '已推送', worktreePath: '' }],
-    });
-    click(panel.root, '确认执行计划');
-    await flush();
-    expect(api.executeBackendGit).toHaveBeenCalledExactlyOnceWith('plan');
-    expect(panel.task).toHaveBeenCalledExactlyOnceWith('task', label);
-    expect(panel.notice).toHaveBeenCalledWith(expect.stringContaining('测试分支推送成功'), false);
+    const toolbar = panel.root.querySelector('section[aria-label="Git 批量操作"] .toolbar')!;
+    const buttons = toolbar.querySelectorAll('button');
+    expect([...buttons].map((item) => item.textContent?.trim())).toEqual([
+      'pull(current)',
+      'checkout(dev)',
+      'push(current)',
+      'checkout(test)',
+      'checkout(master)',
+      'merge(dev->test)',
+    ]);
   } finally {
     panel.close();
   }
 });
 
-it.each([
-  ['未配置测试 SCM', '请填写测试 SCM 项目 ID'],
-  ['已保存但未加载的测试 SCM', '请先加载测试目标'],
-  ['无匹配的测试分支', '请为每个仓库配置明确的测试分支'],
-  ['工作区有未提交改动', '请刷新并处理未提交更改'],
-])('测试推送在%s时不可用', async (scenario, reason) => {
+it('一次预检混合分支，确认各仓库的同名远端目标后才执行', async () => {
   const initial = fixture();
-  if (scenario === '未配置测试 SCM' || scenario === '已保存但未加载的测试 SCM') {
-    initial.scmTestProjectId = '';
-  }
-  if (scenario === '无匹配的测试分支') {
-    vi.mocked(api.scmProjectModules).mockImplementation(async (id) =>
-      id === '456'
-        ? []
-        : [{ gitId: '42', moduleName: 'service', gitRemoteUrl: null, branch: 'develop' }],
-    );
-  }
-  if (scenario === '工作区有未提交改动') {
-    const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
-    vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
-      (await readStatus(repositories)).map((status) => ({ ...status, dirty: true })),
-    );
-  }
+  initial.subProjects.push({
+    ...initial.subProjects[0],
+    id: 'second',
+    name: 'Second',
+    path: '/example/second',
+    remote: 'upstream',
+  });
+  const branchFor = (id: string) => (id === 'repo' ? 'feature/local' : 'master');
+  const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
+  vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
+    (await readStatus(repositories)).map((status) => ({
+      ...status,
+      currentBranch: branchFor(status.id),
+    })),
+  );
+  const prepare = vi.mocked(api.prepareBackendGit).getMockImplementation()!;
+  vi.mocked(api.prepareBackendGit).mockImplementationOnce(async (...args) => {
+    const plan = await prepare(...args);
+    return {
+      ...plan,
+      repositories: plan.repositories.map((item) => ({
+        ...item,
+        currentBranch: branchFor(item.repository.id),
+        targetBranch: branchFor(item.repository.id),
+      })),
+    };
+  });
   const panel = await ready(initial);
   try {
-    if (scenario === '已保存但未加载的测试 SCM') {
-      panel.project.value = { ...panel.project.value, scmTestProjectId: '456' };
-      await flush();
-    }
-    const pushTest = button(panel.root, '推送测试分支到远程');
-    expect(pushTest.disabled).toBe(true);
-    expect(pushTest.title).toContain(reason);
-    pushTest.click();
-    expect(api.prepareBackendGit).not.toHaveBeenCalled();
+    click(panel.root, 'push(current)');
+    await flush();
+    expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
+      'example',
+      initial.subProjects,
+      'push-current',
+      true,
+      false,
+    );
+    expect(panel.root.querySelector('.plan')?.textContent).toContain('将推送当前分支');
+    const rows = panel.root.querySelectorAll('.plan li');
+    expect(
+      [...rows].map((row) =>
+        [...row.querySelectorAll('.plan-branch code')].map((code) => code.textContent),
+      ),
+    ).toEqual([
+      ['feature/local', 'origin/feature/local'],
+      ['master', 'upstream/master'],
+    ]);
     expect(api.executeBackendGit).not.toHaveBeenCalled();
+    click(panel.root, '确认执行计划');
+    await flush();
+    expect(api.executeBackendGit).toHaveBeenCalledExactlyOnceWith('plan');
   } finally {
     panel.close();
   }
@@ -3379,7 +3342,7 @@ it.each(['success', 'paused'] as const)('推送预检定位确认区，并提示
   const panel = await ready();
   document.body.append(panel.root);
   try {
-    click(panel.root, '推送开发分支到远程');
+    click(panel.root, 'push(current)');
     await flush();
     expect(document.activeElement).toBe(panel.root.querySelector('.plan h4'));
     expect(api.executeBackendGit).not.toHaveBeenCalled();
@@ -3399,7 +3362,7 @@ it.each(['success', 'paused'] as const)('推送预检定位确认区，并提示
     click(panel.root, '确认执行计划');
     await flush();
     expect(panel.notice).toHaveBeenCalledWith(
-      expect.stringContaining(status === 'success' ? '开发分支推送成功' : '开发分支推送失败'),
+      expect.stringContaining(status === 'success' ? '当前分支推送成功' : '当前分支推送失败'),
       status !== 'success',
     );
   } finally {
@@ -3408,32 +3371,30 @@ it.each(['success', 'paused'] as const)('推送预检定位确认区，并提示
   }
 });
 
-it.each(['feature/local', '', 'test'])(
-  '当前分支 %j 不在开发分支时禁止推送且不切分支',
-  async (currentBranch) => {
-    const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
-    vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
-      (await readStatus(repositories)).map((status) => ({ ...status, currentBranch })),
-    );
-    const panel = await ready();
-    try {
-      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
-      expect(button(panel.root, '推送开发分支到远程').title).toContain('请先切换开发分支');
-      click(panel.root, '推送开发分支到远程');
-      expect(api.prepareBackendGit).not.toHaveBeenCalled();
-      expect(panel.save).not.toHaveBeenCalled();
-      expect(panel.project.value.subProjects[0].developmentBranch).toBe('develop');
-    } finally {
-      panel.close();
-    }
-  },
-);
+it('游离 HEAD 时禁止推送且不切分支', async () => {
+  const currentBranch = '';
+  const readStatus = vi.mocked(api.backendRepositoryStatuses).getMockImplementation()!;
+  vi.mocked(api.backendRepositoryStatuses).mockImplementation(async (repositories) =>
+    (await readStatus(repositories)).map((status) => ({ ...status, currentBranch })),
+  );
+  const panel = await ready();
+  try {
+    expect(button(panel.root, 'push(current)').disabled).toBe(true);
+    click(panel.root, 'push(current)');
+    expect(api.prepareBackendGit).not.toHaveBeenCalled();
+    expect(panel.save).not.toHaveBeenCalled();
+    expect(panel.project.value.subProjects[0].developmentBranch).toBe('develop');
+  } finally {
+    panel.close();
+  }
+});
 
 it.each(['absent', 'empty-modules', 'unloaded'] as const)(
-  '测试来源 %s 不阻止开发推送',
+  '测试来源 %s 不阻止当前分支推送',
   async (source) => {
     const initial = fixture();
     initial.subProjects[0].testBranch = '';
+    initial.scmTestProjectId = '';
     if (source === 'empty-modules') {
       initial.scmTestProjectId = '456';
       vi.mocked(api.scmProjectModules).mockImplementation(async (id) =>
@@ -3448,13 +3409,13 @@ it.each(['absent', 'empty-modules', 'unloaded'] as const)(
         panel.project.value = { ...panel.project.value, scmTestProjectId: '456' };
         await flush();
       }
-      expect(button(panel.root, '推送开发分支到远程').disabled).toBe(false);
-      click(panel.root, '推送开发分支到远程');
+      expect(button(panel.root, 'push(current)').disabled).toBe(false);
+      click(panel.root, 'push(current)');
       await flush();
       expect(api.prepareBackendGit).toHaveBeenCalledWith(
         'example',
         expect.any(Array),
-        'push-dev',
+        'push-current',
         true,
         false,
       );
@@ -3465,10 +3426,10 @@ it.each(['absent', 'empty-modules', 'unloaded'] as const)(
   },
 );
 
-it('开发推送在开发源加载、精确保存、保存及 busy、预检和运行锁下均禁止操作', async () => {
+it('当前分支推送在开发源加载、精确保存、保存及 busy、预检和运行锁下均禁止操作', async () => {
   const panel = await mount();
   try {
-    expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
+    expect(button(panel.root, 'push(current)').disabled).toBe(true);
     vi.mocked(api.scmProjectModules).mockResolvedValue([
       { gitId: '42', moduleName: 'service', gitRemoteUrl: null, branch: 'develop' },
     ]);
@@ -3477,15 +3438,15 @@ it('开发推送在开发源加载、精确保存、保存及 busy、预检和�
     await flush();
     click(panel.root, '加载模块');
     await flush();
-    expect(button(panel.root, '推送开发分支到远程').title).toContain('等待保存确认');
-    click(panel.root, '推送开发分支到远程');
+    expect(button(panel.root, 'push(current)').title).toContain('等待保存确认');
+    click(panel.root, 'push(current)');
     expect(api.prepareBackendGit).not.toHaveBeenCalled();
     panel.project.value = panel.save.mock.calls.at(-1)![0];
     await flush();
     for (const lock of [panel.saving, panel.busy]) {
       lock.value = true;
       await flush();
-      click(panel.root, '推送开发分支到远程');
+      click(panel.root, 'push(current)');
       expect(api.prepareBackendGit).not.toHaveBeenCalled();
       lock.value = false;
       await flush();
@@ -3497,17 +3458,17 @@ it('开发推送在开发源加载、精确保存、保存及 busy、预检和�
         release = resolve;
       }),
     );
-    click(panel.root, '推送开发分支到远程');
+    click(panel.root, 'push(current)');
     await flush();
-    click(panel.root, '推送开发分支到远程');
+    click(panel.root, 'push(current)');
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
     expect(api.executeBackendGit).not.toHaveBeenCalled();
-    release(await prepare('example', panel.project.value.subProjects, 'push-dev', true, false));
+    release(await prepare('example', panel.project.value.subProjects, 'push-current', true, false));
     await flush();
     click(panel.root, '确认执行计划');
     await flush();
-    expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
-    click(panel.root, '推送开发分支到远程');
+    expect(button(panel.root, 'push(current)').disabled).toBe(true);
+    click(panel.root, 'push(current)');
     expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
   } finally {
     panel.close();
@@ -3533,7 +3494,7 @@ it('批量操作说明紧邻标题、保留选中数量且仅有未保存配置�
     input(panel.root, '.scm-projects label:nth-child(2) input', '789');
     await flush();
     expect(section.querySelector('[data-scm-unsaved]')?.textContent).toContain('SCM 配置有更改');
-    expect(button(panel.root, '推送开发分支到远程').disabled).toBe(true);
+    expect(button(panel.root, 'push(current)').disabled).toBe(true);
   } finally {
     panel.close();
   }

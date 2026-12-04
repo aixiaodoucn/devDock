@@ -552,3 +552,27 @@ it('启动被拒绝时直接显示 SCM 原因，不展示日志操作', async ()
   expect(root.textContent).not.toContain('没有可直接打开');
   expect(root.textContent).not.toContain('导出并复制分析提示');
 });
+
+it('批量选择只影响当前搜索范围内的可操作模块，保留其他批次', async () => {
+  const modules = ['other', 'app-a', 'app-b', 'app-locked'].map((moduleName, i) => ({
+    moduleName,
+    gitId: String(i),
+    canCompile: i !== 3,
+  }));
+  vi.mocked(invoke).mockResolvedValueOnce(null).mockResolvedValueOnce(modules);
+  await mount();
+  root.querySelector<HTMLInputElement>('.module-list input')!.click();
+  const search = root.querySelector<HTMLInputElement>('input[type=search]')!;
+  search.value = 'app';
+  search.dispatchEvent(new Event('input'));
+  await settle();
+  const names = () =>
+    Array.from(root.querySelectorAll('.step-main strong'), (el) => el.textContent);
+  click('全选');
+  await settle();
+  expect(names()).toEqual(['other', 'app-a', 'app-b']);
+  click('取消全选');
+  await settle();
+  expect(names()).toEqual(['other']);
+  expect(root.querySelectorAll('.job')).toHaveLength(1);
+});

@@ -80,6 +80,7 @@ it('只向独立登录命令发送一次凭据，失败时清空表单并隐藏�
     email,
     password,
     remember: false,
+    rememberPassword: false,
   });
   expect(root.textContent).toContain('登录失败');
   expect(root.textContent).not.toContain(password);
@@ -209,6 +210,7 @@ it.each([
     email: 'fixture@example.invalid',
     password: 'test-only',
     remember: true,
+    rememberPassword: false,
   });
   expect(root.querySelector('header')?.textContent).toContain('已登录');
   expect(Array.from(root.querySelectorAll('dt'), (item) => item.textContent)).toEqual([
@@ -225,6 +227,35 @@ it.each([
   await settle();
   expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(false);
   if (warning) expect(root.textContent).not.toContain(warning);
+});
+
+it('记住密码须主动选择，包含记住会话，只展示是否保存成功', async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(offline)
+    .mockResolvedValueOnce({ ...online, remembered: true, passwordRemembered: true });
+  await mount();
+  const [session, secret] = root.querySelectorAll<HTMLInputElement>('form input[type=checkbox]');
+  expect(secret.checked).toBe(false);
+  secret.click();
+  await settle();
+  expect(session.checked).toBe(true);
+  session.click();
+  await settle();
+  expect(secret.checked).toBe(false);
+  secret.click();
+  fill('email', 'fixture@example.invalid');
+  fill('password', 'test-only');
+  submit();
+  await settle();
+  expect(invoke).toHaveBeenLastCalledWith('sqlpad_login', {
+    baseUrl: offline.baseUrl,
+    email: 'fixture@example.invalid',
+    password: 'test-only',
+    remember: true,
+    rememberPassword: true,
+  });
+  expect(root.textContent).toContain('已记住密码');
+  expect(root.textContent).not.toContain('test-only');
 });
 
 it('免审批默认关闭，仅主动操作时向后端授权当前连接', async () => {

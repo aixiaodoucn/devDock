@@ -67,6 +67,7 @@ export interface BackendGitPlan {
     | 'switch-test'
     | 'switch-master'
     | 'pull-current'
+    | 'push-current'
     | 'push-dev'
     | 'push-test'
     | 'merge';
@@ -201,6 +202,7 @@ export interface SqlpadStatus {
   connected: boolean;
   username: string | null;
   remembered: boolean;
+  passwordRemembered: boolean;
   warning: string | null;
   baseUrl: string;
   connections: { id: string; name: string; driver: string }[];

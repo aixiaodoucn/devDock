@@ -699,6 +699,9 @@ fn push_remote_sha(
     }
     Ok(oid.into())
 }
+fn is_branch_push(operation: &str) -> bool {
+    matches!(operation, "push-current" | "push-dev" | "push-test")
+}
 fn validate_options(operation: &str, push: bool, keep_test_pom: bool) -> Result<()> {
     if ![
         "switch",
@@ -707,6 +710,7 @@ fn validate_options(operation: &str, push: bool, keep_test_pom: bool) -> Result<
         "merge",
         "push-dev",
         "push-test",
+        "push-current",
         "pull-current",
     ]
     .contains(&operation)
@@ -716,10 +720,10 @@ fn validate_options(operation: &str, push: bool, keep_test_pom: bool) -> Result<
     if keep_test_pom && operation != "merge" {
         return Err("仅合并计划支持保留测试分支 pom.xml".into());
     }
-    if matches!(operation, "push-dev" | "push-test") && !push {
+    if is_branch_push(operation) && !push {
         return Err("推送分支必须显式确认 push=true".into());
     }
-    if push && !["merge", "push-dev", "push-test"].contains(&operation) {
+    if push && operation != "merge" && !is_branch_push(operation) {
         return Err("仅合并或推送分支计划支持显式推送".into());
     }
     Ok(())
@@ -743,6 +747,7 @@ fn snapshot_with_task(
         "merge",
         "push-dev",
         "push-test",
+        "push-current",
         "pull-current",
     ]
     .contains(&operation)
@@ -750,7 +755,7 @@ fn snapshot_with_task(
         return Err("未知 Git 操作".into());
     }
     let path = Path::new(&repo.path);
-    let status = status(repo)?;
+    let mut status = status(repo)?;
     // 合并只会操作目标工作树；当前目录不是配置开发分支时保持原样。
     if (operation != "merge" || status.current_branch == repo.development_branch)
         && (status.dirty || status.merging || status.rebasing)
@@ -761,11 +766,21 @@ fn snapshot_with_task(
         return pull_snapshot(repo, status, task);
     }
     // 测试/master 切换只依赖各自目标，保留真实当前分支作为重验来源。
-    if !["switch-test", "switch-master", "push-test"].contains(&operation) {
+    if !["switch-test", "switch-master", "push-test", "push-current"].contains(&operation) {
         valid_branch(path, &repo.development_branch)?;
     }
-    if matches!(operation, "push-dev" | "push-test") {
-        let (target_branch, branch_label) = if operation == "push-test" {
+    if is_branch_push(operation) {
+        let (target_branch, branch_label) = if operation == "push-current" {
+            // 同名标签会影响 --short 的输出，只接受 HEAD 指向的完整本地分支引用。
+            let head_ref = run(path, &["symbolic-ref", "--quiet", "HEAD"], task)
+                .map_err(|_| "当前 HEAD 未关联本地分支，无法推送".to_string())?;
+            status.current_branch = head_ref
+                .strip_prefix("refs/heads/")
+                .ok_or("当前 HEAD 未关联本地分支，无法推送")?
+                .to_owned();
+            valid_branch(path, &status.current_branch)?;
+            (&status.current_branch, "当前分支")
+        } else if operation == "push-test" {
             valid_branch(path, &repo.test_branch)?;
             if repo.test_branch == repo.development_branch {
                 return Err("测试分支与开发分支相同，拒绝作为测试分支推送".into());
@@ -780,10 +795,10 @@ fn snapshot_with_task(
         let source_ref = format!("refs/heads/{target_branch}");
         let source_sha = run(path, &["show-ref", "--verify", "--hash", "--", &source_ref], task)
             .map_err(|_| format!("本地{branch_label}不存在"))?;
-        if operation == "push-dev" && source_sha != status.head {
-            return Err("开发分支与当前 HEAD 不一致，请重新准备".into());
+        if operation != "push-test" && source_sha != status.head {
+            return Err(format!("{branch_label}与当前 HEAD 不一致，请重新准备"));
         }
-        // 精确快照只使用已配置分支的本地提交与实际远端引用。
+        // 精确快照只使用目标分支的本地提交与实际远端引用。
         let remote_sha = push_remote_sha(repo, target_branch, || {
             task.map_or(Ok(()), tasks::Task::check)
         })?;
@@ -802,7 +817,7 @@ fn snapshot_with_task(
             repository: repo.clone(),
             root: status.root,
             common_dir: canonical(&path.join(common))?,
-            current_branch: status.current_branch,
+            current_branch: status.current_branch.clone(),
             source_sha,
             development_remote_sha: String::new(),
             development_remote_only: false,
@@ -1223,7 +1238,7 @@ fn prepare_plan(
             continue;
         }
         validate_remote(repo)?;
-        if matches!(operation.as_str(), "push-dev" | "push-test") {
+        if is_branch_push(&operation) {
             validate_push_remote(repo)?;
         }
         fetch_repositories.push(repo.clone());
@@ -2995,7 +3010,7 @@ fn perform_with_options(
         )?;
         return validate_checkout(saved, &saved.current_branch, &saved.remote_sha);
     }
-    if matches!(operation, "push-dev" | "push-test") {
+    if is_branch_push(operation) {
         // 固定已确认的提交；即使之后本地 ref 更新也绝不推送未经确认的提交。
         // 禁止配置附带 tags、mirror 或递归推送其他仓库；不跳过 hooks/签名/SSH。
         return run(
@@ -5293,6 +5308,68 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn push_current_uses_each_checked_out_branch() {
+        let (first, mut one, first_remote) = push_fixture(true);
+        let (second, mut two, second_remote) = push_fixture(true);
+        two.id = "two".into();
+        one.development_branch.clear();
+        two.test_branch.clear();
+        git(first.path(), &["switch", "-c", "feature/one"]);
+        git(first.path(), &["tag", "feature/one"]);
+        git(second.path(), &["switch", "test"]);
+        change(first.path(), "one\n");
+        change(second.path(), "two\n");
+        let saved = preflight(&[one, two], "push-current").unwrap();
+        for (plan, dir, remote, target) in [
+            (&saved[0], first.path(), first_remote.path(), "feature/one"),
+            (&saved[1], second.path(), second_remote.path(), "test"),
+        ] {
+            let dev = sha(remote, "refs/heads/dev").unwrap();
+            assert_eq!(plan.current_branch, target);
+            assert_eq!(plan.target_branch, target);
+            assert_eq!(plan.source_sha, sha(dir, "HEAD").unwrap());
+            perform(
+                plan,
+                "push-current",
+                true,
+                &dir.join("unused"),
+                None,
+                || panic!("不能创建工作树"),
+            )
+            .unwrap();
+            assert_eq!(
+                sha(remote, &format!("refs/heads/{target}")).unwrap(),
+                plan.source_sha
+            );
+            assert_eq!(sha(remote, "refs/heads/dev").unwrap(), dev);
+        }
+    }
+
+    #[test]
+    fn push_current_requires_confirmation_and_revalidates_the_branch() {
+        let (dir, repo, remote) = push_fixture(true);
+        assert!(validate_options("push-current", false, false).is_err());
+        assert!(validate_options("push-current", true, true).is_err());
+        let saved = snapshot(&repo, "push-current").unwrap();
+        git(dir.path(), &["switch", "test"]);
+        assert!(perform(
+            &saved,
+            "push-current",
+            true,
+            &dir.path().join("unused"),
+            None,
+            || { panic!("不能创建工作树") }
+        )
+        .is_err());
+        git(dir.path(), &["switch", "--detach"]);
+        assert!(snapshot(&repo, "push-current").is_err());
+        assert_eq!(
+            sha(remote.path(), "refs/heads/dev").unwrap(),
+            saved.remote_sha
+        );
+    }
+
     #[test]
     fn push_test_uses_only_the_saved_test_ref_without_switching() {
         let (dir, repo, remote) = push_fixture(true);

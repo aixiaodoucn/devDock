@@ -325,15 +325,17 @@ function branchCopyProps(value?: string) {
   };
 }
 const gitActionLabels = {
-  switch: '切换开发分支',
-  'switch-test': '切换到测试分支',
-  'switch-master': '切换master分支',
-  'pull-current': '拉取当前分支',
+  switch: 'checkout(dev)',
+  'switch-test': 'checkout(test)',
+  'switch-master': 'checkout(master)',
+  'pull-current': 'pull(current)',
+  'push-current': 'push(current)',
   'push-dev': '推送开发分支到远程',
   'push-test': '推送测试分支到远程',
-  merge: '合并到测试分支',
+  merge: 'merge(dev->test)',
 } satisfies Record<BackendGitPlan['operation'], string>;
 const pushBranchLabels: Partial<Record<BackendGitPlan['operation'], string>> = {
+  'push-current': '当前分支',
   'push-dev': '开发分支',
   'push-test': '测试分支',
 };
@@ -346,8 +348,9 @@ function disabledReason(operationType: BackendGitPlan['operation']): string {
   if (!visibleRepositories.value.length) return '没有匹配的本地仓库，请添加路径或核对 SCM Git ID。';
   if (!selectedRepositories.value.length) return '请至少勾选一个关联仓库。';
   if (dirty.value) return 'SCM 配置有更改，请重新加载模块并等待自动保存。';
+  const usesCurrentBranch = operationType === 'pull-current' || operationType === 'push-current';
   if (
-    operationType !== 'pull-current' &&
+    !usesCurrentBranch &&
     selectedRepositories.value.some((repo) => !repo.remote.trim() || !repo.developmentBranch.trim())
   )
     return '请补全所选仓库的 remote 和开发分支。';
@@ -363,25 +366,14 @@ function disabledReason(operationType: BackendGitPlan['operation']): string {
   )
     return '所选仓库状态未就绪，请刷新并处理未提交更改、合并或变基。';
   if (
-    operationType === 'pull-current' &&
+    usesCurrentBranch &&
     selectedRepositories.value.some(
       (repo) =>
         !repo.remote.trim() || !statusFor(repo.id)?.currentBranch || !statusFor(repo.id)?.remoteUrl,
     )
   )
     return '请确认每个所选仓库已检出本地分支，并配置了有效的远端。';
-  if (
-    operationType === 'push-dev' &&
-    selectedRepositories.value.some(
-      (repo) => statusFor(repo.id)?.currentBranch !== repo.developmentBranch,
-    )
-  )
-    return '请先切换开发分支，再推送开发分支到远程。';
-  if (
-    operationType === 'switch-test' ||
-    operationType === 'push-test' ||
-    operationType === 'merge'
-  ) {
+  if (operationType === 'switch-test' || operationType === 'merge') {
     if (!draft.value.scmTestProjectId.trim()) return '请填写测试 SCM 项目 ID 并加载测试目标。';
     if (loadedTestId.value !== sourceId(draft.value.scmTestProjectId))
       return '测试 SCM 项目已变更，请先加载测试目标。';
@@ -402,8 +394,7 @@ const switchDisabledReason = computed(() => disabledReason('switch'));
 const switchTestDisabledReason = computed(() => disabledReason('switch-test'));
 const pullCurrentDisabledReason = computed(() => disabledReason('pull-current'));
 const switchMasterDisabledReason = computed(() => disabledReason('switch-master'));
-const pushDevDisabledReason = computed(() => disabledReason('push-dev'));
-const pushTestDisabledReason = computed(() => disabledReason('push-test'));
+const pushCurrentDisabledReason = computed(() => disabledReason('push-current'));
 const mergeDisabledReason = computed(() => disabledReason('merge'));
 function valid(token: number) {
   return !disposed && token === generation;
@@ -1428,7 +1419,7 @@ onBeforeUnmount(() => {
           :title="pullCurrentDisabledReason || '仅快进更新勾选仓库各自的当前分支，不切换、不推送。'"
           @click="prepare('pull-current')"
         >
-          拉取当前分支
+          pull(current)
         </button>
         <button
           class="button small tone-change"
@@ -1436,14 +1427,17 @@ onBeforeUnmount(() => {
           :title="switchDisabledReason || '获取远端并预检，确认计划后切换开发分支。'"
           @click="prepare('switch')"
         >
-          切换开发分支</button
+          checkout(dev)</button
         ><button
           class="button small tone-caution"
-          :disabled="!!pushDevDisabledReason"
-          :title="pushDevDisabledReason || '获取远端并预检，确认计划后推送开发分支到远程。'"
-          @click="prepare('push-dev')"
+          :disabled="!!pushCurrentDisabledReason"
+          :title="
+            pushCurrentDisabledReason ||
+            '获取远端并预检，确认后将每个仓库的当前分支推送到远端同名分支。'
+          "
+          @click="prepare('push-current')"
         >
-          推送开发分支到远程</button
+          push(current)</button
         ><button
           class="button small tone-change"
           :disabled="!!switchTestDisabledReason"
@@ -1453,16 +1447,7 @@ onBeforeUnmount(() => {
           "
           @click="prepare('switch-test')"
         >
-          切换到测试分支</button
-        ><button
-          class="button small tone-caution"
-          :disabled="!!pushTestDisabledReason"
-          :title="
-            pushTestDisabledReason || '获取远端并预检，确认后推送本地测试分支到同名远程分支。'
-          "
-          @click="prepare('push-test')"
-        >
-          推送测试分支到远程</button
+          checkout(test)</button
         ><button
           class="button small tone-change"
           :disabled="!!switchMasterDisabledReason"
@@ -1472,14 +1457,14 @@ onBeforeUnmount(() => {
           "
           @click="prepare('switch-master')"
         >
-          切换master分支</button
+          checkout(master)</button
         ><button
           class="button small tone-caution"
           :disabled="!!mergeDisabledReason"
           :title="mergeDisabledReason || '获取远端并预检，确认计划后合并到测试分支。'"
           @click="prepare('merge')"
         >
-          合并到测试分支</button
+          merge(dev->test)</button
         ><label class="checkbox"
           ><input v-model="push" type="checkbox" :disabled="locked" />合并成功后推送测试分支</label
         >
@@ -1495,6 +1480,9 @@ onBeforeUnmount(() => {
                 ? '将推送测试分支'
                 : '不推送远端'
           }}
+        </p>
+        <p v-if="plan.operation === 'push-current'">
+          仅将各仓库当前分支已确认的提交推送到远端同名分支，不切换分支，不强制推送。
         </p>
         <p v-if="plan.operation === 'push-test'">
           将本地测试分支已提交的代码推送到同名远程分支，当前检出分支保持不变。
@@ -1515,7 +1503,10 @@ onBeforeUnmount(() => {
             <div class="plan-branch">
               <span>当前分支：</span><code>{{ item.currentBranch }}</code>
             </div>
-            <div v-if="planPushBranchLabel" class="plan-branch">
+            <div
+              v-if="plan.operation === 'push-test' || plan.operation === 'push-dev'"
+              class="plan-branch"
+            >
               <span>本地{{ planPushBranchLabel }}：</span
               ><code>{{
                 plan.operation === 'push-test'
@@ -1553,7 +1544,8 @@ onBeforeUnmount(() => {
               </span>
               <span
                 v-else-if="
-                  item.syncDevelopmentBranch && item.currentBranch === item.repository.developmentBranch
+                  item.syncDevelopmentBranch &&
+                  item.currentBranch === item.repository.developmentBranch
                 "
                 class="warning"
               >

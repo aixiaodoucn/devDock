@@ -19,6 +19,7 @@ use tauri::{State, WebviewWindow};
 use tokio::sync::Mutex;
 
 const AUTH_REQUIRED: &str = "AUTH_REQUIRED: 请重新登录生产 SQLPad";
+const REQUEST_REJECTED: &str = "SQLPad 拒绝请求，请检查登录信息和权限";
 const INVALID_RESPONSE: &str = "SQLPad 响应格式不兼容";
 const BODY_LIMIT: usize = 512 * 1024;
 
@@ -50,6 +51,7 @@ pub(crate) struct Status {
     allowed_ids: Vec<String>,
     auto_approve: bool,
     remembered: bool,
+    password_remembered: bool,
     warning: Option<String>,
 }
 
@@ -59,6 +61,7 @@ struct Session {
     client: Client,
     jar: Arc<credentials::Jar>,
     saved: Option<String>,
+    pub(super) password: Option<String>,
     pending_connections: Vec<Connection>,
     pending_default: Option<String>,
     root: Url,
@@ -113,6 +116,7 @@ impl Runtime {
                     Ok(mut restored) => {
                         restored.saved = Some(value);
                         restored.status.remembered = true;
+                        restored.status.password_remembered = restored.password.is_some();
                         *slot = Some(restored);
                     }
                     Err(_) => {
@@ -135,7 +139,7 @@ impl Runtime {
         let Some(session) = slot.as_mut() else {
             return Ok(Status::default());
         };
-        match session.refresh().await {
+        match session.refresh_or_reauthenticate().await {
             Ok(()) => {
                 if session.status.remembered {
                     self.persist(session).await;
@@ -169,17 +173,12 @@ impl Runtime {
     }
 
     async fn persist(&self, s: &mut Session) {
-        let allowed: Vec<_> = s
-            .status
-            .allowed_ids
-            .iter()
-            .filter_map(|id| s.status.connections.iter().find(|c| &c.id == id).cloned())
-            .collect();
         let snapshot = s.jar.snapshot(
             &s.root,
             s.status.username.as_deref(),
-            allowed,
+            s.granted_connections(),
             s.status.selected_id.clone(),
+            s.password.as_deref(),
         );
         if let Ok(value) = snapshot {
             if s.saved.as_ref() == Some(&value) {
@@ -189,10 +188,13 @@ impl Runtime {
             if credentials::save(value.clone()).await.is_ok() {
                 s.saved = Some(value);
                 s.status.remembered = true;
+                s.status.password_remembered = s.password.is_some();
                 return;
             }
         }
         s.saved = None;
+        s.password = None;
+        s.status.password_remembered = false;
         s.status.remembered = false;
         s.status.warning = self
             .forget()
@@ -256,7 +258,7 @@ async fn json_response(mut response: Response) -> Result<Value> {
         .get("error")
         .is_some_and(|e| !e.is_null() && e != false && e != "")
     {
-        return Err("SQLPad 拒绝请求，请检查登录信息和权限".into());
+        return Err(REQUEST_REJECTED.into());
     }
     Ok(json)
 }
@@ -282,6 +284,7 @@ impl Session {
             jar,
             client,
             saved: None,
+            password: None,
             pending_connections: vec![],
             pending_default: None,
         })
@@ -356,6 +359,77 @@ impl Session {
         Ok(())
     }
 
+    fn granted_connections(&self) -> Vec<Connection> {
+        self.status
+            .allowed_ids
+            .iter()
+            .filter_map(|id| {
+                self.status
+                    .connections
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    async fn sign_in(&self, email: &str, password: &str) -> Result<()> {
+        let body =
+            serde_json::to_vec(&serde_json::json!({"email":email.trim(),"password":password}))
+                .map_err(|_| INVALID_RESPONSE)?;
+        let response = self
+            .client
+            .post(self.root.join("api/signin").map_err(|_| INVALID_RESPONSE)?)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "无法连接 SQLPad")?;
+        // SQLPad 不同版本使用 HTTP 错误或 200 + error 表示口令被拒绝。
+        if matches!(response.status().as_u16(), 400 | 401 | 403) {
+            return Err(AUTH_REQUIRED.into());
+        }
+        json_response(response).await.map(|_| ()).map_err(|error| {
+            if error == REQUEST_REJECTED {
+                AUTH_REQUIRED.into()
+            } else {
+                error
+            }
+        })
+    }
+
+    async fn refresh_or_reauthenticate(&mut self) -> Result<()> {
+        match self.refresh().await {
+            Err(error) if error == AUTH_REQUIRED => self.reauthenticate().await,
+            result => result,
+        }
+    }
+
+    // 调用方持有会话锁。先撤销审批，再用全新 CookieJar 登录；只重取目录，绝不重放查询。
+    async fn reauthenticate(&mut self) -> Result<()> {
+        if self.pending_connections.is_empty() {
+            self.pending_connections = self.granted_connections();
+            self.pending_default = self.status.selected_id.clone();
+        }
+        self.replace_grant(vec![], None);
+        self.status.connections.clear();
+        self.status.connected = false;
+        let email = self.status.username.as_deref().ok_or(AUTH_REQUIRED)?;
+        let password = self.password.as_deref().ok_or(AUTH_REQUIRED)?;
+        let mut fresh = Session::new(self.root.clone(), Default::default())?;
+        fresh.sign_in(email, password).await?;
+        fresh.pending_connections = self.pending_connections.clone();
+        fresh.pending_default = self.pending_default.clone();
+        fresh.refresh().await?;
+        fresh.status.username = self.status.username.clone();
+        fresh.status.remembered = self.status.remembered;
+        fresh.status.password_remembered = self.status.password_remembered;
+        fresh.password = self.password.take();
+        fresh.saved = self.saved.take();
+        *self = fresh;
+        Ok(())
+    }
+
     async fn refresh(&mut self) -> Result<()> {
         let response = self
             .client
@@ -372,7 +446,9 @@ impl Session {
         let rows = data.get_mut("connections").ok_or(INVALID_RESPONSE)?.take();
         let connections: Vec<Connection> =
             serde_json::from_value(rows).map_err(|_| INVALID_RESPONSE)?;
-        self.update_connections(connections)
+        self.update_connections(connections)?;
+        self.status.connected = true;
+        Ok(())
     }
 
     fn update_connections(&mut self, mut connections: Vec<Connection>) -> Result<()> {
@@ -391,19 +467,7 @@ impl Session {
                 self.pending_default.take(),
             )
         } else {
-            let old = self
-                .status
-                .allowed_ids
-                .iter()
-                .filter_map(|id| {
-                    self.status
-                        .connections
-                        .iter()
-                        .find(|c| &c.id == id)
-                        .cloned()
-                })
-                .collect();
-            (old, self.status.selected_id.clone())
+            (self.granted_connections(), self.status.selected_id.clone())
         };
         let allowed: Vec<_> = candidates
             .into_iter()
@@ -427,8 +491,12 @@ pub(crate) async fn sqlpad_login(
     email: String,
     password: String,
     remember: bool,
+    remember_password: Option<bool>,
 ) -> Result<Status> {
     ensure_backend_window(&window)?;
+    if remember_password == Some(true) && !remember {
+        return Err("记住密码需要同时记住登录".into());
+    }
     let mut slot = runtime.session.lock().await;
     *slot = None;
     runtime.restore_attempted.store(true, Ordering::Relaxed);
@@ -437,24 +505,10 @@ pub(crate) async fn sqlpad_login(
         return Err("请输入 SQLPad 邮箱和密码".into());
     }
     let mut session = Session::new(root, credentials::Jar::default())?;
-    let body = serde_json::to_vec(&serde_json::json!({"email":email.trim(),"password":password}))
-        .map_err(|_| INVALID_RESPONSE)?;
-    let response = session
-        .client
-        .post(
-            session
-                .root
-                .join("api/signin")
-                .map_err(|_| INVALID_RESPONSE)?,
-        )
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| "无法连接 SQLPad")?;
-    json_response(response).await?;
+    session.sign_in(email.trim(), &password).await?;
     session.refresh().await?;
     session.status.username = Some(email.trim().to_owned());
+    session.password = remember_password.unwrap_or(false).then_some(password);
     if remember {
         runtime.persist(&mut session).await;
     } else {
@@ -500,7 +554,7 @@ pub(crate) async fn sqlpad_set_connections(
     let mut slot = runtime.session.lock().await;
     let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
     let previous = session.status.connections.clone();
-    if let Err(e) = session.refresh().await {
+    if let Err(e) = session.refresh_or_reauthenticate().await {
         if e == AUTH_REQUIRED {
             *slot = None;
             if let Some(warning) = runtime.forget().await {
@@ -680,6 +734,7 @@ mod tests {
             let mut session = Session {
                 jar: Default::default(),
                 saved: None,
+                password: None,
                 pending_connections: vec![],
                 pending_default: None,
                 generation: uuid::Uuid::new_v4(),
@@ -714,6 +769,149 @@ mod tests {
             assert!(runtime.restore_ready().await.unwrap());
             assert_eq!(runtime.connected_snapshot().await, Some(false));
             assert!(runtime.session.lock().await.is_some());
+        });
+        worker.join().unwrap();
+    }
+    const CATALOG: &str = r#"{"connections":[{"_id":"db","name":"orders","driver":"mysql"}]}"#;
+
+    fn mock_api(
+        steps: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (Url, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (expected, status, body) in steps {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("{expected} HTTP/1.1"));
+                let mut size = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut payload = vec![0; size];
+                reader.read_exact(&mut payload).unwrap();
+                if expected == "POST /api/signin" {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&payload).unwrap(),
+                        serde_json::json!({"email":"user", "password":"test-password"})
+                    );
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (root, worker)
+    }
+
+    #[test]
+    fn restart_with_password_reauthenticates_and_revalidates_pending_grants() {
+        const CHANGED: &str =
+            r#"{"connections":[{"_id":"db","name":"replacement","driver":"mysql"}]}"#;
+        let (root, worker) = mock_api(vec![
+            ("GET /api/connections/", "401 Unauthorized", ""),
+            ("POST /api/signin", "200 OK", "{}"),
+            ("GET /api/connections/", "200 OK", CHANGED),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let allowed: Connection = serde_json::from_value(
+                serde_json::from_str::<Value>(CATALOG).unwrap()["connections"][0].clone(),
+            )
+            .unwrap();
+            let saved = credentials::Jar::default()
+                .snapshot(
+                    &root_url("https://fixture.invalid").unwrap(),
+                    Some("user"),
+                    vec![allowed],
+                    Some("db".into()),
+                    Some("test-password"),
+                )
+                .unwrap();
+            let mut session = credentials::Jar::restore(&saved).unwrap();
+            // 仅测试用本地 HTTP 服务替换已验证的 HTTPS 地址。
+            session.root = root;
+            let runtime = Runtime::default();
+            *runtime.session.lock().await = Some(session);
+            let status = runtime.status().await.unwrap();
+            assert!(status.connected);
+            assert!(status.allowed_ids.is_empty());
+            assert!(status.selected_id.is_none() && !status.auto_approve);
+        });
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_saved_password_is_discarded_without_another_attempt() {
+        for (status, body) in [
+            ("403 Forbidden", ""),
+            ("200 OK", r#"{"error":"bad credentials"}"#),
+        ] {
+            let (root, worker) = mock_api(vec![
+                ("GET /api/connections/", "401 Unauthorized", ""),
+                ("POST /api/signin", status, body),
+            ]);
+            tauri::async_runtime::block_on(async {
+                let mut session = Session::new(root, Default::default()).unwrap();
+                session.status.username = Some("user".into());
+                session.password = Some("test-password".into());
+                let runtime = Runtime::default();
+                runtime.credential_empty.store(true, Ordering::Relaxed);
+                *runtime.session.lock().await = Some(session);
+                assert!(!runtime.status().await.unwrap().connected);
+                assert!(!runtime.status().await.unwrap().connected);
+                assert!(runtime.session.lock().await.is_none());
+            });
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_expired_queries_reauthenticate_once_and_never_replay_sql() {
+        let (root, worker) = mock_api(vec![
+            ("POST /api/query-result", "401 Unauthorized", ""),
+            ("POST /api/signin", "200 OK", "{}"),
+            ("GET /api/connections/", "200 OK", CATALOG),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let mut session = Session::new(root, Default::default()).unwrap();
+            session.status.username = Some("user".into());
+            session.password = Some("test-password".into());
+            session
+                .update_connections(
+                    serde_json::from_value(
+                        serde_json::from_str::<Value>(CATALOG).unwrap()["connections"].clone(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            session
+                .configure(vec!["db".into()], Some("db".into()))
+                .unwrap();
+            session
+                .set_auto_approve("db", &["db".into()], true)
+                .unwrap();
+            let runtime = Runtime::default();
+            *runtime.session.lock().await = Some(session);
+            let args = serde_json::json!({"table":"demo","columns":["name"]});
+            let tool = "prod_db_query_readonly";
+            let first = runtime.prepare(tool, &args).await.unwrap();
+            let second = runtime.prepare(tool, &args).await.unwrap();
+            let (a, b) =
+                futures_util::future::join(runtime.execute(first), runtime.execute(second)).await;
+            assert_eq!(a.unwrap_err(), "DB_STALE");
+            assert_eq!(b.unwrap_err(), "DB_STALE");
+            let slot = runtime.session.lock().await;
+            let status = &slot.as_ref().unwrap().status;
+            assert_eq!(status.selected_id.as_deref(), Some("db"));
+            assert!(!status.auto_approve);
         });
         worker.join().unwrap();
     }

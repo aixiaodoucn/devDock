@@ -419,9 +419,20 @@ impl Runtime {
                 )
             }
             Err(e) if e == AUTH_REQUIRED => {
-                *slot = None;
-                let _ = self.forget().await;
-                Err(e)
+                match s.reauthenticate().await {
+                    Ok(()) => {
+                        if s.status.remembered {
+                            self.persist(s).await;
+                        }
+                        // 旧审批属于已过期会话；调用方必须重新准备并确认查询。
+                        Err(STALE.into())
+                    }
+                    Err(error) if error == AUTH_REQUIRED => {
+                        *slot = None;
+                        Err(self.forget().await.unwrap_or(error))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(e) if e == "SQLPad 响应过大" => Err("DB_RESPONSE_LIMIT".into()),
             Err(_) => Err("DB_UNKNOWN".into()),
@@ -467,6 +478,7 @@ mod tests {
                 session: Mutex::new(Some(Session {
                     jar: Default::default(),
                     saved: None,
+                    password: None,
                     pending_connections: vec![],
                     pending_default: None,
                     client: Client::builder().no_proxy().build().unwrap(),

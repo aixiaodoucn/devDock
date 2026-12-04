@@ -87,6 +87,22 @@ const filtered = computed(() =>
 );
 const byName = computed(() => new Map(modules.value.map((m) => [m.moduleName, m])));
 const selected = computed(() => new Set(batches.value.flat().map((s) => s.moduleName)));
+const selectable = computed(() => filtered.value.filter((m) => actions(m).length));
+const selectedInView = computed(
+  () => selectable.value.filter((m) => selected.value.has(m.moduleName)).length,
+);
+// 批量勾选只追加当前可见的新模块，不重排用户已经安排的批次。
+function setVisibleSelection(checked: boolean) {
+  if (checked) {
+    const added = selectable.value.filter((m) => !selected.value.has(m.moduleName));
+    batches.value.push(...added.map((m) => [{ moduleName: m.moduleName, action: actions(m)[0] }]));
+  } else {
+    const visible = new Set(selectable.value.map((m) => m.moduleName));
+    batches.value = batches.value
+      .map((batch) => batch.filter((step) => !visible.has(step.moduleName)))
+      .filter((batch) => batch.length);
+  }
+}
 const canCancel = computed(() => !!task.value && isActiveTask(task.value.status));
 const canResolve = computed(() => ['blocked', 'unverified'].includes(task.value?.status ?? ''));
 const confirmingCancel = ref(false);
@@ -436,9 +452,36 @@ onBeforeUnmount(() => {
             查看最近任务
           </button>
         </div>
-        <label
-          >选择模块 <input v-model="search" type="search" placeholder="搜索当前范围的模块"
-        /></label>
+        <div class="selection-bar">
+          <h3>选择模块</h3>
+          <small aria-live="polite"
+            >当前可选 {{ selectable.length }} · 已选 {{ selectedInView }}</small
+          >
+          <div class="selection-actions">
+            <button
+              class="button small"
+              :disabled="busy || selectedInView === selectable.length"
+              title="选择当前结果中的所有可操作模块"
+              @click="setVisibleSelection(true)"
+            >
+              全选
+            </button>
+            <button
+              class="button small"
+              :disabled="busy || !selectedInView"
+              title="取消选择当前结果中的模块"
+              @click="setVisibleSelection(false)"
+            >
+              取消全选
+            </button>
+          </div>
+        </div>
+        <input
+          v-model="search"
+          type="search"
+          aria-label="搜索当前范围的模块"
+          placeholder="搜索当前范围的模块"
+        />
         <div class="module-list">
           <label
             v-for="m in filtered"
@@ -453,13 +496,20 @@ onBeforeUnmount(() => {
           >
           <p v-if="!filtered.length">{{ busy ? '正在加载…' : '无匹配模块' }}</p>
         </div>
-        <h3>安排执行批次</h3>
+        <div class="selection-bar">
+          <h3>安排执行批次</h3>
+          <small>{{ batches.length }} 批 · {{ selected.size }} 个模块</small>
+        </div>
         <small>批次顺序执行，同批并行；遇到失败时暂停后续批次，处理完后再继续。</small>
-        <section v-for="(batch, index) in batches" :key="batch[0].moduleName" class="job">
+        <section
+          v-for="(batch, index) in batches"
+          :key="batch[0].moduleName"
+          class="job plan-batch"
+        >
           <div class="controls">
-            <strong>第 {{ index + 1 }} 批</strong>
+            <strong>第 {{ index + 1 }} 批</strong><small>{{ batch.length }} 个模块</small>
             <button
-              class="button small"
+              class="button small join-batch"
               :disabled="
                 busy || !index || batches[index - 1].length + batch.length > MAX_BATCH_SIZE
               "
@@ -470,53 +520,57 @@ onBeforeUnmount(() => {
           </div>
           <div v-for="(step, row) in batch" :key="step.moduleName" class="step">
             <div class="step-main">
-              <strong>{{ step.moduleName }}</strong>
-              <small class="step-ip">{{ byName.get(step.moduleName)?.environment }}</small>
-              <select
-                v-model="step.action"
-                :disabled="busy"
-                :aria-label="`${step.moduleName} 动作`"
-              >
-                <option v-for="a in actions(byName.get(step.moduleName))" :key="a" :value="a">
-                  {{ label(a) }}
-                </option>
-              </select>
-              <button
-                class="button small"
-                :disabled="busy || batch.length === 1"
-                @click="split(index, row)"
-              >
-                {{ batch.length === 1 ? '已单独成批' : '单独成批' }}
-              </button>
-              <button
-                v-for="offset in [-1, 1] as const"
-                :key="offset"
-                class="button small order-icon"
-                :aria-label="`${offset < 0 ? '上移' : '下移'} ${step.moduleName}`"
-                :title="
-                  offset < 0
-                    ? row === 0
-                      ? '移入上一批'
-                      : '在本批上移'
-                    : row === batch.length - 1
-                      ? '移入下一批'
-                      : '在本批下移'
-                "
-                :disabled="busy || !destination(index, row, offset)"
-                @click="moveModule(index, row, offset)"
-              >
-                <component :is="offset < 0 ? ArrowUp : ArrowDown" :size="14" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                class="button small order-icon"
-                :disabled="busy"
-                :aria-label="`从本次计划移除 ${step.moduleName}`"
-                title="从本次计划移除"
-                @click="removeModule(step.moduleName)"
-              >
-                <Trash2 :size="14" aria-hidden="true" />
-              </button>
+              <div class="step-info">
+                <strong>{{ step.moduleName }}</strong>
+                <small class="step-ip">{{ byName.get(step.moduleName)?.environment }}</small>
+              </div>
+              <div class="step-actions">
+                <select
+                  v-model="step.action"
+                  :disabled="busy"
+                  :aria-label="`${step.moduleName} 动作`"
+                >
+                  <option v-for="a in actions(byName.get(step.moduleName))" :key="a" :value="a">
+                    {{ label(a) }}
+                  </option>
+                </select>
+                <button
+                  class="button small split-batch"
+                  :disabled="busy || batch.length === 1"
+                  @click="split(index, row)"
+                >
+                  {{ batch.length === 1 ? '已单独成批' : '单独成批' }}
+                </button>
+                <button
+                  v-for="offset in [-1, 1] as const"
+                  :key="offset"
+                  class="button small order-icon"
+                  :aria-label="`${offset < 0 ? '上移' : '下移'} ${step.moduleName}`"
+                  :title="
+                    offset < 0
+                      ? row === 0
+                        ? '移入上一批'
+                        : '在本批上移'
+                      : row === batch.length - 1
+                        ? '移入下一批'
+                        : '在本批下移'
+                  "
+                  :disabled="busy || !destination(index, row, offset)"
+                  @click="moveModule(index, row, offset)"
+                >
+                  <component :is="offset < 0 ? ArrowUp : ArrowDown" :size="14" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  class="button small order-icon remove-step"
+                  :disabled="busy"
+                  :aria-label="`从本次计划移除 ${step.moduleName}`"
+                  title="从本次计划移除"
+                  @click="removeModule(step.moduleName)"
+                >
+                  <Trash2 :size="14" aria-hidden="true" />
+                </button>
+              </div>
             </div>
             <small class="step-branch">测试分支：{{ byName.get(step.moduleName)?.branch }}</small>
           </div>
@@ -806,5 +860,75 @@ small {
 }
 .deploy-dialog textarea {
   width: 100%;
+}
+
+.selection-bar,
+.selection-actions,
+.step-info,
+.step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.selection-bar {
+  margin: 10px 0 6px;
+}
+.selection-bar small,
+.plan-batch .controls small,
+.step-ip {
+  color: var(--muted);
+}
+.selection-actions,
+.plan-batch .controls button {
+  margin-inline-start: auto;
+}
+.plan-batch {
+  margin: 8px 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.plan-batch .controls {
+  background: var(--surface-subtle);
+  padding: 6px 10px;
+  border-radius: 7px 7px 0 0;
+}
+.plan-batch .step {
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+}
+.plan-batch .step-main {
+  justify-content: space-between;
+}
+.step-info {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.step-actions {
+  gap: 4px;
+}
+.plan-batch .join-batch {
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+.plan-batch .split-batch {
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+.plan-batch .order-icon {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.plan-batch .remove-step {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+.plan-batch .button:disabled {
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+.plan-batch .button:hover:not(:disabled) {
+  border-color: currentColor;
 }
 </style>
