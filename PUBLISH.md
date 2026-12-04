@@ -1,9 +1,9 @@
 # 发布
 
 ```sh
-pnpm version:set 0.3.26
+pnpm version:set 0.3.27
 pnpm version:check
 git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock PUBLISH.md
-git commit -m "chore(release): 发布 0.3.26"
-git tag v0.3.26
+git commit -m "chore(release): 发布 0.3.27"
+git tag v0.3.27
 ```
