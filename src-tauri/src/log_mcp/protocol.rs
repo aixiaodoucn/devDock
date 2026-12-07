@@ -1041,7 +1041,7 @@ pub(crate) fn mysql_error(message: &str) -> &'static str {
     match message {
         "MYSQL_HISTORY_START" => "MySQL 直连｜无法保存本机执行记录，未执行数据库操作",
         "连接未启用" | "连接不存在" => "MySQL 直连｜所选连接不存在或未启用，请调用 mysql_list_connections 核对 connectionId",
-        crate::mysql_direct::SESSION_REQUIRED => "MySQL 直连｜请在 DevDock 中输入密码，勾选「本次运行记住密码」并保存连接，未执行数据库操作",
+        crate::mysql_direct::SESSION_REQUIRED => "MySQL 直连｜请在 DevDock 中输入密码，勾选「在此设备记住密码」并保存连接，未执行数据库操作",
         crate::mysql_direct::DATABASE_REQUIRED => "MySQL 直连｜多库连接必须指定 database，请从 mysql_list_connections 返回的 databases 中选择",
         crate::mysql_direct::DATABASE_NOT_SELECTED => "MySQL 直连｜database 不在此连接已选库中，请调用 mysql_list_connections 核对 databases",
         "只允许单条 SELECT、INSERT、UPDATE 或 DELETE；不支持注释、反斜杠转义或文件操作" => "MySQL 直连｜只允许单条 SELECT、INSERT、UPDATE 或 DELETE，不支持注释、反斜杠转义或文件操作",

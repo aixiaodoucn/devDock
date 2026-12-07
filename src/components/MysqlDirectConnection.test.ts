@@ -15,6 +15,7 @@ const saved = {
   enabled: true,
   hasPassword: true,
   sessionReady: true,
+  passwordRemembered: true,
 };
 const other = { ...saved, id: 'b', name: '归档库', databases: ['archive', 'history'] };
 const root = document.createElement('div');
@@ -34,7 +35,13 @@ const selectedDatabases = () =>
     .filter((item) => item.checked)
     .map((item) => item.value);
 const databaseInput = (name: string) => databaseInputs().find((item) => item.value === name)!;
-const { database: legacyDatabase, hasPassword: _, sessionReady: _ready, ...savedInput } = saved;
+const {
+  database: legacyDatabase,
+  hasPassword: _,
+  sessionReady: _ready,
+  passwordRemembered: _remembered,
+  ...savedInput
+} = saved;
 const savedConnection = { ...savedInput, databases: [legacyDatabase], rememberPassword: true };
 const rememberPassword = () => root.querySelector<HTMLInputElement>('[name=rememberPassword]')!;
 function fill(name: string, value: string) {
@@ -54,11 +61,13 @@ afterEach(() => {
   app.unmount();
   root.remove();
 });
-it('新增默认禁用且不记住密码，测试用草稿密码但保存只提交配置', async () => {
+it('新增默认禁用且记住密码，取消勾选后保存只提交配置', async () => {
   button('新增连接').click();
   await nextTick();
-  expect(rememberPassword().checked).toBe(false);
-  expect(root.textContent).toContain('本次运行记住密码');
+  expect(rememberPassword().checked).toBe(true);
+  expect(root.textContent).toContain('在此设备记住密码');
+  expect(root.textContent).not.toContain('本机私有文件中明文保存');
+  rememberPassword().click();
   expect(button('保存连接').disabled).toBe(true);
   expect(checkedTlsMode()).toBe('verifyIdentity');
   expect(tlsModeInputs().map((item) => item.value)).toEqual([
@@ -296,6 +305,53 @@ it('旧连接默认严格校验，可停用，保留原密码且不会将其复�
   });
   expect(root.textContent).toContain('1 / 2 可用');
 });
+it.each([
+  { sessionReady: true, passwordRemembered: undefined, checked: false, available: '2 / 2 可用' },
+  { sessionReady: true, passwordRemembered: false, checked: false, available: '2 / 2 可用' },
+  { sessionReady: false, passwordRemembered: true, checked: true, available: '1 / 2 可用' },
+])(
+  '编辑按持久状态 $passwordRemembered 回显，连接可用性独立判断',
+  async ({ sessionReady, passwordRemembered, checked, available }) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      connections: [{ ...saved, sessionReady, passwordRemembered }, other],
+    });
+    root.querySelector<HTMLButtonElement>('[aria-label="刷新 MySQL 直连状态"]')!.click();
+    await settle();
+    expect(root.textContent).toContain(available);
+    button('编辑').click();
+    await nextTick();
+    expect(rememberPassword().checked).toBe(checked);
+    expect(root.querySelector<HTMLInputElement>('[name=password]')?.value).toBe('');
+    expect(button('测试连接').disabled).toBe(true);
+  },
+);
+
+it('勾选后保存若未实际持久化，提示配置已保存但未确认密码已保存', async () => {
+  button('编辑').click();
+  await nextTick();
+  expect(rememberPassword().checked).toBe(true);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    connections: [{ ...saved, passwordRemembered: false }, other],
+  });
+  button('保存连接').click();
+  await settle();
+  expect(root.textContent).toContain('未确认密码已保存到此设备');
+  button('编辑').click();
+  await nextTick();
+  expect(rememberPassword().checked).toBe(false);
+});
+
+it('保存失败时提示重试且不展示命令原始内容', async () => {
+  button('编辑').click();
+  await nextTick();
+  vi.mocked(invoke).mockRejectedValueOnce('private fixture');
+  button('保存连接').click();
+  await settle();
+  expect(root.querySelector('[role=alert]')?.textContent).toContain('保存失败');
+  expect(root.textContent).not.toContain('private fixture');
+  expect(root.querySelector('form')).not.toBeNull();
+});
+
 it('取消记住密码后，须提供当次测试凭据，保存清除会话且保留已选库', async () => {
   button('编辑').click();
   await nextTick();
@@ -316,7 +372,10 @@ it('取消记住密码后，须提供当次测试凭据，保存清除会话且�
   databaseInput('reports').click();
   await nextTick();
   vi.mocked(invoke).mockResolvedValueOnce({
-    connections: [{ ...saved, hasPassword: false, sessionReady: false }, other],
+    connections: [
+      { ...saved, hasPassword: false, sessionReady: false, passwordRemembered: false },
+      other,
+    ],
   });
   button('保存连接').click();
   await settle();
@@ -326,7 +385,7 @@ it('取消记住密码后，须提供当次测试凭据，保存清除会话且�
   expect(root.textContent).toContain('需重新输入密码');
 });
 it('重启后需要重新输入密码；可只编辑配置，测试不会恢复会话', async () => {
-  const pending = { ...saved, hasPassword: false, sessionReady: false };
+  const pending = { ...saved, hasPassword: false, sessionReady: false, passwordRemembered: false };
   vi.mocked(invoke).mockResolvedValueOnce({ connections: [pending, other] });
   root.querySelector<HTMLButtonElement>('[aria-label="刷新 MySQL 直连状态"]')!.click();
   await settle();
@@ -407,7 +466,6 @@ it('新增须明确使用空密码；勾选并保存后空密码会话也可复�
   });
   databaseInput('public_data').click();
   root.querySelector<HTMLInputElement>('[name=enabled]')!.click();
-  rememberPassword().click();
   await nextTick();
   const empty = {
     ...savedConnection,
@@ -417,7 +475,10 @@ it('新增须明确使用空密码；勾选并保存后空密码会话也可复�
   };
   const { id, rememberPassword: remember, ...newConnection } = empty;
   vi.mocked(invoke).mockResolvedValueOnce({
-    connections: [{ ...newConnection, id, hasPassword: false, sessionReady: true }, other],
+    connections: [
+      { ...newConnection, id, hasPassword: false, sessionReady: true, passwordRemembered: true },
+      other,
+    ],
   });
   button('保存连接').click();
   await settle();

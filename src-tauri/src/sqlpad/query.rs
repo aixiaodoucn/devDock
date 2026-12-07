@@ -305,7 +305,8 @@ impl Runtime {
 
     // MCP 只获取本次已授权的库，不返回上游目录、驱动或会话信息。
     pub(crate) async fn list_allowed_connections(&self) -> Result<Value> {
-        let slot = self.session.lock().await;
+        let mut slot = self.session.lock().await;
+        self.restore_if_needed(&mut slot).await?;
         let s = slot.as_ref().ok_or(AUTH_REQUIRED)?;
         let connections: Vec<_> = s.status.connections.iter().filter(|c| s.status.allowed_ids.contains(&c.id)).map(|c| json!({"id":c.id,"name":c.name,"isDefault":s.status.selected_id.as_ref()==Some(&c.id)})).collect();
         Ok(json!({"connections":connections}))
@@ -317,7 +318,8 @@ impl Runtime {
         args: &Value,
         bound: Option<&str>,
     ) -> Result<Prepared> {
-        let slot = self.session.lock().await;
+        let mut slot = self.session.lock().await;
+        self.restore_if_needed(&mut slot).await?;
         let s = slot.as_ref().ok_or(AUTH_REQUIRED)?;
         let id = bound
             .or(s.status.selected_id.as_deref())

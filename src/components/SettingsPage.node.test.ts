@@ -1443,7 +1443,7 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
     await change(login, '[name=baseUrl]', 'https://example.invalid');
     await change(login, '[name=username]', 'logs');
     await change(login, '[name=password]', 'fixture');
-    login.querySelector<HTMLInputElement>('[type=checkbox]')!.click();
+    expect(login.querySelector<HTMLInputElement>('[type=checkbox]')!.checked).toBe(true);
     for (const action of ['login', 'logout']) {
       const tokenButton = Array.from(panel.root.querySelectorAll('button')).find(
         (b) => b.textContent?.trim() === '显示令牌',

@@ -1043,7 +1043,7 @@ fn mysql_execute_dispatches_once_and_redacts_driver_errors() {
             ("MYSQL_HISTORY_START", "未执行数据库操作"),
             (
                 "MySQL 连接缺少本次会话密码，请重新输入密码或显式选择空密码",
-                "勾选「本次运行记住密码」并保存连接，未执行数据库操作",
+                "勾选「在此设备记住密码」并保存连接，未执行数据库操作",
             ),
             (
                 "MCP 服务已停用；已提交的写入请先核对结果",

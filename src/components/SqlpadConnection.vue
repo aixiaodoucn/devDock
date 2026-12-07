@@ -8,7 +8,7 @@ const status = ref<SqlpadStatus | null>(null);
 const baseUrl = ref('');
 const email = ref('');
 const password = ref('');
-const remember = ref(false);
+const remember = ref(true);
 const pickerOpen = ref(false);
 const search = ref('');
 const matches = computed(() => {
@@ -63,12 +63,15 @@ async function update(load: () => Promise<SqlpadStatus>, error: string) {
     const result = await load();
     pickerOpen.value = false;
     search.value = '';
+    // 结束已登录会话后恢复默认值，登录失败后重试保留用户选择。
+    if (status.value?.connected && !result.connected) remember.value = true;
     status.value = result;
     baseUrl.value = result.baseUrl || baseUrl.value;
     allowedIds.value = [...savedIds.value];
     defaultId.value = result.selectedId;
   } catch {
     // IPC 错误可能包含请求参数，只展示固定提示，并要求重新获取可信状态。
+    if (status.value?.connected) remember.value = true;
     status.value = null;
     allowedIds.value = [];
     defaultId.value = null;
@@ -98,7 +101,6 @@ function login() {
   );
   email.value = '';
   password.value = '';
-  remember.value = false;
 }
 function changeAllowed(event: Event) {
   confirmed.value = false;
@@ -177,7 +179,7 @@ onMounted(refresh);
       <p role="status" class="hint">
         {{
           status.passwordRemembered
-            ? '本次运行已记住密码。会话失效时尝试自动登录一次。'
+            ? '已在此设备记住密码，重启应用后可恢复登录。'
             : status.remembered
               ? '已恢复旧版登录会话。会话失效后需重新登录，免审批需重新开启。'
               : '仅本次会话。'
@@ -298,12 +300,7 @@ onMounted(refresh);
         /></label>
         <label class="remember">
           <input v-model="remember" type="checkbox" />
-          <span>
-            本次运行记住密码
-            <small
-              >仅保存在内存中。会话失效时尝试自动登录一次。退出登录或重启应用后需重新输入密码。不勾选则不缓存密码。</small
-            >
-          </span>
+          <span>在此设备记住密码</span>
         </label>
         <div class="actions">
           <button type="submit" class="button small primary" :disabled="busy">登录 SQLPad</button>

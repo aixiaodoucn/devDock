@@ -82,7 +82,17 @@ fn directory(path: &Path, create: bool, private: bool) -> Result<bool> {
 }
 
 fn file_path(root: &Path, key: &str, create: bool) -> Result<Option<PathBuf>> {
-    if !matches!(key, "scm" | "scm-prodlog" | "sqlpad" | "mcp-bridge") {
+    if !matches!(
+        key,
+        "scm"
+            | "scm-prodlog"
+            | "sqlpad"
+            | "mcp-bridge"
+            | "scm-password"
+            | "scm-prodlog-password"
+            | "sqlpad-password"
+            | "mysql-direct-passwords"
+    ) {
         return Err(UNAVAILABLE.into());
     }
     let dir = root.join("private-credentials");
@@ -226,8 +236,28 @@ mod tests {
         assert_eq!(read_at(&dev, "sqlpad").unwrap(), None);
         clear_at(&dev, "mcp-bridge").unwrap();
         assert!(!dev.exists());
-        for key in ["scm", "scm-prodlog", "sqlpad", "mcp-bridge"] {
+        for key in [
+            "scm",
+            "scm-prodlog",
+            "sqlpad",
+            "mcp-bridge",
+            "scm-password",
+            "scm-prodlog-password",
+            "sqlpad-password",
+            "mysql-direct-passwords",
+        ] {
             write_at(&dev, key, key).unwrap();
+            assert_eq!(read_at(&dev, key).unwrap().as_deref(), Some(key));
+            assert_eq!(read_at(&prod, key).unwrap(), None);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let file = file_path(&dev, key, false).unwrap().unwrap();
+                assert_eq!(
+                    fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
         }
         write_at(&dev, "mcp-bridge", "rotated").unwrap();
         assert_eq!(

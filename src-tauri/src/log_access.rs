@@ -636,7 +636,7 @@ async fn require_mcp_source(
     if mysql_enabled || other_ready.await {
         Ok(())
     } else {
-        Err("请先启用 MySQL 直连并设置本次会话密码、登录项目或日志 SCM，或登录 SQLPad 并选定只读连接".into())
+        Err("请先为 MySQL 直连保存可用密码并启用连接、登录项目或日志 SCM，或登录 SQLPad 并选定只读连接".into())
     }
 }
 

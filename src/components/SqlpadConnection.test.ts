@@ -54,7 +54,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('只向独立登录命令发送一次凭据，失败时清空表单并隐藏原始错误', async () => {
+it('仅向登录命令发送凭据，失败后清空凭据并保留重试时的记住密码选项', async () => {
   const saved = vi.spyOn(Storage.prototype, 'setItem');
   vi.mocked(invoke).mockResolvedValue(offline);
   await mount();
@@ -73,6 +73,9 @@ it('只向独立登录命令发送一次凭据，失败时清空表单并隐藏�
     expect(invoke).toHaveBeenCalledTimes(1);
   }
   vi.mocked(invoke).mockRejectedValueOnce(new Error(`${email} ${password}`));
+  const checkbox = () => root.querySelector<HTMLInputElement>('form input[type=checkbox]')!;
+  expect(checkbox().checked).toBe(true);
+  checkbox().click();
   fill('url', `${offline.baseUrl}/`);
   submit();
   await settle();
@@ -87,11 +90,27 @@ it('只向独立登录命令发送一次凭据，失败时清空表单并隐藏�
   expect(root.textContent).not.toContain(email);
   root.querySelector('button')!.click();
   await settle();
+  expect(checkbox().checked).toBe(false);
   for (const field of root.querySelectorAll<HTMLInputElement>(
     'input[type=email],input[type=password]',
   )) {
     expect(field.value).toBe('');
   }
+  vi.mocked(invoke).mockResolvedValueOnce(online);
+  fill('email', email);
+  fill('password', password);
+  submit();
+  await settle();
+  expect(invoke).toHaveBeenLastCalledWith('sqlpad_login', {
+    baseUrl: offline.baseUrl,
+    email,
+    password,
+    remember: false,
+  });
+  vi.mocked(invoke).mockResolvedValueOnce(offline);
+  root.querySelector<HTMLButtonElement>('header button.negative')!.click();
+  await settle();
+  expect(checkbox().checked).toBe(true);
   expect(saved).not.toHaveBeenCalled();
 });
 
@@ -191,10 +210,10 @@ it('移除默认库后必须手选新默认库，清空全部授权前须再次�
 });
 
 it.each([
-  { passwordRemembered: true, warning: null, label: '本次运行已记住密码' },
+  { passwordRemembered: true, warning: null, label: '已在此设备记住密码' },
   { passwordRemembered: false, warning: '无法记住密码。', label: '仅本次会话' },
 ])(
-  '勾选后根据后端返回的实际密码缓存状态展示 $label',
+  '默认勾选并根据后端返回的实际密码持久化状态展示 $label',
   async ({ passwordRemembered, warning, label }) => {
     vi.mocked(invoke)
       .mockResolvedValueOnce(offline)
@@ -208,14 +227,8 @@ it.each([
     const checkboxes = root.querySelectorAll<HTMLInputElement>('form input[type=checkbox]');
     expect(checkboxes).toHaveLength(1);
     const [checkbox] = checkboxes;
-    expect(checkbox.checked).toBe(false);
-    expect(checkbox.closest('label')?.textContent).toContain('本次运行记住密码');
-    const form = root.querySelector('form')!;
-    expect(form.textContent).toContain('仅保存在内存中');
-    expect(form.textContent).toContain('会话失效时尝试自动登录一次');
-    expect(form.textContent).toContain('退出登录或重启应用后需重新输入密码');
-    expect(form.textContent).toContain('不勾选则不缓存密码');
-    checkbox.click();
+    expect(checkbox.checked).toBe(true);
+    expect(checkbox.closest('label')?.textContent?.trim()).toBe('在此设备记住密码');
     fill('email', 'fixture@example.invalid');
     fill('password', 'test-only');
     submit();
@@ -239,12 +252,21 @@ it.each([
     vi.mocked(invoke).mockResolvedValueOnce(offline);
     root.querySelector<HTMLButtonElement>('header button.negative')!.click();
     await settle();
-    expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(false);
+    expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(true);
     if (warning) expect(root.textContent).not.toContain(warning);
   },
 );
 
-it('旧 Cookie 恢复会话及已选连接，免审批和密码缓存均未开启', async () => {
+it('未连接时默认勾选且不会填入密码或自动重放登录', async () => {
+  vi.mocked(invoke).mockResolvedValueOnce({ ...offline, passwordRemembered: true });
+  await mount();
+  expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(true);
+  expect(root.querySelector<HTMLInputElement>('form input[type=password]')?.value).toBe('');
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
+  expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual(['sqlpad_status']);
+});
+
+it('旧 Cookie 恢复会话及已选连接，免审批和密码保存均未开启', async () => {
   vi.mocked(invoke).mockResolvedValueOnce({
     ...online,
     remembered: true,
@@ -279,7 +301,7 @@ it('刷新采用后端重新登录后的授权状态，前端只查询状态', a
   expect(tag('one').getAttribute('aria-pressed')).toBe('false');
   expect(tag('two').getAttribute('aria-pressed')).toBe('true');
   expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(false);
-  expect(root.textContent).toContain('本次运行已记住密码');
+  expect(root.textContent).toContain('已在此设备记住密码');
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
     'sqlpad_status',
     'sqlpad_status',
@@ -306,7 +328,7 @@ it('免审批默认关闭，仅主动操作时向后端授权当前连接', asyn
   }
 });
 
-it('旧 Cookie 会话失效后移除连接和审批信息，不勾选密码选项', async () => {
+it('旧 Cookie 会话失效后移除连接和审批信息，登录表单默认勾选记住密码', async () => {
   vi.mocked(invoke)
     .mockResolvedValueOnce({
       ...online,
@@ -330,7 +352,7 @@ it('旧 Cookie 会话失效后移除连接和审批信息，不勾选密码选�
   expect(root.textContent).not.toContain('尚未登录或会话已失效');
   expect(root.querySelector<HTMLInputElement>('[type=email]')?.value).toBe('');
   expect(root.querySelector<HTMLInputElement>('[type=password]')?.value).toBe('');
-  expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(false);
+  expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(true);
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
     'sqlpad_status',
     'sqlpad_status',

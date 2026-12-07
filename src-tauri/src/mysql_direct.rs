@@ -58,7 +58,7 @@ pub fn has_enabled(app: &AppHandle) -> bool {
 }
 
 pub(crate) async fn enabled_snapshot(app: AppHandle) -> Option<bool> {
-    // 快照仅检查配置及进程内会话，不发起数据库连接。
+    // 快照只检查本机配置和凭据，不发起数据库连接。
     blocking(move || store::has_enabled(&app)).await.ok()
 }
 fn field<'a>(args: &'a Value, key: &str, max: usize) -> R<&'a str> {
@@ -122,8 +122,8 @@ mod tests {
             "username":"user","database":"App","enabled":true,"secret":"sealed-reference"
         }))
         .unwrap();
-        assert_eq!(profile.public(None)["databases"], json!(["App"]));
-        assert_eq!(profile.public(None)["database"], "App");
+        assert_eq!(profile.public(None, false)["databases"], json!(["App"]));
+        assert_eq!(profile.public(None, false)["database"], "App");
         let migrated = serde_json::to_value(profile).unwrap();
         assert_eq!(migrated["databases"], json!(["App"]));
         assert!(migrated.get("database").is_none());
@@ -139,7 +139,10 @@ mod tests {
             "database":"legacy","databases":["app","App"," app"],"enabled":true
         });
         let input: Input = serde_json::from_value(draft.clone()).unwrap();
-        let public = input.profile("id".into(), false).unwrap().public(None);
+        let public = input
+            .profile("id".into(), false)
+            .unwrap()
+            .public(None, false);
         assert_eq!(public["databases"], draft["databases"]);
         assert!(public.get("database").is_none());
 
@@ -157,7 +160,10 @@ mod tests {
         draft.as_object_mut().unwrap().remove("databases");
         let input: Input = serde_json::from_value(draft).unwrap();
         assert_eq!(
-            input.profile("id".into(), false).unwrap().public(None)["databases"],
+            input
+                .profile("id".into(), false)
+                .unwrap()
+                .public(None, false)["databases"],
             json!(["legacy"])
         );
     }
@@ -242,7 +248,7 @@ mod tests {
         let legacy_input = json!({"name":"local","host":"localhost","port":3306,"username":"user","database":"app","enabled":true});
         let input: Input = serde_json::from_value(legacy_input.clone()).unwrap();
         let profile = input.profile("id".into(), false).unwrap();
-        assert_eq!(profile.public(None)["tlsMode"], "verifyIdentity");
+        assert_eq!(profile.public(None, false)["tlsMode"], "verifyIdentity");
         assert!(matches!(
             query::connect_options(&profile, "", Some("app")).get_ssl_mode(),
             MySqlSslMode::VerifyIdentity
@@ -252,7 +258,7 @@ mod tests {
         legacy_config["id"] = json!("id");
         legacy_config["secret"] = Value::Null;
         let profile: Profile = serde_json::from_value(legacy_config).unwrap();
-        assert_eq!(profile.public(None)["tlsMode"], "verifyIdentity");
+        assert_eq!(profile.public(None, false)["tlsMode"], "verifyIdentity");
     }
 
     #[test]
@@ -265,7 +271,7 @@ mod tests {
         let saved = serde_json::to_value(profile).unwrap();
         assert_eq!(saved["tlsMode"], "required");
         let profile: Profile = serde_json::from_value(saved.clone()).unwrap();
-        assert_eq!(profile.public(None)["tlsMode"], "required");
+        assert_eq!(profile.public(None, false)["tlsMode"], "required");
         assert!(matches!(
             query::connect_options(&profile, "", Some("app")).get_ssl_mode(),
             MySqlSslMode::Required
@@ -279,7 +285,7 @@ mod tests {
         let saved = serde_json::to_value(profile).unwrap();
         assert_eq!(saved["tlsMode"], "disabled");
         let profile: Profile = serde_json::from_value(saved.clone()).unwrap();
-        assert_eq!(profile.public(None)["tlsMode"], "disabled");
+        assert_eq!(profile.public(None, false)["tlsMode"], "disabled");
         assert!(matches!(
             query::connect_options(&profile, "", Some("app")).get_ssl_mode(),
             MySqlSslMode::Disabled

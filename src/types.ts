@@ -209,9 +209,9 @@ export interface MysqlDirectInput {
   databases: string[];
   enabled: boolean;
   tlsMode: MysqlDirectTlsMode;
-  /** 空字符串明确表示使用空密码；勾选记住密码时省略可复用匹配的运行会话。 */
+  /** 空字符串明确表示使用空密码；勾选记住密码时省略可复用匹配的会话密码。 */
   password?: string;
-  /** 保存时为 false，只保存配置并清除当前连接的内存密码。 */
+  /** 保存时为 false，只保存配置并清除该连接的本机密码及会话密码。 */
   rememberPassword?: boolean;
 }
 export interface MysqlDirectConnection extends Omit<
@@ -224,6 +224,8 @@ export interface MysqlDirectConnection extends Omit<
   tlsMode?: MysqlDirectTlsMode;
   /** 运行会话已提供凭据，包含明确使用空密码。 */
   sessionReady: boolean;
+  /** 凭据已持久保存于本机。旧版响应可能不含此字段。 */
+  passwordRemembered?: boolean;
   /** 当前会话持有非空密码。 */
   hasPassword: boolean;
 }
@@ -239,7 +241,7 @@ export interface SqlpadStatus {
   username: string | null;
   /** 旧版 Cookie 会话。 */
   remembered: boolean;
-  /** 当前运行在内存中保留了密码。旧版响应可能不含此字段。 */
+  /** 密码已持久保存于本机。旧版响应可能不含此字段。 */
   passwordRemembered?: boolean;
   warning: string | null;
   baseUrl: string;
@@ -260,7 +262,7 @@ export interface ScmStatus {
   username: string | null;
   /** 旧版 Cookie 会话。 */
   remembered: boolean;
-  /** 当前运行在内存中保留了密码。旧版响应可能不含此字段。 */
+  /** 密码已持久保存于本机。旧版响应可能不含此字段。 */
   passwordRemembered?: boolean;
   message: string | null;
 }

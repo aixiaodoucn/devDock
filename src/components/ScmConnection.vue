@@ -16,7 +16,7 @@ const emit = defineEmits<{ connected: [status: ScmStatus]; change: [status: ScmS
 const baseUrl = ref('');
 const username = ref('');
 const password = ref('');
-const remember = ref(false);
+const remember = ref(true);
 const status = ref<ScmStatus | null>(null);
 const expired = computed(
   () =>
@@ -28,11 +28,11 @@ const error = ref('');
 let generation = 0;
 let disposed = false;
 function accept(value: ScmStatus) {
+  // 重新打开登录表单时恢复默认值，同一表单内的刷新和重试保留用户选择。
+  if (status.value?.connected && !value.connected) remember.value = true;
   status.value = value;
   baseUrl.value = value.baseUrl ?? baseUrl.value;
   username.value = value.username ?? username.value;
-  // 旧 Cookie 状态不能代替用户本次登录时的密码缓存选择。
-  remember.value = false;
   emit('change', value);
   if (value.connected) emit('connected', value);
 }
@@ -99,7 +99,7 @@ watch(
       ++generation;
       pending.value = false;
       password.value = '';
-      remember.value = false;
+      if (status.value?.connected) remember.value = true;
       status.value = null;
     }
   },
@@ -152,7 +152,9 @@ onBeforeUnmount(() => {
           <dd>{{ status.username || '未提供用户名' }}</dd>
         </div>
       </dl>
-      <p v-if="status.passwordRemembered" role="status" class="hint">本次运行已记住密码。</p>
+      <p v-if="status.passwordRemembered" role="status" class="hint">
+        已在此设备记住密码，重启应用后可恢复登录。
+      </p>
     </div>
     <p v-else-if="pending && !status" class="hint" role="status">正在检查登录状态…</p>
     <form v-else @submit.prevent="request('login')">
@@ -174,12 +176,7 @@ onBeforeUnmount(() => {
         /></label>
         <label class="remember">
           <input v-model="remember" type="checkbox" />
-          <span>
-            本次运行记住密码
-            <small
-              >仅保存在内存中。会话失效时尝试自动登录一次。退出登录或重启应用后需重新输入密码。不勾选则不缓存密码。</small
-            >
-          </span>
+          <span>在此设备记住密码</span>
         </label>
         <div class="connection-actions">
           <button class="button small primary" type="submit">

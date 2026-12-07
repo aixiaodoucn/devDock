@@ -124,13 +124,15 @@ it('本机私有存储失败的安全提示可见，刷新发现过期后清除�
     expect(panel.changed).toHaveBeenLastCalledWith(expect.objectContaining({ connected: false }));
     expect(panel.root.querySelector('.connection-summary')).toBeNull();
     expect(panel.root.querySelector('[name="password"]')).not.toBeNull();
+    expect(panel.root.querySelector<HTMLInputElement>('form [type=checkbox]')?.checked).toBe(true);
   } finally {
     panel.close();
   }
 });
-it('登录成功清除密码且只发送安全状态，记住默认关闭', async () => {
+it('登录默认记住密码，登录成功后清除密码且只发送安全状态', async () => {
   const panel = mount();
   await flush();
+  expect(panel.root.querySelector<HTMLInputElement>('form [type=checkbox]')?.checked).toBe(true);
   for (const [name, value] of [
     ['baseUrl', 'https://example.invalid'],
     ['username', 'example'],
@@ -142,7 +144,7 @@ it('登录成功清除密码且只发送安全状态，记住默认关闭', asyn
   }
   panel.root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
   await flush();
-  expect(api.scmLogin).toHaveBeenCalledWith('https://example.invalid', 'example', 'secret', false);
+  expect(api.scmLogin).toHaveBeenCalledWith('https://example.invalid', 'example', 'secret', true);
   expect((panel.root.querySelector('[name="password"]') as HTMLInputElement)?.value ?? '').toBe('');
   expect(JSON.stringify(panel.changed.mock.calls)).not.toContain('secret');
   panel.close();
@@ -180,15 +182,11 @@ it('同名的项目和生产日志 SCM 只向各自来源发送凭据与记住�
     await flush();
     for (const panel of [project, log]) {
       const checkbox = panel.root.querySelector<HTMLInputElement>('form [type=checkbox]')!;
-      expect(checkbox.checked).toBe(false);
-      expect(checkbox.closest('label')?.textContent).toContain('本次运行记住密码');
+      expect(checkbox.checked).toBe(true);
+      expect(checkbox.closest('label')?.textContent?.trim()).toBe('在此设备记住密码');
       const form = panel.root.querySelector('form')!;
-      expect(form.textContent).toContain('仅保存在内存中');
-      expect(form.textContent).toContain('会话失效时尝试自动登录一次');
-      expect(form.textContent).toContain('退出登录或重启应用后需重新输入密码');
-      expect(form.textContent).toContain('不勾选则不缓存密码');
-      if (panel === project) {
-        checkbox.checked = true;
+      if (panel === log) {
+        checkbox.checked = false;
         checkbox.dispatchEvent(new Event('change'));
       }
       const password = form.querySelector<HTMLInputElement>('[type=password]')!;
@@ -209,14 +207,14 @@ it('同名的项目和生产日志 SCM 只向各自来源发送凭据与记住�
       'test-only',
       false,
     );
-    expect(project.root.textContent).toContain('本次运行已记住密码');
-    expect(log.root.textContent).not.toContain('本次运行已记住密码');
+    expect(project.root.textContent).toContain('已在此设备记住密码');
+    expect(log.root.textContent).not.toContain('已在此设备记住密码');
     project.root.querySelector<HTMLButtonElement>('header button.negative')!.click();
     await flush();
     expect(api.scmLogout).toHaveBeenCalledOnce();
     expect(api.logScmLogout).not.toHaveBeenCalled();
     expect(project.root.querySelector<HTMLInputElement>('form [type=checkbox]')?.checked).toBe(
-      false,
+      true,
     );
     expect(log.root.querySelector('.connection-summary')?.textContent).toContain(logs.baseUrl);
   } finally {
@@ -224,6 +222,28 @@ it('同名的项目和生产日志 SCM 只向各自来源发送凭据与记住�
     log.close();
   }
 });
+
+it.each(['project', 'logs'] as const)(
+  '会话未连接时，%s 默认勾选且不会填入密码或自动登录',
+  async (scope) => {
+    const offline = { ...status, connected: false, passwordRemembered: true };
+    vi.mocked(scope === 'project' ? api.scmStatus : api.logScmStatus).mockResolvedValueOnce(
+      offline,
+    );
+    const panel = mount(scope);
+    try {
+      await flush();
+      expect(panel.root.querySelector<HTMLInputElement>('form [type=checkbox]')?.checked).toBe(
+        true,
+      );
+      expect(panel.root.querySelector<HTMLInputElement>('[name="password"]')?.value).toBe('');
+      expect(api.scmLogin).not.toHaveBeenCalled();
+      expect(api.logScmLogin).not.toHaveBeenCalled();
+    } finally {
+      panel.close();
+    }
+  },
+);
 
 it('会话过期只提示重新登录，不自动发送凭据', async () => {
   vi.mocked(api.scmStatus).mockResolvedValueOnce({
@@ -256,11 +276,20 @@ it('登录失败不展示密码且阻止重复登录', async () => {
     input.dispatchEvent(new Event('input'));
   }
   const form = panel.root.querySelector('form')!;
+  const checkbox = form.querySelector<HTMLInputElement>('[type=checkbox]')!;
+  checkbox.checked = false;
+  checkbox.dispatchEvent(new Event('change'));
   form.dispatchEvent(new Event('submit', { cancelable: true }));
   form.dispatchEvent(new Event('submit', { cancelable: true }));
-  expect(api.scmLogin).toHaveBeenCalledTimes(1);
+  expect(api.scmLogin).toHaveBeenCalledExactlyOnceWith(
+    status.baseUrl,
+    status.username,
+    'secret',
+    false,
+  );
   fail(new Error('secret'));
   await flush();
   expect(panel.root.textContent).not.toContain('secret');
+  expect(checkbox.checked).toBe(false);
   panel.close();
 });

@@ -1,11 +1,36 @@
-//! SQLPad 仅兼容读取旧版私有会话文件，不再写入 Cookie、连接授权或密码。
+//! 独立保存显式记住的登录信息；旧会话文件仅兼容读取普通 Cookie。
 use super::*;
 use cookie_store::{Cookie, CookieStore};
 use reqwest::cookie::CookieStore as HttpCookies;
 use std::sync::RwLock;
 
-pub(super) const WARNING: &str = "本机私有会话存储不可用，SQLPad 登录仅在本次运行有效";
-pub(super) const CLEAR_WARNING: &str = "无法删除本机已记住的 SQLPad 会话";
+pub(super) const LOAD_WARNING: &str = "无法读取本机已记住的 SQLPad 登录";
+pub(super) const SAVE_WARNING: &str = "无法保存 SQLPad 登录，记住密码仅在本次运行有效";
+#[cfg(not(test))]
+pub(super) const CLEAR_WARNING: &str = "无法删除本机已记住的 SQLPad 登录";
+pub(super) const RESTORE_WARNING: &str = "无法自动恢复 SQLPad 登录，请重新登录";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PasswordSnapshot {
+    pub(super) root: String,
+    pub(super) email: String,
+    pub(super) password: String,
+    pub(super) allowed: Vec<Connection>,
+    pub(super) default_id: Option<String>,
+}
+
+impl PasswordSnapshot {
+    pub(super) fn decode(value: &str) -> Result<(Self, Url)> {
+        let saved: Self = serde_json::from_str(value).map_err(|_| LOAD_WARNING)?;
+        let root = root_url(&saved.root).map_err(|_| LOAD_WARNING)?;
+        Session::validate_connections(&saved.allowed).map_err(|_| LOAD_WARNING)?;
+        if saved.email.trim().is_empty() || saved.password.is_empty() {
+            return Err(LOAD_WARNING.into());
+        }
+        Ok((saved, root))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Jar(RwLock<CookieStore>);
@@ -63,19 +88,92 @@ impl Jar {
     }
 }
 
-const KEY: &str = "sqlpad";
-
-pub(super) async fn load() -> Result<Option<String>> {
-    tokio::task::spawn_blocking(|| crate::local_credentials::load(KEY))
-        .await
-        .map_err(|_| WARNING)?
-        .map_err(|_| WARNING.into())
+#[derive(Clone, Copy)]
+pub(super) enum Entry {
+    LegacyCookie,
+    Password,
 }
-pub(super) async fn clear() -> Result<()> {
-    tokio::task::spawn_blocking(|| crate::local_credentials::clear(KEY))
+
+#[cfg(not(test))]
+impl Entry {
+    fn key(self) -> &'static str {
+        match self {
+            Self::LegacyCookie => "sqlpad",
+            Self::Password => "sqlpad-password",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Storage {
+    // 测试永远不读写真实用户凭据；可跨 Runtime 共享以模拟重启。
+    #[cfg(test)]
+    pub(super) fixture: Arc<RwLock<Fixture>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Fixture {
+    pub(super) cookie: Option<String>,
+    pub(super) password: Option<String>,
+    pub(super) fail_save: bool,
+    pub(super) fail_load_password: bool,
+}
+
+impl Storage {
+    pub(super) async fn load(&self, entry: Entry) -> Result<Option<String>> {
+        #[cfg(not(test))]
+        return tokio::task::spawn_blocking(move || crate::local_credentials::load(entry.key()))
+            .await
+            .map_err(|_| LOAD_WARNING)?
+            .map_err(|_| LOAD_WARNING.into());
+        #[cfg(test)]
+        {
+            let fixture = self.fixture.read().unwrap();
+            Ok(match entry {
+                Entry::LegacyCookie => fixture.cookie.clone(),
+                Entry::Password if fixture.fail_load_password => return Err(LOAD_WARNING.into()),
+                Entry::Password => fixture.password.clone(),
+            })
+        }
+    }
+
+    pub(super) async fn clear(&self, entry: Entry) -> Result<()> {
+        #[cfg(not(test))]
+        return tokio::task::spawn_blocking(move || crate::local_credentials::clear(entry.key()))
+            .await
+            .map_err(|_| CLEAR_WARNING)?
+            .map_err(|_| CLEAR_WARNING.into());
+        #[cfg(test)]
+        {
+            let mut fixture = self.fixture.write().unwrap();
+            match entry {
+                Entry::LegacyCookie => fixture.cookie = None,
+                Entry::Password => fixture.password = None,
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) async fn save_password(&self, snapshot: PasswordSnapshot) -> Result<()> {
+        let value = serde_json::to_string(&snapshot).map_err(|_| SAVE_WARNING)?;
+        #[cfg(not(test))]
+        return tokio::task::spawn_blocking(move || {
+            crate::local_credentials::save(Entry::Password.key(), &value)
+        })
         .await
-        .map_err(|_| CLEAR_WARNING)?
-        .map_err(|_| CLEAR_WARNING.into())
+        .map_err(|_| SAVE_WARNING)?
+        .map_err(|_| SAVE_WARNING.into());
+        #[cfg(test)]
+        {
+            let mut fixture = self.fixture.write().unwrap();
+            if fixture.fail_save {
+                return Err(SAVE_WARNING.into());
+            }
+            fixture.password = Some(value);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
