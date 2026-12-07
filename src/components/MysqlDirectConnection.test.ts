@@ -35,7 +35,8 @@ const selectedDatabases = () =>
     .map((item) => item.value);
 const databaseInput = (name: string) => databaseInputs().find((item) => item.value === name)!;
 const { database: legacyDatabase, hasPassword: _, sessionReady: _ready, ...savedInput } = saved;
-const savedConnection = { ...savedInput, databases: [legacyDatabase] };
+const savedConnection = { ...savedInput, databases: [legacyDatabase], rememberPassword: true };
+const rememberPassword = () => root.querySelector<HTMLInputElement>('[name=rememberPassword]')!;
 function fill(name: string, value: string) {
   const input = root.querySelector<HTMLInputElement>(`[name=${name}]`)!;
   input.value = value;
@@ -53,9 +54,11 @@ afterEach(() => {
   app.unmount();
   root.remove();
 });
-it('新增默认禁用并严格校验 TLS，可先测试草稿再保存', async () => {
+it('新增默认禁用且不记住密码，测试用草稿密码但保存只提交配置', async () => {
   button('新增连接').click();
   await nextTick();
+  expect(rememberPassword().checked).toBe(false);
+  expect(root.textContent).toContain('本次运行记住密码');
   expect(button('保存连接').disabled).toBe(true);
   expect(checkedTlsMode()).toBe('verifyIdentity');
   expect(tlsModeInputs().map((item) => item.value)).toEqual([
@@ -68,18 +71,21 @@ it('新增默认禁用并严格校验 TLS，可先测试草稿再保存', async 
     host: 'dev.invalid',
     databases: [],
     username: 'dev',
-    password: 'fixture',
     port: 3306,
     enabled: false,
     tlsMode: 'verifyIdentity',
   };
-  for (const name of ['name', 'host', 'username', 'password'] as const) fill(name, input[name]);
+  const credentials = { password: 'fixture', rememberPassword: false };
+  for (const name of ['name', 'host', 'username'] as const) fill(name, input[name]);
+  fill('password', credentials.password);
   await nextTick();
   expect(button('保存连接').disabled).toBe(true);
   vi.mocked(invoke).mockResolvedValueOnce({ databases: ['dev', 'shared', 'dev'] });
   button('测试连接').click();
   await settle();
-  expect(invoke).toHaveBeenLastCalledWith('mysql_direct_test', { connection: input });
+  expect(invoke).toHaveBeenLastCalledWith('mysql_direct_test', {
+    connection: { ...input, ...credentials },
+  });
   expect(invoke).toHaveBeenCalledTimes(2);
   expect(root.textContent).toContain('测试连接成功');
   expect(databaseNames()).toEqual(['dev', 'shared']);
@@ -90,17 +96,18 @@ it('新增默认禁用并严格校验 TLS，可先测试草稿再保存', async 
   databaseInput('shared').click();
   await nextTick();
   const connection = { ...input, databases: ['dev', 'shared'] };
-  const { password, ...publicConnection } = connection;
   vi.mocked(invoke).mockResolvedValueOnce({
     connections: [
       saved,
       other,
-      { ...publicConnection, id: 'new', hasPassword: true, sessionReady: true },
+      { ...connection, id: 'new', hasPassword: false, sessionReady: false },
     ],
   });
   button('保存连接').click();
   await settle();
-  expect(invoke).toHaveBeenLastCalledWith('mysql_direct_save', { connection });
+  expect(invoke).toHaveBeenLastCalledWith('mysql_direct_save', {
+    connection: { ...connection, rememberPassword: false },
+  });
   expect(root.textContent).toContain('dev、shared');
   expect(root.querySelector('form')).toBeNull();
   expect(root.textContent).toContain('开发库');
@@ -289,6 +296,35 @@ it('旧连接默认严格校验，可停用，保留原密码且不会将其复�
   });
   expect(root.textContent).toContain('1 / 2 可用');
 });
+it('取消记住密码后，须提供当次测试凭据，保存清除会话且保留已选库', async () => {
+  button('编辑').click();
+  await nextTick();
+  expect(rememberPassword().checked).toBe(true);
+  rememberPassword().click();
+  await nextTick();
+  expect(button('测试连接').disabled).toBe(true);
+  expect(selectedDatabases()).toEqual([legacyDatabase]);
+  fill('password', 'test-only');
+  await nextTick();
+  vi.mocked(invoke).mockResolvedValueOnce({ databases: [legacyDatabase, 'reports'] });
+  button('测试连接').click();
+  await settle();
+  const connection = { ...savedConnection, tlsMode: 'verifyIdentity', rememberPassword: false };
+  expect(invoke).toHaveBeenLastCalledWith('mysql_direct_test', {
+    connection: { ...connection, password: 'test-only' },
+  });
+  databaseInput('reports').click();
+  await nextTick();
+  vi.mocked(invoke).mockResolvedValueOnce({
+    connections: [{ ...saved, hasPassword: false, sessionReady: false }, other],
+  });
+  button('保存连接').click();
+  await settle();
+  expect(invoke).toHaveBeenLastCalledWith('mysql_direct_save', {
+    connection: { ...connection, databases: [legacyDatabase, 'reports'] },
+  });
+  expect(root.textContent).toContain('需重新输入密码');
+});
 it('重启后需要重新输入密码；可只编辑配置，测试不会恢复会话', async () => {
   const pending = { ...saved, hasPassword: false, sessionReady: false };
   vi.mocked(invoke).mockResolvedValueOnce({ connections: [pending, other] });
@@ -299,9 +335,10 @@ it('重启后需要重新输入密码；可只编辑配置，测试不会恢复�
   expect(root.querySelector('.mysql-row')?.textContent).toContain('需重新输入密码');
   button('编辑').click();
   await nextTick();
+  expect(rememberPassword().checked).toBe(false);
   expect(button('测试连接').disabled).toBe(true);
   expect(button('保存连接').disabled).toBe(false);
-  expect(root.textContent).toContain('仅保存配置');
+  expect(root.textContent).toContain('保存只保留配置');
 
   root.querySelector<HTMLInputElement>('[name=enabled]')!.click();
   vi.mocked(invoke).mockResolvedValueOnce({ connections: [{ ...pending, enabled: false }, other] });
@@ -309,7 +346,12 @@ it('重启后需要重新输入密码；可只编辑配置，测试不会恢复�
   button('保存连接').click();
   await settle();
   expect(invoke).toHaveBeenLastCalledWith('mysql_direct_save', {
-    connection: { ...savedConnection, enabled: false, tlsMode: 'verifyIdentity' },
+    connection: {
+      ...savedConnection,
+      enabled: false,
+      tlsMode: 'verifyIdentity',
+      rememberPassword: false,
+    },
   });
   button('编辑').click();
   await nextTick();
@@ -323,6 +365,7 @@ it('重启后需要重新输入密码；可只编辑配置，测试不会恢复�
       ...savedConnection,
       enabled: false,
       tlsMode: 'verifyIdentity',
+      rememberPassword: false,
       password: 'fixture',
     },
   });
@@ -331,6 +374,7 @@ it('重启后需要重新输入密码；可只编辑配置，测试不会恢复�
     vi.mocked(invoke).mock.calls.filter(([command]) => command === 'mysql_direct_save'),
   ).toHaveLength(1);
   root.querySelector<HTMLInputElement>('[name=enabled]')!.click();
+  rememberPassword().click();
   await nextTick();
   vi.mocked(invoke).mockResolvedValueOnce({ connections: [saved, other] });
   button('保存连接').click();
@@ -343,7 +387,7 @@ it('重启后需要重新输入密码；可只编辑配置，测试不会恢复�
   await nextTick();
   expect(root.querySelector<HTMLInputElement>('[name=password]')!.value).toBe('');
 });
-it('新增连线须明确使用空密码，保存后的空密码会话也可复用', async () => {
+it('新增须明确使用空密码；勾选并保存后空密码会话也可复用', async () => {
   button('新增连接').click();
   await nextTick();
   fill('name', '无密码连接');
@@ -363,6 +407,7 @@ it('新增连线须明确使用空密码，保存后的空密码会话也可复�
   });
   databaseInput('public_data').click();
   root.querySelector<HTMLInputElement>('[name=enabled]')!.click();
+  rememberPassword().click();
   await nextTick();
   const empty = {
     ...savedConnection,
@@ -370,14 +415,14 @@ it('新增连线须明确使用空密码，保存后的空密码会话也可复�
     databases: ['public_data'],
     tlsMode: 'verifyIdentity',
   };
-  const { id, ...newConnection } = empty;
+  const { id, rememberPassword: remember, ...newConnection } = empty;
   vi.mocked(invoke).mockResolvedValueOnce({
-    connections: [{ ...empty, hasPassword: false, sessionReady: true }, other],
+    connections: [{ ...newConnection, id, hasPassword: false, sessionReady: true }, other],
   });
   button('保存连接').click();
   await settle();
   expect(invoke).toHaveBeenLastCalledWith('mysql_direct_save', {
-    connection: { ...newConnection, password: '' },
+    connection: { ...newConnection, rememberPassword: remember, password: '' },
   });
   expect(root.textContent).toContain('2 / 2 可用');
   button('编辑').click();

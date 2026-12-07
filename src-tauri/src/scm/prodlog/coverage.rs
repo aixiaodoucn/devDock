@@ -229,7 +229,7 @@ impl LogRuntime {
                 let (slot, result) = joined.map_err(|_| "Protocol: SCM 扫描任务意外终止")?;
                 let row = &mut report.targets[slot];
                 match result {
-                    Err(e) if e.starts_with("SessionExpired:") => return Err(e),
+                    Err(e) if e == SESSION_EXPIRED => return Err(e),
                     Err(e) => row.error = Some(controlled_error(&e)),
                     Ok(found) => {
                         report.total_matches = report
@@ -292,13 +292,10 @@ impl LogRuntime {
         {
             return Err(SESSION_EXPIRED.into());
         }
-        if result
-            .as_ref()
-            .is_err_and(|e| e.starts_with("SessionExpired:"))
-        {
-            self.0.expire(&mut state, SESSION_EXPIRED).await;
-        }
-        result
+        // 自动登录也服从本次扫描预算；超时取消后不会留下旧密码或会话。
+        timeout_at(deadline, self.0.finish_request(&mut state, result))
+            .await
+            .unwrap_or_else(|_| Err(SESSION_EXPIRED.into()))
     }
 }
 

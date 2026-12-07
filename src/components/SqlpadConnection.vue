@@ -9,7 +9,6 @@ const baseUrl = ref('');
 const email = ref('');
 const password = ref('');
 const remember = ref(false);
-const rememberPassword = ref(false);
 const pickerOpen = ref(false);
 const search = ref('');
 const matches = computed(() => {
@@ -94,20 +93,12 @@ function login() {
   }
   // 命令发出后立即清空输入，即使请求失败也不保留登录凭据。
   void update(
-    () =>
-      api.sqlpadLogin(
-        origin,
-        email.value.trim(),
-        password.value,
-        remember.value,
-        rememberPassword.value,
-      ),
+    () => api.sqlpadLogin(origin, email.value.trim(), password.value, remember.value),
     '登录失败，请刷新状态后重新登录。',
   );
   email.value = '';
   password.value = '';
   remember.value = false;
-  rememberPassword.value = false;
 }
 function changeAllowed(event: Event) {
   confirmed.value = false;
@@ -186,9 +177,9 @@ onMounted(refresh);
       <p role="status" class="hint">
         {{
           status.passwordRemembered
-            ? '已记住密码。会话失效时会自动重新登录；退出登录将清除已保存的密码。'
+            ? '本次运行已记住密码。会话失效时尝试自动登录一次。'
             : status.remembered
-              ? '已记住登录。下次启动时会恢复选中的连接，免审批需重新开启。'
+              ? '已恢复旧版登录会话。会话失效后需重新登录，免审批需重新开启。'
               : '仅本次会话。'
         }}
       </p>
@@ -305,20 +296,15 @@ onMounted(refresh);
             required
             :disabled="busy"
         /></label>
-        <label class="confirm"
-          ><input
-            v-model="remember"
-            @change="!remember && (rememberPassword = false)"
-            type="checkbox"
-          />在此设备上记住登录（恢复选中的连接，免审批需重新开启）</label
-        >
-        <label class="confirm"
-          ><input
-            v-model="rememberPassword"
-            type="checkbox"
-            @change="rememberPassword && (remember = true)"
-          />记住密码，会话失效时自动重新登录</label
-        >
+        <label class="remember">
+          <input v-model="remember" type="checkbox" />
+          <span>
+            本次运行记住密码
+            <small
+              >仅保存在内存中。会话失效时尝试自动登录一次。退出登录或重启应用后需重新输入密码。不勾选则不缓存密码。</small
+            >
+          </span>
+        </label>
         <div class="actions">
           <button type="submit" class="button small primary" :disabled="busy">登录 SQLPad</button>
         </div>

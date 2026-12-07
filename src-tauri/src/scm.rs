@@ -17,8 +17,10 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use tauri::{async_runtime::Mutex, AppHandle, Manager};
 
 type Result<T> = std::result::Result<T, String>;
-const SESSION_EXPIRED: &str = "SessionExpired: SCM 会话已过期，请重新登录";
-const CREDENTIAL_WARNING: &str = "本机私有存储不可用；当前仅内存登录，无法持久记住会话";
+pub(crate) const SESSION_EXPIRED: &str = "SessionExpired: SCM 会话已过期，请重新登录";
+pub(crate) const SESSION_RESTORED: &str =
+    "SessionRestored: SCM 已重新登录，本次请求未重放；请刷新或重新准备，写入或部署请先核对结果";
+const CREDENTIAL_WARNING: &str = "本机私有存储不可用，无法恢复旧 SCM 会话，请手动登录";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +29,9 @@ pub struct Status {
     pub connected: bool,
     pub base_url: Option<String>,
     pub username: Option<String>,
+    /// 是否从旧本机 Cookie 恢复；新登录不写入 Cookie。
     pub remembered: bool,
+    pub password_remembered: bool,
     pub message: Option<String>,
 }
 
@@ -49,7 +53,7 @@ pub struct ScmModule {
 }
 
 // 此类型不能导出给前端，也不实现 Debug，避免意外泄露会话。
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct RememberedSession {
     base_url: String,
     username: String,
@@ -58,7 +62,6 @@ struct RememberedSession {
 
 trait CredentialStore: Send + Sync {
     fn load(&self) -> Result<Option<String>>;
-    fn save(&self, value: &str) -> Result<()>;
     fn clear(&self) -> Result<()>;
 }
 
@@ -100,9 +103,6 @@ impl CredentialStore for LocalCredentialStore {
     fn load(&self) -> Result<Option<String>> {
         crate::local_credentials::load(self.key()).map_err(|_| CREDENTIAL_WARNING.to_owned())
     }
-    fn save(&self, value: &str) -> Result<()> {
-        crate::local_credentials::save(self.key(), value).map_err(|_| CREDENTIAL_WARNING.to_owned())
-    }
     fn clear(&self) -> Result<()> {
         crate::local_credentials::clear(self.key())
             .map_err(|_| "Credential: 无法删除本机已记住的 SCM 会话".to_owned())
@@ -119,10 +119,6 @@ struct Session {
     jar: Arc<Jar>,
     client: Client,
     remembered: bool,
-    // 仅留在 Rust 内存；成功保存的 Cookie 用于避免重复写入本机私有存储。
-    saved_cookie: Option<String>,
-    persistence_failed: bool,
-    message: Option<String>,
 }
 
 #[derive(Default)]
@@ -131,6 +127,8 @@ struct RuntimeState {
     // None 表示尚未读取或读取失败；显式内存登录仍需清理可能存在的旧账号。
     credential_present: Option<bool>,
     session: Option<Session>,
+    // 不放入可克隆的 Session，也不参与序列化或 Debug。
+    password: Option<String>,
     message: Option<String>,
 }
 
@@ -197,7 +195,8 @@ fn new_session(page: LoginPage, base: Url, username: String) -> Result<Session> 
                 && attempt.previous().last().is_some_and(|url| {
                     matches!(
                         url.path(),
-                        "/kpi/project/modifySmt"
+                        "/kpi/project/addSmt"
+                            | "/kpi/project/modifySmt"
                             | "/kpi/project/deleteMode"
                             | "/kpi/compile/start"
                             | "/kpi/publish/release"
@@ -221,9 +220,6 @@ fn new_session(page: LoginPage, base: Url, username: String) -> Result<Session> 
         jar,
         client,
         remembered: false,
-        saved_cookie: None,
-        persistence_failed: false,
-        message: None,
     })
 }
 
@@ -250,16 +246,6 @@ impl Session {
             let (key, value) = pair.trim().split_once('=')?;
             (key == "PHPSESSID" && valid_cookie(value)).then(|| value.to_owned())
         })
-    }
-
-    fn status(&self) -> Status {
-        Status {
-            connected: true,
-            base_url: Some(self.base.to_string()),
-            username: Some(self.username.clone()),
-            remembered: self.remembered,
-            message: self.message.clone(),
-        }
     }
 }
 
@@ -318,45 +304,25 @@ async fn credential_clear(store: Arc<dyn CredentialStore>) -> Result<()> {
         .await
         .map_err(|_| "Credential: 无法清除本机登录凭据".to_string())?
 }
-async fn persist(session: &mut Session, store: Arc<dyn CredentialStore>) {
-    // 保存失败后保留当前内存会话，查询不再自动重试。
-    if session.persistence_failed {
-        return;
-    }
-    let Some(cookie) = session.cookie() else {
-        session.remembered = false;
-        session.persistence_failed = true;
-        session.message = Some("SCM 未提供可记住的会话 Cookie；当前仅内存登录".into());
-        return;
-    };
-    if session.saved_cookie.as_deref() == Some(cookie.as_str()) {
-        return;
-    }
-    let data = RememberedSession {
-        base_url: session.base.to_string(),
-        username: session.username.clone(),
-        cookie: cookie.clone(),
-    };
-    let result = match serde_json::to_string(&data) {
-        Ok(value) => tauri::async_runtime::spawn_blocking(move || store.save(&value))
-            .await
-            .unwrap_or_else(|_| Err(CREDENTIAL_WARNING.into())),
-        Err(_) => Err(CREDENTIAL_WARNING.into()),
-    };
-    session.remembered = result.is_ok();
-    session.persistence_failed = result.is_err();
-    if result.is_ok() {
-        session.saved_cookie = Some(cookie);
-    }
-    session.message = result.err();
-}
-
 impl RuntimeState {
     fn begin_login(&mut self) {
         // 不恢复或删除旧凭据；失败登录也不能暴露或重新启用旧内存会话。
         self.loaded = true;
         self.session = None;
+        self.password = None;
         self.message = None;
+    }
+
+    fn status(&self) -> Status {
+        let session = self.session.as_ref();
+        Status {
+            connected: session.is_some(),
+            base_url: session.map(|s| s.base.to_string()),
+            username: session.map(|s| s.username.clone()),
+            remembered: session.is_some_and(|s| s.remembered),
+            password_remembered: self.password.is_some(),
+            message: self.message.clone(),
+        }
     }
 }
 
@@ -374,22 +340,16 @@ impl Runtime {
     async fn finish_login(
         &self,
         state: &mut RuntimeState,
-        mut session: Session,
-        remember: bool,
+        session: Session,
+        password: Option<String>,
     ) -> Status {
-        if remember {
-            persist(&mut session, self.credentials.clone()).await;
-            if session.remembered {
-                state.credential_present = Some(true);
-            }
-        } else if state.credential_present != Some(false) {
-            // 未读取时直接删除一次，防止下次恢复旧账号。
+        if state.credential_present != Some(false) {
+            // 仅手动登录成功时清理旧磁盘 Cookie；新会话不落盘。
             self.clear_remembered(state).await;
-            session.message = state.message.clone();
         }
-        let status = session.status();
         state.session = Some(session);
-        status
+        state.password = password;
+        state.status()
     }
 
     async fn restore(&self, state: &mut RuntimeState) -> Result<()> {
@@ -423,16 +383,55 @@ impl Runtime {
             &session.base,
         );
         session.remembered = true;
-        session.saved_cookie = Some(remembered.cookie);
         state.session = Some(session);
         Ok(())
     }
 
-    async fn expire(&self, state: &mut RuntimeState, error: &str) {
-        if error.starts_with("SessionExpired:") {
-            state.session = None;
-            self.clear_remembered(state).await;
+    async fn reauthenticate(&self, state: &mut RuntimeState, error: &str) -> bool {
+        Self::reauthenticate_with(state, error, async |base, username, password| {
+            self.authenticate(base, username, password).await
+        })
+        .await
+    }
+
+    async fn reauthenticate_with(
+        state: &mut RuntimeState,
+        error: &str,
+        authenticate: impl AsyncFnOnce(Url, String, &str) -> Result<Session>,
+    ) -> bool {
+        if error != SESSION_EXPIRED {
+            return false;
         }
+        // 由调用方持有 Runtime 锁；先撤销旧会话并取走密码，失败或取消时均不再重试。
+        let session = state.session.take();
+        let password = state.password.take();
+        let (Some(session), Some(password)) = (session, password) else {
+            return false;
+        };
+        let Ok(new_session) = authenticate(session.base, session.username, &password).await else {
+            return false;
+        };
+        state.session = Some(new_session);
+        state.password = Some(password);
+        true
+    }
+
+    async fn finish_request<T>(&self, state: &mut RuntimeState, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result {
+            if self.reauthenticate(state, error).await {
+                // 无法知道写入是否已生效，也不能用旧审批/计划在新会话中执行。
+                return Err(SESSION_RESTORED.into());
+            }
+        }
+        result
+    }
+
+    async fn with_session<T>(&self, f: impl AsyncFnOnce(&Session) -> Result<T>) -> Result<T> {
+        let mut state = self.state.lock().await;
+        self.restore(&mut state).await?;
+        let session = state.session.as_ref().ok_or(SESSION_EXPIRED)?;
+        let result = f(session).await;
+        self.finish_request(&mut state, result).await
     }
 }
 
@@ -474,6 +473,13 @@ impl Runtime {
         if username.is_empty() || password.is_empty() {
             return Err("InvalidInput: 请输入 SCM 账号和密码".into());
         }
+        let session = self.authenticate(base, username, &password).await?;
+        Ok(self
+            .finish_login(&mut state, session, remember.then_some(password))
+            .await)
+    }
+
+    async fn authenticate(&self, base: Url, username: String, password: &str) -> Result<Session> {
         let session = new_session(self.page, base, username)?;
         let login_url = session
             .base
@@ -496,7 +502,7 @@ impl Runtime {
             .post(login_url)
             .form(&[
                 ("username", session.username.as_str()),
-                ("password", password.as_str()),
+                ("password", password),
                 ("ref", self.page.path()),
                 ("act", "loginSubmit"),
                 ("submit", "Enter"),
@@ -512,7 +518,7 @@ impl Runtime {
         if session.cookie().is_none() {
             return Err("Authentication: SCM 未建立有效会话，请重新登录".into());
         }
-        Ok(self.finish_login(&mut state, session, remember).await)
+        Ok(session)
     }
 
     pub(crate) async fn connected_snapshot(&self) -> Option<bool> {
@@ -521,23 +527,39 @@ impl Runtime {
             return None;
         }
         let loaded = state.loaded;
-        let mut session = state.session.clone();
+        let active_session = state
+            .session
+            .as_ref()
+            .map(|s| (s.base.clone(), s.username.clone(), s.cookie()));
         drop(state);
-        if !loaded {
-            // 首次展开只在临时状态中恢复凭据，避免影响后续的正式登录与恢复。
+        let session = if !loaded {
+            // 首次展开只在临时状态中读取旧凭据，不改变正式 Runtime。
             let mut snapshot = RuntimeState::default();
             self.restore(&mut snapshot).await.ok()?;
             if snapshot.message.is_some() {
                 return None;
             }
-            session = snapshot.session;
-        }
+            snapshot.session
+        } else if let Some((base, username, cookie)) = active_session {
+            let Some(cookie) = cookie else {
+                return Some(false);
+            };
+            // 探测使用独立 Jar，远端 Set-Cookie 不会轮换审批/部署所绑定的会话。
+            let probe = new_session(self.page, base, username).ok()?;
+            probe.jar.add_cookie_str(
+                &format!("PHPSESSID={cookie}; Path=/; HttpOnly"),
+                &probe.base,
+            );
+            Some(probe)
+        } else {
+            None
+        };
         let Some(session) = session else {
             return Some(false);
         };
         match self.page.verify(&session).await {
             Ok(()) => Some(true),
-            Err(error) if error.starts_with("SessionExpired:") => Some(false),
+            Err(error) if error == SESSION_EXPIRED => Some(false),
             Err(_) => None,
         }
     }
@@ -545,66 +567,40 @@ impl Runtime {
     pub async fn status(&self) -> Result<Status> {
         let mut state = self.state.lock().await;
         self.restore(&mut state).await?;
-        let Some(session) = state.session.as_mut() else {
-            return Ok(Status {
-                connected: false,
-                base_url: None,
-                username: None,
-                remembered: false,
-                message: state.message.clone(),
-            });
-        };
-        let result = self.page.verify(session).await;
-        if let Err(error) = result {
-            self.expire(&mut state, &error).await;
-            return Err(error);
+        if let Some(session) = state.session.as_ref() {
+            if let Err(error) = self.page.verify(session).await {
+                if !self.reauthenticate(&mut state, &error).await {
+                    return Err(error);
+                }
+            }
         }
-        if session.remembered {
-            persist(session, self.credentials.clone()).await;
-        }
-        Ok(session.status())
+        Ok(state.status())
     }
 
     pub async fn logout(&self) -> Result<Status> {
         let mut state = self.state.lock().await;
-        state.loaded = true;
-        state.session = None;
+        state.begin_login();
         self.clear_remembered(&mut state).await;
         // 仅清本地会话，不请求站点的 loginOut。
-        Ok(Status {
-            connected: false,
-            base_url: None,
-            username: None,
-            remembered: false,
-            message: state.message.clone(),
-        })
+        Ok(state.status())
     }
 
     pub async fn projects(&self, project_name: Option<&str>) -> Result<Vec<ScmProject>> {
-        let mut state = self.state.lock().await;
-        self.restore(&mut state).await?;
-        let session = state
-            .session
-            .as_mut()
-            .ok_or_else(|| SESSION_EXPIRED.to_string())?;
-        // 只取筛选后的首页；项目名交由 SCM 查询，不依赖页面的翻页结构。
-        let result = session
-            .get(
-                LoginPage::Projects.path(),
-                &[
-                    ("author", session.username.as_str()),
-                    ("show", "1"),
-                    ("project_name", project_name.unwrap_or_default().trim()),
-                ],
-            )
-            .await
-            .and_then(|html| parse_projects(&html));
-        if let Err(ref error) = result {
-            self.expire(&mut state, error).await;
-        } else if session.remembered {
-            persist(session, self.credentials.clone()).await;
-        }
-        result
+        self.with_session(async |session| {
+            // 只取筛选后的首页；项目名交由 SCM 查询，不依赖页面的翻页结构。
+            let html = session
+                .get(
+                    LoginPage::Projects.path(),
+                    &[
+                        ("author", session.username.as_str()),
+                        ("show", "1"),
+                        ("project_name", project_name.unwrap_or_default().trim()),
+                    ],
+                )
+                .await?;
+            parse_projects(&html)
+        })
+        .await
     }
 
     pub async fn project_modules(&self, project_id: String) -> Result<Vec<ScmModule>> {
@@ -619,13 +615,7 @@ impl Runtime {
         if !numeric_id(&project_id) {
             return Err("InvalidInput: SCM 项目 ID 必须为数字".into());
         }
-        let mut state = self.state.lock().await;
-        self.restore(&mut state).await?;
-        let session = state
-            .session
-            .as_mut()
-            .ok_or_else(|| SESSION_EXPIRED.to_string())?;
-        let result = async {
+        self.with_session(async |session| {
             let html = session
                 .get(
                     "/kpi/project/project",
@@ -634,14 +624,8 @@ impl Runtime {
                 .await?;
             let repos = session.get("/kpi/gitmode/list", &[]).await?;
             parse_modules_scoped(&html, &parse_repositories(&repos)?, filter.as_deref())
-        }
-        .await;
-        if let Err(ref error) = result {
-            self.expire(&mut state, error).await;
-        } else if session.remembered {
-            persist(session, self.credentials.clone()).await;
-        }
-        result
+        })
+        .await
     }
 }
 
@@ -1252,14 +1236,6 @@ mod tests {
             }
             Ok(self.value.lock().unwrap().clone())
         }
-        fn save(&self, value: &str) -> Result<()> {
-            self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail {
-                return Err(CREDENTIAL_WARNING.into());
-            }
-            *self.value.lock().unwrap() = Some(value.to_string());
-            Ok(())
-        }
         fn clear(&self) -> Result<()> {
             self.clears
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1285,334 +1261,303 @@ mod tests {
         session
     }
 
+    fn fake_runtime(page: LoginPage, credentials: Arc<FakeCredentialStore>) -> Runtime {
+        Runtime {
+            page,
+            credentials,
+            state: Mutex::new(RuntimeState::default()),
+        }
+    }
+
+    fn legacy_store(cookie: &str) -> Arc<FakeCredentialStore> {
+        Arc::new(FakeCredentialStore {
+            value: std::sync::Mutex::new(Some(
+                serde_json::json!({
+                    "base_url": "https://example.invalid/",
+                    "username": "example-user",
+                    "cookie": cookie,
+                })
+                .to_string(),
+            )),
+            ..Default::default()
+        })
+    }
+
     #[test]
-    fn log_cookie_save_restore_and_logout_are_isolated_from_backend() {
+    fn legacy_cookie_is_read_only_and_isolated_until_manual_login_or_logout() {
         assert_eq!(LocalCredentialStore(LoginPage::Projects).key(), "scm");
         assert_eq!(
             LocalCredentialStore(LoginPage::Prodlog).key(),
             "scm-prodlog"
         );
         tauri::async_runtime::block_on(async {
-            let log_store = Arc::new(FakeCredentialStore::default());
-            let backend_store = Arc::new(FakeCredentialStore::default());
-            let runtime = |page, credentials| Runtime {
-                page,
-                credentials,
-                state: Mutex::new(RuntimeState::default()),
-            };
-            let backend = runtime(LoginPage::Projects, backend_store.clone());
-            let log = LogRuntime(runtime(LoginPage::Prodlog, log_store.clone()));
-            let backend_session = cookie_session("backend-fixture");
-            let mut backend_state = backend.state.lock().await;
-            backend
-                .finish_login(&mut backend_state, backend_session, true)
-                .await;
-            let log_session = new_session(
-                LoginPage::Prodlog,
-                validate_base("https://example.invalid").unwrap(),
-                "log-fixture".into(),
-            )
-            .unwrap();
-            log_session.jar.add_cookie_str(
-                "PHPSESSID=log-fixture; Path=/kpi/prodlog; Secure",
-                &log_session.base,
-            );
-            let mut log_state = log.0.state.lock().await;
-            assert!(
-                log.0
-                    .finish_login(&mut log_state, log_session, true)
-                    .await
-                    .remembered
-            );
-            drop(log_state);
-            let restored = LogRuntime(runtime(LoginPage::Prodlog, log_store.clone()));
-            let mut state = restored.0.state.lock().await;
-            restored.0.restore(&mut state).await.unwrap();
-            assert_eq!(
-                state.session.as_ref().unwrap().cookie().as_deref(),
-                Some("log-fixture")
-            );
-            drop(state);
-            assert!(!restored.logout().await.unwrap().connected);
-            assert!(log_store.value.lock().unwrap().is_none());
-            assert!(
-                backend_state.session.as_ref().unwrap().cookie().as_deref()
-                    == Some("backend-fixture")
-            );
-            assert_eq!(backend_store.counts(), (0, 1, 0));
-        });
-    }
-
-    #[test]
-    fn unchanged_cookie_never_rewrites_and_restored_cookie_is_already_saved() {
-        tauri::async_runtime::block_on(async {
-            let store = Arc::new(FakeCredentialStore::default());
-            let mut session = cookie_session("synthetic-session");
-            persist(&mut session, store.clone()).await;
-            assert_eq!(store.counts(), (0, 1, 0));
-            persist(&mut session, store.clone()).await;
-            assert_eq!(store.counts(), (0, 1, 0));
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState::default()),
-                credentials: store.clone(),
-            };
-            let mut state = runtime.state.lock().await;
-            for _ in 0..3 {
-                runtime.restore(&mut state).await.unwrap();
-                persist(state.session.as_mut().unwrap(), store.clone()).await;
-            }
-            assert_eq!(store.counts(), (1, 1, 0));
-            let session = state.session.as_mut().unwrap();
-            session.jar.add_cookie_str(
-                "PHPSESSID=rotated-session; Path=/; Secure; HttpOnly",
-                &session.base,
-            );
-            persist(session, store.clone()).await;
-            persist(session, store.clone()).await;
-            assert_eq!(store.counts(), (1, 2, 0));
-        });
-    }
-
-    #[test]
-    fn failed_save_is_not_retried_by_queries() {
-        tauri::async_runtime::block_on(async {
-            let store = Arc::new(FakeCredentialStore {
-                fail: true,
-                ..Default::default()
-            });
-            let mut session = cookie_session("synthetic-session");
-            persist(&mut session, store.clone()).await;
-            persist(&mut session, store.clone()).await;
-            session.jar.add_cookie_str(
-                "PHPSESSID=rotated-session; Path=/; Secure; HttpOnly",
-                &session.base,
-            );
-            persist(&mut session, store.clone()).await;
-            assert_eq!(store.counts(), (0, 1, 0));
-            assert!(!session.remembered);
-            assert!(session.message.as_deref().unwrap().contains("仅内存"));
-            assert_eq!(session.cookie().as_deref(), Some("rotated-session"));
-        });
-    }
-
-    #[test]
-    fn login_credential_flow_overwrites_without_delete_and_memory_login_clears_once() {
-        tauri::async_runtime::block_on(async {
-            let store = Arc::new(FakeCredentialStore::default());
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState::default()),
-                credentials: store.clone(),
-            };
-            let mut state = runtime.state.lock().await;
+            let project_store = legacy_store("old-project-cookie");
+            let log_store = legacy_store("old-log-cookie");
+            let project = fake_runtime(LoginPage::Projects, project_store.clone());
+            let log = LogRuntime(fake_runtime(LoginPage::Prodlog, log_store.clone()));
+            let mut state = project.state.lock().await;
+            project.restore(&mut state).await.unwrap();
+            assert!(state.status().remembered);
+            assert!(!state.status().password_remembered);
+            assert!(!project.reauthenticate(&mut state, SESSION_EXPIRED).await);
+            assert!(!state.status().connected);
+            assert_eq!(project_store.counts(), (1, 0, 0));
+            assert!(project_store.value.lock().unwrap().is_some());
             state.begin_login();
-            let status = runtime
-                .finish_login(&mut state, cookie_session("first-session"), true)
+            let status = project
+                .finish_login(
+                    &mut state,
+                    cookie_session("new-cookie"),
+                    Some("fixture-password".into()),
+                )
                 .await;
-            assert!(status.remembered);
-            assert_eq!(store.counts(), (0, 1, 0));
-            state.begin_login();
-            runtime
-                .finish_login(&mut state, cookie_session("second-session"), true)
-                .await;
-            assert_eq!(store.counts(), (0, 2, 0));
-            state.begin_login();
-            let status = runtime
-                .finish_login(&mut state, cookie_session("memory-session"), false)
-                .await;
-            assert!(status.connected);
+            assert!(status.password_remembered);
             assert!(!status.remembered);
-            assert_eq!(store.counts(), (0, 2, 1));
-            assert!(store.value.lock().unwrap().is_none());
-            state.begin_login();
-            runtime
-                .finish_login(&mut state, cookie_session("another-memory-session"), false)
-                .await;
-            runtime.restore(&mut state).await.unwrap();
-            assert_eq!(store.counts(), (0, 2, 1));
-            drop(state);
-            runtime.logout().await.unwrap();
-            assert_eq!(store.counts(), (0, 2, 2));
+            assert_eq!(project_store.counts(), (1, 0, 1));
+            assert_eq!(log_store.counts(), (0, 0, 0));
+            assert!(!log.logout().await.unwrap().password_remembered);
+            assert_eq!(log_store.counts(), (0, 0, 1));
+            assert!(state.status().password_remembered);
         });
     }
 
     #[test]
-    fn memory_login_cleans_unknown_or_restored_credentials_but_skips_known_empty_store() {
+    fn auto_login_only_uses_current_password_on_expiry_and_revokes_old_binding() {
         tauri::async_runtime::block_on(async {
-            for restore in [false, true] {
-                let store = Arc::new(FakeCredentialStore::default());
-                persist(&mut cookie_session("old-session"), store.clone()).await;
-                let runtime = Runtime {
-                    page: LoginPage::Projects,
-                    state: Mutex::new(RuntimeState::default()),
-                    credentials: store.clone(),
-                };
-                let mut state = runtime.state.lock().await;
-                if restore {
-                    runtime.restore(&mut state).await.unwrap();
-                }
-                state.begin_login();
-                runtime
-                    .finish_login(&mut state, cookie_session("new-session"), false)
-                    .await;
-                assert_eq!(store.counts(), (usize::from(restore), 1, 1));
-                assert!(store.value.lock().unwrap().is_none());
-            }
             let store = Arc::new(FakeCredentialStore::default());
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState::default()),
-                credentials: store.clone(),
-            };
+            let runtime = fake_runtime(LoginPage::Projects, store.clone());
             let mut state = runtime.state.lock().await;
-            runtime.restore(&mut state).await.unwrap();
             state.begin_login();
             runtime
-                .finish_login(&mut state, cookie_session("memory-session"), false)
+                .finish_login(
+                    &mut state,
+                    cookie_session("first-cookie"),
+                    Some("fixture-password".into()),
+                )
                 .await;
-            assert_eq!(store.counts(), (1, 0, 0));
+            let previous = state.session.as_ref().unwrap().generation;
+            drop(state);
+            let binding = runtime.session_binding().await.unwrap();
+            let mut state = runtime.state.lock().await;
+            for error in [
+                "Network: SCM 请求超时",
+                "Network: SCM 返回 HTTP 403",
+                "SessionExpired: unrelated",
+            ] {
+                assert!(
+                    !Runtime::reauthenticate_with(&mut state, error, async |_, _, _| panic!(
+                        "ordinary error must not reauthenticate"
+                    ))
+                    .await
+                );
+                assert_eq!(state.session.as_ref().unwrap().generation, previous);
+            }
+            assert!(
+                Runtime::reauthenticate_with(
+                    &mut state,
+                    SESSION_EXPIRED,
+                    async |base, username, password| {
+                        assert_eq!(base.as_str(), "https://example.invalid/");
+                        assert_eq!(username, "example-user");
+                        assert_eq!(password, "fixture-password");
+                        Ok(cookie_session("new-cookie"))
+                    }
+                )
+                .await
+            );
+            assert_ne!(state.session.as_ref().unwrap().generation, previous);
+            assert!(state.status().password_remembered);
+            assert!(!state.status().remembered);
+            drop(state);
+            assert!(runtime.ensure_binding(&binding).await.is_err());
+            assert_eq!(store.counts(), (0, 0, 1));
         });
     }
 
     #[test]
-    fn failed_login_does_not_touch_credentials_or_restore_previous_session() {
+    fn snapshot_does_not_reauthenticate_and_old_work_is_not_replayed() {
+        use http_body_util::Full;
+        use hyper::{body::Bytes, server::conn::http1, service::service_fn, Response};
+        use hyper_util::rt::TokioIo;
+        use std::{
+            convert::Infallible,
+            sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+
         tauri::async_runtime::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+            let requests = counts.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let requests = requests.clone();
+                    let handler = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let requests = requests.clone();
+                        async move {
+                            let cookie = req
+                                .headers()
+                                .get("cookie")
+                                .and_then(|header| header.to_str().ok());
+                            let response = match req.uri().path() {
+                                "/kpi/login" => Response::new(Full::new(Bytes::new())),
+                                "/kpi/loginSmt" => {
+                                    assert_eq!(req.method(), hyper::Method::POST);
+                                    requests[0].fetch_add(1, SeqCst);
+                                    Response::builder()
+                                        .header("set-cookie", "PHPSESSID=new-cookie; Path=/")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                }
+                                "/kpi/project/list" if cookie == Some("PHPSESSID=new-cookie") => {
+                                    Response::new(Full::new(Bytes::from_static(
+                                        PROJECTS.as_bytes(),
+                                    )))
+                                }
+                                "/kpi/project/list" => Response::builder()
+                                    .status(401)
+                                    .header("set-cookie", "PHPSESSID=probe-cookie; Path=/")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                "/write-fixture" => {
+                                    assert_eq!(req.method(), hyper::Method::POST);
+                                    requests[1].fetch_add(1, SeqCst);
+                                    Response::builder()
+                                        .status(401)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                }
+                                _ => panic!("unexpected fixture route"),
+                            };
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    tokio::spawn(async move {
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), handler)
+                            .await;
+                    });
+                }
+            });
             let store = Arc::new(FakeCredentialStore::default());
-            persist(&mut cookie_session("old-session"), store.clone()).await;
-            let stored = store.value.lock().unwrap().clone();
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState {
-                    session: Some(cookie_session("old-memory-session")),
-                    ..Default::default()
-                }),
-                credentials: store.clone(),
-            };
-            // 输入校验即失败，不发出 HTTP；验证实际登录入口先隔离旧会话。
+            let runtime = fake_runtime(LoginPage::Projects, store.clone());
+            let session = new_session(LoginPage::Projects, base, "fixture-user".into()).unwrap();
+            session
+                .jar
+                .add_cookie_str("PHPSESSID=old-cookie; Path=/", &session.base);
+            let generation = session.generation;
+            {
+                let mut state = runtime.state.lock().await;
+                state.begin_login();
+                state.session = Some(session);
+                state.password = Some("fixture-password".into());
+            }
+
+            assert_eq!(runtime.connected_snapshot().await, Some(false));
+            assert_eq!(counts[0].load(SeqCst), 0);
+            let binding = runtime.session_binding().await.unwrap();
+            let write = runtime.with_session(async |session| {
+                assert_eq!(session.cookie().as_deref(), Some("old-cookie"));
+                let response = session
+                    .client
+                    .post(session.base.join("/write-fixture").unwrap())
+                    .send()
+                    .await
+                    .map_err(network_error)?;
+                response_html(response, true).await
+            });
+            let pending_bound_work = runtime.with_session(async |session| {
+                if session.generation != generation {
+                    return Err("fixture binding changed".into());
+                }
+                panic!("old operation cannot run under the new session");
+            });
+            let (write_result, pending_result): (_, Result<()>) =
+                futures_util::future::join(write, pending_bound_work).await;
+            assert_eq!(write_result.unwrap_err(), SESSION_RESTORED);
+            assert_eq!(pending_result.unwrap_err(), "fixture binding changed");
+            assert!(runtime.ensure_binding(&binding).await.is_err());
+            assert!(runtime.status().await.unwrap().password_remembered);
+            assert_eq!(counts[0].load(SeqCst), 1);
+            assert_eq!(counts[1].load(SeqCst), 1);
+            assert_eq!(store.counts(), (0, 0, 0));
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn failed_auto_login_and_account_switch_clear_password_without_touching_legacy_store() {
+        tauri::async_runtime::block_on(async {
+            let store = legacy_store("legacy-cookie");
+            let runtime = fake_runtime(LoginPage::Projects, store.clone());
+            let mut state = runtime.state.lock().await;
+            state.begin_login();
+            state.session = Some(cookie_session("in-memory-cookie"));
+            state.password = Some("fixture-password".into());
+            assert!(
+                !Runtime::reauthenticate_with(&mut state, SESSION_EXPIRED, async |_, _, _| Err(
+                    "Authentication: fixture".into()
+                ))
+                .await
+            );
+            assert!(state.session.is_none());
+            assert!(state.password.is_none());
+            assert!(
+                !Runtime::reauthenticate_with(&mut state, SESSION_EXPIRED, async |_, _, _| panic!(
+                    "must not retry after failed login"
+                ))
+                .await
+            );
+            state.session = Some(cookie_session("other-cookie"));
+            state.password = Some("old-password".into());
+            drop(state);
+            // 输入校验即失败，不发出 HTTP；验证手动换账号前就移除了旧密码和会话。
             assert!(runtime
                 .login(
                     "http://example.invalid".into(),
                     "new-user".into(),
-                    "synthetic-password".into(),
+                    "new-password".into(),
                     true
                 )
                 .await
                 .is_err());
             let status = runtime.status().await.unwrap();
             assert!(!status.connected);
-            assert!(status.username.is_none());
-            assert_eq!(store.counts(), (0, 1, 0));
-            assert_eq!(*store.value.lock().unwrap(), stored);
+            assert!(!status.password_remembered);
+            assert!(runtime.state.lock().await.password.is_none());
+            assert_eq!(store.counts(), (0, 0, 0));
         });
     }
 
     #[test]
-    fn memory_login_clear_failure_warns_without_query_retry() {
+    fn legacy_clear_failure_does_not_disable_memory_login_or_repeat_on_queries() {
         tauri::async_runtime::block_on(async {
             let store = Arc::new(FakeCredentialStore {
                 fail: true,
                 ..Default::default()
             });
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState::default()),
-                credentials: store.clone(),
-            };
+            let runtime = fake_runtime(LoginPage::Projects, store.clone());
             let mut state = runtime.state.lock().await;
             state.begin_login();
             let status = runtime
-                .finish_login(&mut state, cookie_session("memory-session"), false)
+                .finish_login(
+                    &mut state,
+                    cookie_session("new-cookie"),
+                    Some("fixture-password".into()),
+                )
                 .await;
             assert!(status.connected);
+            assert!(status.password_remembered);
             assert!(!status.remembered);
-            assert!(status
-                .message
-                .as_deref()
-                .unwrap()
-                .starts_with("Credential:"));
-            for _ in 0..3 {
-                runtime.restore(&mut state).await.unwrap();
-            }
+            assert!(status.message.unwrap().starts_with("Credential:"));
+            runtime.restore(&mut state).await.unwrap();
             assert_eq!(store.counts(), (0, 0, 1));
-            assert_eq!(
-                state.session.as_ref().unwrap().cookie().as_deref(),
-                Some("memory-session")
-            );
-        });
-    }
-
-    #[test]
-    fn persists_restores_and_clears_with_fake_store_only() {
-        tauri::async_runtime::block_on(async {
-            let store = Arc::new(FakeCredentialStore::default());
-            let mut session = new_session(
-                LoginPage::Projects,
-                validate_base("https://example.invalid").unwrap(),
-                "example-user".into(),
-            )
-            .unwrap();
-            session.jar.add_cookie_str(
-                "PHPSESSID=synthetic-session; Path=/; Secure; HttpOnly",
-                &session.base,
-            );
-            persist(&mut session, store.clone()).await;
-            assert!(session.remembered);
-            let stored = store.value.lock().unwrap().clone().unwrap();
-            assert!(!stored.contains("password"));
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState::default()),
-                credentials: store.clone(),
-            };
-            {
-                let mut state = runtime.state.lock().await;
-                runtime.restore(&mut state).await.unwrap();
-                assert_eq!(
-                    state.session.as_ref().unwrap().cookie().as_deref(),
-                    Some("synthetic-session")
-                );
-                runtime.expire(&mut state, SESSION_EXPIRED).await;
-                assert!(state.session.is_none());
-            }
-            assert!(store.value.lock().unwrap().is_none());
+            drop(state);
             let status = runtime.logout().await.unwrap();
-            assert!(!status.connected);
-            assert!(!status.remembered);
-        });
-    }
-
-    #[test]
-    fn persistence_failure_keeps_memory_session_and_warns() {
-        tauri::async_runtime::block_on(async {
-            let store = Arc::new(FakeCredentialStore {
-                fail: true,
-                ..Default::default()
-            });
-            let mut session = new_session(
-                LoginPage::Projects,
-                validate_base("https://example.invalid").unwrap(),
-                "example-user".into(),
-            )
-            .unwrap();
-            session.jar.add_cookie_str(
-                "PHPSESSID=synthetic-session; Path=/; Secure; HttpOnly",
-                &session.base,
-            );
-            persist(&mut session, store.clone()).await;
-            assert!(!session.remembered);
-            assert!(session.message.as_deref().unwrap().contains("仅内存"));
-            assert!(session.cookie().is_some());
-            let runtime = Runtime {
-                page: LoginPage::Projects,
-                state: Mutex::new(RuntimeState::default()),
-                credentials: store,
-            };
-            let status = runtime.status().await.unwrap();
-            assert!(!status.connected);
-            assert!(status.message.is_some());
-            let status = runtime.logout().await.unwrap();
-            assert!(status.message.as_deref().unwrap().contains("无法删除"));
+            assert!(!status.password_remembered);
+            assert!(runtime.state.lock().await.password.is_none());
+            assert_eq!(store.counts(), (0, 0, 2));
         });
     }
 
@@ -1670,11 +1615,13 @@ mod tests {
             base_url: Some("https://example.invalid/".into()),
             username: Some("example-user".into()),
             remembered: false,
+            password_remembered: true,
             message: None,
         };
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(!json.contains("cookie"));
-        assert!(!json.contains("password"));
-        assert!(json.contains("baseUrl"));
+        let json = serde_json::to_value(status).unwrap();
+        assert_eq!(json["passwordRemembered"], true);
+        assert!(json.get("cookie").is_none());
+        assert!(json.get("password").is_none());
+        assert!(json.get("baseUrl").is_some());
     }
 }

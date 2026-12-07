@@ -209,12 +209,14 @@ export interface MysqlDirectInput {
   databases: string[];
   enabled: boolean;
   tlsMode: MysqlDirectTlsMode;
-  /** 省略时复用匹配的运行会话；空字符串明确表示使用空密码。 */
+  /** 空字符串明确表示使用空密码；勾选记住密码时省略可复用匹配的运行会话。 */
   password?: string;
+  /** 保存时为 false，只保存配置并清除当前连接的内存密码。 */
+  rememberPassword?: boolean;
 }
 export interface MysqlDirectConnection extends Omit<
   MysqlDirectInput,
-  'password' | 'tlsMode' | 'databases'
+  'password' | 'rememberPassword' | 'tlsMode' | 'databases'
 > {
   id: string;
   databases?: string[];
@@ -235,8 +237,10 @@ export interface MysqlDirectStatus {
 export interface SqlpadStatus {
   connected: boolean;
   username: string | null;
+  /** 旧版 Cookie 会话。 */
   remembered: boolean;
-  passwordRemembered: boolean;
+  /** 当前运行在内存中保留了密码。旧版响应可能不含此字段。 */
+  passwordRemembered?: boolean;
   warning: string | null;
   baseUrl: string;
   connections: { id: string; name: string; driver: string }[];
@@ -254,7 +258,10 @@ export interface ScmStatus {
   connected: boolean;
   baseUrl: string | null;
   username: string | null;
+  /** 旧版 Cookie 会话。 */
   remembered: boolean;
+  /** 当前运行在内存中保留了密码。旧版响应可能不含此字段。 */
+  passwordRemembered?: boolean;
   message: string | null;
 }
 export interface ScmProject {

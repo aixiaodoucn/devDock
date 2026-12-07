@@ -406,34 +406,18 @@ impl Runtime {
             .await
             .map_err(|_| "DB_UNKNOWN")?;
         match json_response(response).await {
-            Ok(data) => {
-                if s.status.remembered {
-                    self.persist(s).await;
-                }
-                bounded_result(
-                    &data,
-                    &p.fields,
-                    p.limit,
-                    &p.replay.connection_id,
-                    &p.connection_name,
-                )
-            }
-            Err(e) if e == AUTH_REQUIRED => {
-                match s.reauthenticate().await {
-                    Ok(()) => {
-                        if s.status.remembered {
-                            self.persist(s).await;
-                        }
-                        // 旧审批属于已过期会话；调用方必须重新准备并确认查询。
-                        Err(STALE.into())
-                    }
-                    Err(error) if error == AUTH_REQUIRED => {
-                        *slot = None;
-                        Err(self.forget().await.unwrap_or(error))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
+            Ok(data) => bounded_result(
+                &data,
+                &p.fields,
+                p.limit,
+                &p.replay.connection_id,
+                &p.connection_name,
+            ),
+            Err(e) if e == AUTH_REQUIRED => match self.recover_expired(&mut slot).await {
+                // 即使重登成功，旧审批也已失效，调用方须重新准备查询，不能重放 SQL。
+                Ok(_) => Err(STALE.into()),
+                Err(warning) => Err(warning.unwrap_or(e)),
+            },
             Err(e) if e == "SQLPad 响应过大" => Err("DB_RESPONSE_LIMIT".into()),
             Err(_) => Err("DB_UNKNOWN".into()),
         }
@@ -477,7 +461,6 @@ mod tests {
             let db = Runtime {
                 session: Mutex::new(Some(Session {
                     jar: Default::default(),
-                    saved: None,
                     password: None,
                     pending_connections: vec![],
                     pending_default: None,

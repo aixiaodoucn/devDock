@@ -922,6 +922,9 @@ where
                         "项目 SCM 会话已变更，请重新发起操作" => {
                             "项目 SCM 会话已变更，请重新核对后再发起操作"
                         }
+                        crate::scm::SESSION_RESTORED => {
+                            "已自动重新登录项目 SCM，本次请求未重放；请刷新或重新准备，写入或部署请先核对结果"
+                        }
                         "SessionExpired: SCM 会话已过期，请重新登录" => {
                             "请在桌面端重新登录项目 SCM"
                         }
@@ -1038,7 +1041,7 @@ pub(crate) fn mysql_error(message: &str) -> &'static str {
     match message {
         "MYSQL_HISTORY_START" => "MySQL 直连｜无法保存本机执行记录，未执行数据库操作",
         "连接未启用" | "连接不存在" => "MySQL 直连｜所选连接不存在或未启用，请调用 mysql_list_connections 核对 connectionId",
-        crate::mysql_direct::SESSION_REQUIRED => "MySQL 直连｜请在 DevDock 中重新输入本次会话密码并保存连接，未执行数据库操作",
+        crate::mysql_direct::SESSION_REQUIRED => "MySQL 直连｜请在 DevDock 中输入密码，勾选「本次运行记住密码」并保存连接，未执行数据库操作",
         crate::mysql_direct::DATABASE_REQUIRED => "MySQL 直连｜多库连接必须指定 database，请从 mysql_list_connections 返回的 databases 中选择",
         crate::mysql_direct::DATABASE_NOT_SELECTED => "MySQL 直连｜database 不在此连接已选库中，请调用 mysql_list_connections 核对 databases",
         "只允许单条 SELECT、INSERT、UPDATE 或 DELETE；不支持注释、反斜杠转义或文件操作" => "MySQL 直连｜只允许单条 SELECT、INSERT、UPDATE 或 DELETE，不支持注释、反斜杠转义或文件操作",
@@ -1125,6 +1128,9 @@ pub(super) fn public_error(message: &str) -> String {
         "Protocol: SCM 未允许本次日志请求" => "SCM 未允许本次请求，请核对生产日志权限",
         "Protocol: SCM 读取日志文件失败" => {
             "SCM 未能读取指定日志，请检查文件是否存在及是否有读取权限"
+        }
+        crate::scm::SESSION_RESTORED => {
+            "已自动重新登录日志 SCM，本次请求未重放；请重新发起日志查询"
         }
         "SessionExpired: SCM 会话已过期，请重新登录" => {
             "日志 SCM 登录已失效，请在偏好设置中重新登录"

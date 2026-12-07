@@ -790,7 +790,6 @@ dependencies = [
  "regex",
  "reqwest",
  "scraper",
- "security-framework",
  "serde",
  "serde_json",
  "sha2",
@@ -805,7 +804,6 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

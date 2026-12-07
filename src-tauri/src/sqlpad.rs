@@ -55,13 +55,13 @@ pub(crate) struct Status {
     warning: Option<String>,
 }
 
-#[derive(Clone)]
 struct Session {
     generation: uuid::Uuid,
     client: Client,
+    #[cfg(test)]
     jar: Arc<credentials::Jar>,
-    saved: Option<String>,
-    pub(super) password: Option<String>,
+    // 仅显式勾选时保留；不会被序列化或复制到会话探测任务。
+    password: Option<String>,
     pending_connections: Vec<Connection>,
     pending_default: Option<String>,
     root: Url,
@@ -78,24 +78,29 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) async fn connected_snapshot(&self) -> Option<bool> {
         let slot = self.session.try_lock().ok()?;
-        let mut session = slot.clone();
+        let probe = slot.as_ref().map(|s| (s.client.clone(), s.root.clone()));
         let loaded = self.restore_attempted.load(Ordering::Relaxed);
         drop(slot);
-        if session.is_none() && !loaded {
-            if let Some(value) = credentials::load().await.ok()? {
-                session = match credentials::Jar::restore(&value) {
-                    Ok(session) => Some(session),
+        let (client, root) = match probe {
+            Some(probe) => probe,
+            None if !loaded => {
+                let Some(value) = credentials::load().await.ok()? else {
+                    return Some(false);
+                };
+                match credentials::Jar::restore(&value) {
+                    Ok(session) => (session.client, session.root),
                     Err(error) if error == AUTH_REQUIRED => return Some(false),
                     Err(_) => return None,
-                };
+                }
             }
-        }
-        let Some(mut session) = session else {
-            return Some(false);
+            None => return Some(false),
         };
-        // 在副本上刷新，避免托盘查询改动授权库或持久化会话。
-        match session.refresh().await {
-            Ok(()) => Some(session.status.connected),
+        // 托盘只探测连接，不读取密码、不更新授权，也不触发重登。
+        match Session::fetch_connections(&client, &root)
+            .await
+            .and_then(|rows| Session::validate_connections(&rows))
+        {
+            Ok(()) => Some(true),
             Err(error) if error == AUTH_REQUIRED => Some(false),
             Err(_) => None,
         }
@@ -113,12 +118,7 @@ impl Runtime {
         if slot.is_none() && !self.restore_attempted.swap(true, Ordering::Relaxed) {
             match credentials::load().await {
                 Ok(Some(value)) => match credentials::Jar::restore(&value) {
-                    Ok(mut restored) => {
-                        restored.saved = Some(value);
-                        restored.status.remembered = true;
-                        restored.status.password_remembered = restored.password.is_some();
-                        *slot = Some(restored);
-                    }
+                    Ok(restored) => *slot = Some(restored),
                     Err(_) => {
                         return Ok(Status {
                             warning: self.forget().await,
@@ -126,7 +126,8 @@ impl Runtime {
                         })
                     }
                 },
-                Ok(None) => self.credential_empty.store(true, Ordering::Relaxed),
+                // 无会话也可能是忽略了旧标记；显式退出时仍需清除本机文件。
+                Ok(None) => (),
                 Err(_) => {
                     self.restore_attempted.store(false, Ordering::Relaxed);
                     return Ok(Status {
@@ -139,27 +140,67 @@ impl Runtime {
         let Some(session) = slot.as_mut() else {
             return Ok(Status::default());
         };
-        match session.refresh_or_reauthenticate().await {
-            Ok(()) => {
-                if session.status.remembered {
-                    self.persist(session).await;
-                }
-                Ok(session.status.clone())
-            }
-            Err(e) => {
-                if e == AUTH_REQUIRED {
-                    *slot = None;
-                    return Ok(Status {
-                        warning: self.forget().await,
-                        ..Default::default()
-                    });
-                }
-                Err(e)
-            }
+        match session.refresh().await {
+            Ok(()) => Ok(session.status.clone()),
+            Err(e) if e == AUTH_REQUIRED => match self.recover_expired(&mut slot).await {
+                Ok(session) => Ok(session.status.clone()),
+                Err(warning) => Ok(Status {
+                    warning,
+                    ..Default::default()
+                }),
+            },
+            Err(e) => Err(e),
         }
     }
 
-    // 仅在持有会话锁时更新标记；已知没有旧条目时不再访问本机凭据。
+    // 持有会话锁：先移除过期会话使旧审批失效。无论如何只尝试一次；失败不留密码可供重试。
+    async fn recover_expired<'a>(
+        &self,
+        slot: &'a mut Option<Session>,
+    ) -> std::result::Result<&'a mut Session, Option<String>> {
+        if let Some(expired) = slot.take() {
+            if let Ok(fresh) = expired.reauthenticate().await {
+                return Ok(slot.insert(fresh));
+            }
+        }
+        Err(self.forget().await)
+    }
+
+    async fn login(
+        &self,
+        root: Url,
+        email: &str,
+        password: String,
+        remember: bool,
+    ) -> Result<Status> {
+        let mut slot = self.session.lock().await;
+        *slot = None;
+        self.restore_attempted.store(true, Ordering::Relaxed);
+        let email = email.trim();
+        if email.is_empty() || password.is_empty() {
+            return Err("请输入 SQLPad 邮箱和密码".into());
+        }
+        let mut session = Session::new(root, credentials::Jar::default())?;
+        session.sign_in(email, &password).await?;
+        session.password = remember.then_some(password);
+        session.refresh().await?;
+        session.status.username = Some(email.to_owned());
+        session.status.password_remembered = session.password.is_some();
+        session.status.warning = self.forget().await;
+        Ok(slot.insert(session).status.clone())
+    }
+
+    async fn logout(&self) -> Status {
+        // 本地退出，释放密码和 CookieJar，不影响用户的浏览器会话。
+        let mut slot = self.session.lock().await;
+        *slot = None;
+        Status {
+            warning: self.forget().await,
+            ..Default::default()
+        }
+    }
+
+    // 持有会话锁时清理本机文件；已成功清理后不用重复操作。
     async fn forget(&self) -> Option<String> {
         self.restore_attempted.store(true, Ordering::Relaxed);
         if self.credential_empty.load(Ordering::Relaxed) {
@@ -170,36 +211,6 @@ impl Runtime {
         }
         self.credential_empty.store(true, Ordering::Relaxed);
         None
-    }
-
-    async fn persist(&self, s: &mut Session) {
-        let snapshot = s.jar.snapshot(
-            &s.root,
-            s.status.username.as_deref(),
-            s.granted_connections(),
-            s.status.selected_id.clone(),
-            s.password.as_deref(),
-        );
-        if let Ok(value) = snapshot {
-            if s.saved.as_ref() == Some(&value) {
-                return;
-            }
-            self.credential_empty.store(false, Ordering::Relaxed);
-            if credentials::save(value.clone()).await.is_ok() {
-                s.saved = Some(value);
-                s.status.remembered = true;
-                s.status.password_remembered = s.password.is_some();
-                return;
-            }
-        }
-        s.saved = None;
-        s.password = None;
-        s.status.password_remembered = false;
-        s.status.remembered = false;
-        s.status.warning = self
-            .forget()
-            .await
-            .or_else(|| Some(credentials::WARNING.into()));
     }
 }
 
@@ -281,9 +292,9 @@ impl Session {
                 ..Default::default()
             },
             root,
+            #[cfg(test)]
             jar,
             client,
-            saved: None,
             password: None,
             pending_connections: vec![],
             pending_default: None,
@@ -398,44 +409,25 @@ impl Session {
         })
     }
 
-    async fn refresh_or_reauthenticate(&mut self) -> Result<()> {
-        match self.refresh().await {
-            Err(error) if error == AUTH_REQUIRED => self.reauthenticate().await,
-            result => result,
-        }
-    }
-
-    // 调用方持有会话锁。先撤销审批，再用全新 CookieJar 登录；只重取目录，绝不重放查询。
-    async fn reauthenticate(&mut self) -> Result<()> {
-        if self.pending_connections.is_empty() {
-            self.pending_connections = self.granted_connections();
-            self.pending_default = self.status.selected_id.clone();
-        }
-        self.replace_grant(vec![], None);
-        self.status.connections.clear();
-        self.status.connected = false;
-        let email = self.status.username.as_deref().ok_or(AUTH_REQUIRED)?;
-        let password = self.password.as_deref().ok_or(AUTH_REQUIRED)?;
-        let mut fresh = Session::new(self.root.clone(), Default::default())?;
-        fresh.sign_in(email, password).await?;
-        fresh.pending_connections = self.pending_connections.clone();
-        fresh.pending_default = self.pending_default.clone();
+    async fn reauthenticate(mut self) -> Result<Self> {
+        let email = self.status.username.take().ok_or(AUTH_REQUIRED)?;
+        let password = self.password.take().ok_or(AUTH_REQUIRED)?;
+        // 新会话使用独立 CookieJar 和审批绑定；只重取目录，不重放原请求。
+        let mut fresh = Self::new(self.root.clone(), Default::default())?;
+        fresh.sign_in(&email, &password).await?;
+        fresh.pending_connections = self.granted_connections();
+        fresh.pending_default = self.status.selected_id.take();
         fresh.refresh().await?;
-        fresh.status.username = self.status.username.clone();
-        fresh.status.remembered = self.status.remembered;
-        fresh.status.password_remembered = self.status.password_remembered;
-        fresh.password = self.password.take();
-        fresh.saved = self.saved.take();
-        *self = fresh;
-        Ok(())
+        fresh.status.username = Some(email);
+        fresh.status.password_remembered = true;
+        fresh.password = Some(password);
+        Ok(fresh)
     }
 
-    async fn refresh(&mut self) -> Result<()> {
-        let response = self
-            .client
+    async fn fetch_connections(client: &Client, root: &Url) -> Result<Vec<Connection>> {
+        let response = client
             .get(
-                self.root
-                    .join("api/connections/")
+                root.join("api/connections/")
                     .map_err(|_| INVALID_RESPONSE)?,
             )
             .send()
@@ -444,14 +436,17 @@ impl Session {
         let mut data = json_response(response).await?;
         // 明确使用字段白名单。上游可能附带主机和连接参数，不转发、不持久化。
         let rows = data.get_mut("connections").ok_or(INVALID_RESPONSE)?.take();
-        let connections: Vec<Connection> =
-            serde_json::from_value(rows).map_err(|_| INVALID_RESPONSE)?;
+        serde_json::from_value(rows).map_err(|_| INVALID_RESPONSE.into())
+    }
+
+    async fn refresh(&mut self) -> Result<()> {
+        let connections = Self::fetch_connections(&self.client, &self.root).await?;
         self.update_connections(connections)?;
         self.status.connected = true;
         Ok(())
     }
 
-    fn update_connections(&mut self, mut connections: Vec<Connection>) -> Result<()> {
+    fn validate_connections(connections: &[Connection]) -> Result<()> {
         let mut ids = HashSet::new();
         if connections
             .iter()
@@ -459,8 +454,13 @@ impl Session {
         {
             return Err(INVALID_RESPONSE.into());
         }
+        Ok(())
+    }
+
+    fn update_connections(&mut self, mut connections: Vec<Connection>) -> Result<()> {
+        Self::validate_connections(&connections)?;
         connections.retain(|c| driver_quote(&c.driver).is_some());
-        // 本机保存的连接只是候选；必须与当前会话刚获取的 ID、名称和驱动一致才恢复。
+        // 旧连接只是候选；必须与当前会话刚获取的 ID、名称和驱动一致才恢复。
         let (candidates, default) = if !self.pending_connections.is_empty() {
             (
                 std::mem::take(&mut self.pending_connections),
@@ -491,32 +491,11 @@ pub(crate) async fn sqlpad_login(
     email: String,
     password: String,
     remember: bool,
-    remember_password: Option<bool>,
 ) -> Result<Status> {
     ensure_backend_window(&window)?;
-    if remember_password == Some(true) && !remember {
-        return Err("记住密码需要同时记住登录".into());
-    }
-    let mut slot = runtime.session.lock().await;
-    *slot = None;
-    runtime.restore_attempted.store(true, Ordering::Relaxed);
-    let root = root_url(&base_url)?;
-    if email.trim().is_empty() || password.is_empty() {
-        return Err("请输入 SQLPad 邮箱和密码".into());
-    }
-    let mut session = Session::new(root, credentials::Jar::default())?;
-    session.sign_in(email.trim(), &password).await?;
-    session.refresh().await?;
-    session.status.username = Some(email.trim().to_owned());
-    session.password = remember_password.unwrap_or(false).then_some(password);
-    if remember {
-        runtime.persist(&mut session).await;
-    } else {
-        session.status.warning = runtime.forget().await;
-    }
-    let status = session.status.clone();
-    *slot = Some(session);
-    Ok(status)
+    runtime
+        .login(root_url(&base_url)?, &email, password, remember)
+        .await
 }
 
 #[tauri::command]
@@ -554,22 +533,17 @@ pub(crate) async fn sqlpad_set_connections(
     let mut slot = runtime.session.lock().await;
     let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
     let previous = session.status.connections.clone();
-    if let Err(e) = session.refresh_or_reauthenticate().await {
-        if e == AUTH_REQUIRED {
-            *slot = None;
-            if let Some(warning) = runtime.forget().await {
-                return Err(warning);
-            }
+    match session.refresh().await {
+        Ok(()) => {
+            session.configure_after_refresh(&previous, allowed_ids, default_id)?;
+            Ok(session.status.clone())
         }
-        return Err(e);
+        Err(e) if e == AUTH_REQUIRED => match runtime.recover_expired(&mut slot).await {
+            Ok(_) => Err("SQLPad 已重新登录，请刷新后重新确认授权".into()),
+            Err(warning) => Err(warning.unwrap_or(e)),
+        },
+        Err(e) => Err(e),
     }
-    let configured = session.configure_after_refresh(&previous, allowed_ids, default_id);
-    // 即使调用方提交了过期选项，也不能留下刷新前的持久化授权。
-    if session.status.remembered {
-        runtime.persist(session).await;
-    }
-    configured?;
-    Ok(session.status.clone())
 }
 
 #[tauri::command]
@@ -582,9 +556,6 @@ pub(crate) async fn sqlpad_set_default_connection(
     let mut slot = runtime.session.lock().await;
     let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
     session.switch_default(connection_id)?;
-    if session.status.remembered {
-        runtime.persist(session).await;
-    }
     Ok(session.status.clone())
 }
 
@@ -609,13 +580,7 @@ pub(crate) async fn sqlpad_logout(
     runtime: State<'_, Runtime>,
 ) -> Result<Status> {
     ensure_backend_window(&window)?;
-    // 本地退出，释放整个 CookieJar，不影响用户的浏览器会话。
-    let mut slot = runtime.session.lock().await;
-    *slot = None;
-    Ok(Status {
-        warning: runtime.forget().await,
-        ..Default::default()
-    })
+    Ok(runtime.logout().await)
 }
 
 #[cfg(test)]
@@ -733,7 +698,6 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let mut session = Session {
                 jar: Default::default(),
-                saved: None,
                 password: None,
                 pending_connections: vec![],
                 pending_default: None,
@@ -813,107 +777,180 @@ mod tests {
     }
 
     #[test]
-    fn restart_with_password_reauthenticates_and_revalidates_pending_grants() {
-        const CHANGED: &str =
-            r#"{"connections":[{"_id":"db","name":"replacement","driver":"mysql"}]}"#;
-        let (root, worker) = mock_api(vec![
-            ("GET /api/connections/", "401 Unauthorized", ""),
-            ("POST /api/signin", "200 OK", "{}"),
-            ("GET /api/connections/", "200 OK", CHANGED),
-        ]);
+    fn expired_status_discards_session_without_signing_in() {
+        let (root, worker) = mock_api(vec![("GET /api/connections/", "401 Unauthorized", "")]);
         tauri::async_runtime::block_on(async {
-            let allowed: Connection = serde_json::from_value(
-                serde_json::from_str::<Value>(CATALOG).unwrap()["connections"][0].clone(),
-            )
-            .unwrap();
-            let saved = credentials::Jar::default()
-                .snapshot(
-                    &root_url("https://fixture.invalid").unwrap(),
-                    Some("user"),
-                    vec![allowed],
-                    Some("db".into()),
-                    Some("test-password"),
-                )
-                .unwrap();
-            let mut session = credentials::Jar::restore(&saved).unwrap();
-            // 仅测试用本地 HTTP 服务替换已验证的 HTTPS 地址。
-            session.root = root;
+            let mut session = Session::new(root, Default::default()).unwrap();
+            session.status.username = Some("user".into());
+            session.status.remembered = true;
             let runtime = Runtime::default();
+            // 模拟会话文件已不存在，不访问开发环境的真实存储。
+            runtime.credential_empty.store(true, Ordering::Relaxed);
             *runtime.session.lock().await = Some(session);
             let status = runtime.status().await.unwrap();
-            assert!(status.connected);
-            assert!(status.allowed_ids.is_empty());
-            assert!(status.selected_id.is_none() && !status.auto_approve);
+            assert!(!status.connected && !status.remembered);
+            assert!(status.username.is_none() && status.allowed_ids.is_empty());
+            assert!(runtime.session.lock().await.is_none());
+            assert!(!runtime.status().await.unwrap().connected);
         });
         worker.join().unwrap();
     }
 
     #[test]
-    fn rejected_saved_password_is_discarded_without_another_attempt() {
-        for (status, body) in [
-            ("403 Forbidden", ""),
-            ("200 OK", r#"{"error":"bad credentials"}"#),
-        ] {
-            let (root, worker) = mock_api(vec![
+    fn login_only_remembers_password_in_memory_when_requested() {
+        let (root, worker) = mock_api(vec![
+            ("POST /api/signin", "200 OK", "{}"),
+            ("GET /api/connections/", "200 OK", CATALOG),
+            ("POST /api/signin", "200 OK", "{}"),
+            ("GET /api/connections/", "200 OK", CATALOG),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let runtime = Runtime::default();
+            runtime.credential_empty.store(true, Ordering::Relaxed);
+            for remember in [true, false] {
+                let status = runtime
+                    .login(root.clone(), "user", "test-password".into(), remember)
+                    .await
+                    .unwrap();
+                let json = serde_json::to_value(&status).unwrap();
+                assert_eq!(json["passwordRemembered"], remember);
+                assert!(!json.to_string().contains("test-password"));
+                assert!(!status.remembered);
+                assert_eq!(
+                    runtime
+                        .session
+                        .lock()
+                        .await
+                        .as_ref()
+                        .unwrap()
+                        .password
+                        .is_some(),
+                    remember
+                );
+            }
+            assert!(!runtime.logout().await.connected);
+            assert!(runtime.session.lock().await.is_none());
+        });
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn status_reauthenticates_after_expiry_and_revalidates_grants() {
+        const CHANGED: &str =
+            r#"{"connections":[{"_id":"db","name":"replacement","driver":"mysql"}]}"#;
+        let (root, worker) = mock_api(vec![
+            ("GET /api/connections/", "401 Unauthorized", ""),
+            ("POST /api/signin", "200 OK", "{}"),
+            ("GET /api/connections/", "200 OK", CATALOG),
+            ("GET /api/connections/", "401 Unauthorized", ""),
+            ("POST /api/signin", "200 OK", "{}"),
+            ("GET /api/connections/", "200 OK", CHANGED),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let runtime = mock_expiring_runtime(root, true);
+            let status = runtime.status().await.unwrap();
+            assert!(status.connected && status.password_remembered && !status.remembered);
+            assert_eq!(status.allowed_ids, ["db"]);
+            assert!(!status.auto_approve);
+
+            let status = runtime.status().await.unwrap();
+            assert!(status.connected && status.password_remembered);
+            assert!(status.allowed_ids.is_empty() && status.selected_id.is_none());
+        });
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn failed_automatic_login_drops_session_without_repeated_attempts() {
+        for response in [
+            vec![("POST /api/signin", "403 Forbidden", "")],
+            vec![("POST /api/signin", "500 Internal Server Error", "")],
+            vec![
+                ("POST /api/signin", "200 OK", "{}"),
                 ("GET /api/connections/", "401 Unauthorized", ""),
-                ("POST /api/signin", status, body),
-            ]);
+            ],
+        ] {
+            let mut steps = vec![("GET /api/connections/", "401 Unauthorized", "")];
+            steps.extend(response);
+            let (root, worker) = mock_api(steps);
             tauri::async_runtime::block_on(async {
-                let mut session = Session::new(root, Default::default()).unwrap();
-                session.status.username = Some("user".into());
-                session.password = Some("test-password".into());
-                let runtime = Runtime::default();
-                runtime.credential_empty.store(true, Ordering::Relaxed);
-                *runtime.session.lock().await = Some(session);
-                assert!(!runtime.status().await.unwrap().connected);
-                assert!(!runtime.status().await.unwrap().connected);
+                let runtime = mock_expiring_runtime(root, true);
+                for _ in 0..2 {
+                    let status = runtime.status().await.unwrap();
+                    assert!(!status.connected && !status.password_remembered);
+                    assert!(status.allowed_ids.is_empty());
+                }
                 assert!(runtime.session.lock().await.is_none());
             });
             worker.join().unwrap();
         }
     }
 
-    #[test]
-    fn concurrent_expired_queries_reauthenticate_once_and_never_replay_sql() {
-        let (root, worker) = mock_api(vec![
-            ("POST /api/query-result", "401 Unauthorized", ""),
-            ("POST /api/signin", "200 OK", "{}"),
-            ("GET /api/connections/", "200 OK", CATALOG),
-        ]);
-        tauri::async_runtime::block_on(async {
-            let mut session = Session::new(root, Default::default()).unwrap();
-            session.status.username = Some("user".into());
-            session.password = Some("test-password".into());
-            session
-                .update_connections(
-                    serde_json::from_value(
-                        serde_json::from_str::<Value>(CATALOG).unwrap()["connections"].clone(),
-                    )
-                    .unwrap(),
+    fn mock_expiring_runtime(root: Url, remember: bool) -> Runtime {
+        let mut session = Session::new(root, Default::default()).unwrap();
+        session.status.username = Some("user".into());
+        session.password = remember.then(|| "test-password".into());
+        session.status.password_remembered = remember;
+        session
+            .update_connections(
+                serde_json::from_value(
+                    serde_json::from_str::<Value>(CATALOG).unwrap()["connections"].clone(),
                 )
-                .unwrap();
-            session
-                .configure(vec!["db".into()], Some("db".into()))
-                .unwrap();
-            session
-                .set_auto_approve("db", &["db".into()], true)
-                .unwrap();
-            let runtime = Runtime::default();
-            *runtime.session.lock().await = Some(session);
-            let args = serde_json::json!({"table":"demo","columns":["name"]});
-            let tool = "prod_db_query_readonly";
-            let first = runtime.prepare(tool, &args).await.unwrap();
-            let second = runtime.prepare(tool, &args).await.unwrap();
-            let (a, b) =
-                futures_util::future::join(runtime.execute(first), runtime.execute(second)).await;
-            assert_eq!(a.unwrap_err(), "DB_STALE");
-            assert_eq!(b.unwrap_err(), "DB_STALE");
-            let slot = runtime.session.lock().await;
-            let status = &slot.as_ref().unwrap().status;
-            assert_eq!(status.selected_id.as_deref(), Some("db"));
-            assert!(!status.auto_approve);
-        });
-        worker.join().unwrap();
+                .unwrap(),
+            )
+            .unwrap();
+        session
+            .configure(vec!["db".into()], Some("db".into()))
+            .unwrap();
+        session
+            .set_auto_approve("db", &["db".into()], true)
+            .unwrap();
+        // 用内存标记替代真实本机文件。
+        Runtime {
+            session: Mutex::new(Some(session)),
+            restore_attempted: AtomicBool::new(true),
+            credential_empty: AtomicBool::new(true),
+        }
+    }
+
+    #[test]
+    fn concurrent_expired_queries_reauthenticate_only_with_opt_in_and_never_replay_sql() {
+        for remember in [false, true] {
+            let mut steps = vec![("POST /api/query-result", "401 Unauthorized", "")];
+            if remember {
+                steps.extend([
+                    ("POST /api/signin", "200 OK", "{}"),
+                    ("GET /api/connections/", "200 OK", CATALOG),
+                    (
+                        "POST /api/query-result",
+                        "200 OK",
+                        r#"{"queryResult":{"rows":[{"name":"newly approved"}]}}"#,
+                    ),
+                ]);
+            }
+            let (root, worker) = mock_api(steps);
+            tauri::async_runtime::block_on(async {
+                let runtime = mock_expiring_runtime(root, remember);
+                let args = serde_json::json!({"table":"demo","columns":["name"]});
+                let tool = "prod_db_query_readonly";
+                let first = runtime.prepare(tool, &args).await.unwrap();
+                let second = runtime.prepare(tool, &args).await.unwrap();
+                let (a, b) =
+                    futures_util::future::join(runtime.execute(first), runtime.execute(second))
+                        .await;
+                let expected = if remember { "DB_STALE" } else { AUTH_REQUIRED };
+                assert_eq!(a.unwrap_err(), expected);
+                assert_eq!(b.unwrap_err(), expected);
+                if remember {
+                    let fresh = runtime.prepare(tool, &args).await.unwrap();
+                    assert!(!fresh.auto_approve);
+                    runtime.execute(fresh).await.unwrap();
+                } else {
+                    assert!(runtime.session.lock().await.is_none());
+                }
+            });
+            worker.join().unwrap();
+        }
     }
     #[test]
     fn exposes_only_connection_display_fields() {

@@ -36,19 +36,12 @@ impl LogRuntime {
     }
 
     pub async fn log_modules(&self) -> Result<Vec<(String, String)>> {
-        let mut state = self.0.state.lock().await;
-        self.0.restore(&mut state).await?;
-        let session = state.session.as_mut().ok_or(SESSION_EXPIRED)?;
-        let result = session
-            .get(LoginPage::Prodlog.path(), &[])
+        self.0
+            .with_session(async |session| {
+                let html = session.get(LoginPage::Prodlog.path(), &[]).await?;
+                parse_log_modules(&html)
+            })
             .await
-            .and_then(|html| parse_log_modules(&html));
-        if let Err(ref error) = result {
-            self.0.expire(&mut state, error).await;
-        } else if session.remembered {
-            persist(session, self.0.credentials.clone()).await;
-        }
-        result
     }
 }
 

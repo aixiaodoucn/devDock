@@ -31,7 +31,8 @@ function accept(value: ScmStatus) {
   status.value = value;
   baseUrl.value = value.baseUrl ?? baseUrl.value;
   username.value = value.username ?? username.value;
-  remember.value = value.remembered;
+  // 旧 Cookie 状态不能代替用户本次登录时的密码缓存选择。
+  remember.value = false;
   emit('change', value);
   if (value.connected) emit('connected', value);
 }
@@ -77,6 +78,7 @@ async function request(action: 'status' | 'login' | 'logout') {
           baseUrl: baseUrl.value,
           username: username.value,
           remembered: false,
+          passwordRemembered: false,
           message: expiredSession ? 'SessionExpired: SCM 会话已过期，请重新登录。' : null,
         });
       }
@@ -97,6 +99,7 @@ watch(
       ++generation;
       pending.value = false;
       password.value = '';
+      remember.value = false;
       status.value = null;
     }
   },
@@ -149,6 +152,7 @@ onBeforeUnmount(() => {
           <dd>{{ status.username || '未提供用户名' }}</dd>
         </div>
       </dl>
+      <p v-if="status.passwordRemembered" role="status" class="hint">本次运行已记住密码。</p>
     </div>
     <p v-else-if="pending && !status" class="hint" role="status">正在检查登录状态…</p>
     <form v-else @submit.prevent="request('login')">
@@ -170,7 +174,12 @@ onBeforeUnmount(() => {
         /></label>
         <label class="remember">
           <input v-model="remember" type="checkbox" />
-          <span>记住登录 <small>仅保存在本机</small></span>
+          <span>
+            本次运行记住密码
+            <small
+              >仅保存在内存中。会话失效时尝试自动登录一次。退出登录或重启应用后需重新输入密码。不勾选则不缓存密码。</small
+            >
+          </span>
         </label>
         <div class="connection-actions">
           <button class="button small primary" type="submit">

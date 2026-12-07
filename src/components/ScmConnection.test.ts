@@ -8,13 +8,21 @@ vi.mock('../api', () => ({
   get desktop() {
     return env.desktop;
   },
-  api: { scmStatus: vi.fn(), scmLogin: vi.fn(), scmLogout: vi.fn() },
+  api: {
+    scmStatus: vi.fn(),
+    scmLogin: vi.fn(),
+    scmLogout: vi.fn(),
+    logScmStatus: vi.fn(),
+    logScmLogin: vi.fn(),
+    logScmLogout: vi.fn(),
+  },
 }));
 const status = {
   connected: true,
   baseUrl: 'https://example.invalid',
   username: 'example',
   remembered: false,
+  passwordRemembered: false,
   message: null,
 };
 async function flush() {
@@ -23,15 +31,15 @@ async function flush() {
     await nextTick();
   }
 }
-function mount() {
+function mount(scope: 'project' | 'logs' = 'project') {
   const root = document.createElement('div');
   const changed = vi.fn();
-  const app = createApp({ render: () => h(ScmConnection, { onChange: changed }) });
+  const app = createApp({ render: () => h(ScmConnection, { scope, onChange: changed }) });
   app.mount(root);
   return { root, changed, close: () => app.unmount() };
 }
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   env.desktop = true;
   vi.mocked(api.scmStatus).mockResolvedValue({ ...status, connected: false });
   vi.mocked(api.scmLogin).mockResolvedValue(status);
@@ -158,6 +166,65 @@ it('浏览器预览不调用 native，卸载后忽略迟到状态', async () => 
   await flush();
   expect(panel.changed).not.toHaveBeenCalled();
 });
+it('同名的项目和生产日志 SCM 只向各自来源发送凭据与记住选项', async () => {
+  const legacy = { ...status, remembered: true };
+  const logs = { ...status, baseUrl: 'https://logs.example.invalid' };
+  vi.mocked(api.scmStatus).mockResolvedValueOnce({ ...legacy, connected: false });
+  vi.mocked(api.scmLogin).mockResolvedValueOnce({ ...legacy, passwordRemembered: true });
+  vi.mocked(api.scmLogout).mockResolvedValueOnce({ ...legacy, connected: false });
+  vi.mocked(api.logScmStatus).mockResolvedValueOnce({ ...logs, connected: false });
+  vi.mocked(api.logScmLogin).mockResolvedValueOnce(logs);
+  const project = mount();
+  const log = mount('logs');
+  try {
+    await flush();
+    for (const panel of [project, log]) {
+      const checkbox = panel.root.querySelector<HTMLInputElement>('form [type=checkbox]')!;
+      expect(checkbox.checked).toBe(false);
+      expect(checkbox.closest('label')?.textContent).toContain('本次运行记住密码');
+      const form = panel.root.querySelector('form')!;
+      expect(form.textContent).toContain('仅保存在内存中');
+      expect(form.textContent).toContain('会话失效时尝试自动登录一次');
+      expect(form.textContent).toContain('退出登录或重启应用后需重新输入密码');
+      expect(form.textContent).toContain('不勾选则不缓存密码');
+      if (panel === project) {
+        checkbox.checked = true;
+        checkbox.dispatchEvent(new Event('change'));
+      }
+      const password = form.querySelector<HTMLInputElement>('[type=password]')!;
+      password.value = 'test-only';
+      password.dispatchEvent(new Event('input'));
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+    }
+    await flush();
+    expect(api.scmLogin).toHaveBeenCalledExactlyOnceWith(
+      status.baseUrl,
+      status.username,
+      'test-only',
+      true,
+    );
+    expect(api.logScmLogin).toHaveBeenCalledExactlyOnceWith(
+      logs.baseUrl,
+      logs.username,
+      'test-only',
+      false,
+    );
+    expect(project.root.textContent).toContain('本次运行已记住密码');
+    expect(log.root.textContent).not.toContain('本次运行已记住密码');
+    project.root.querySelector<HTMLButtonElement>('header button.negative')!.click();
+    await flush();
+    expect(api.scmLogout).toHaveBeenCalledOnce();
+    expect(api.logScmLogout).not.toHaveBeenCalled();
+    expect(project.root.querySelector<HTMLInputElement>('form [type=checkbox]')?.checked).toBe(
+      false,
+    );
+    expect(log.root.querySelector('.connection-summary')?.textContent).toContain(logs.baseUrl);
+  } finally {
+    project.close();
+    log.close();
+  }
+});
+
 it('会话过期只提示重新登录，不自动发送凭据', async () => {
   vi.mocked(api.scmStatus).mockResolvedValueOnce({
     ...status,

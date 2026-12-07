@@ -54,6 +54,7 @@ const endpointChanged = computed(() => {
 });
 const canReuseSession = computed(
   () =>
+    !!draft.value?.rememberPassword &&
     !!original.value?.sessionReady &&
     !endpointChanged.value &&
     draft.value?.tlsMode === (original.value.tlsMode ?? 'verifyIdentity'),
@@ -143,6 +144,7 @@ function edit(item?: MysqlDirectConnection) {
         databases: [...profileDatabases(item)],
         username: item.username,
         enabled: item.enabled,
+        rememberPassword: item.sessionReady,
         // 兼容未记录 TLS 模式的旧连接状态。
         tlsMode: item.tlsMode ?? 'verifyIdentity',
       }
@@ -153,6 +155,7 @@ function edit(item?: MysqlDirectConnection) {
         databases: [],
         username: '',
         enabled: false,
+        rememberPassword: false,
         tlsMode: 'verifyIdentity',
       };
 }
@@ -182,11 +185,18 @@ function refresh() {
 function apply(testOnly: boolean) {
   const input = draft.value;
   if (!input || !(testOnly ? canTest.value : canSave.value)) return;
-  const connection = { ...input, databases: [...input.databases] };
+  const { password, ...config } = input;
+  const connection: MysqlDirectInput = {
+    ...config,
+    databases: [...input.databases],
+    rememberPassword: input.rememberPassword === true,
+  };
   const settings = connectionSettings.value;
-  // 仅显式选择使用空密码才发送空字符串；省略不会创建新会话。
-  if (useEmptyPassword.value) connection.password = '';
-  else if (!connection.password) delete connection.password;
+  // 仅测试或记住密码时发送凭据；空字符串只用于显式选择空密码。
+  if (testOnly || connection.rememberPassword) {
+    if (useEmptyPassword.value) connection.password = '';
+    else if (password) connection.password = password;
+  }
   if (testOnly) {
     return run(
       async () => {
@@ -234,8 +244,9 @@ onMounted(refresh);
       @refresh="refresh"
     />
     <p class="hint">
-      启用后，MCP 客户端可直接以此账号的权限读写 MySQL。SQLPad 的只读审批仅适用于 SQLPad
-      连接。请使用仅具备所需权限的账号。连接配置会保存，密码仅保留在本次运行会话中，重启后需重新输入。
+      启用连接并勾选“本次运行记住密码”保存后，MCP 客户端可直接以此账号的权限读写 MySQL。SQLPad
+      的只读审批仅适用于 SQLPad
+      连接。请使用仅具备所需权限的账号。密码只保留在内存中，不写入磁盘或钥匙串，重启后需重新输入。
     </p>
     <template v-if="status">
       <div v-if="status.connections.length" class="source-options">
@@ -344,8 +355,13 @@ onMounted(refresh);
             />
             使用空密码
           </label>
-          <p v-if="!hasCredential" class="hint credential-hint">
-            可仅保存配置；须输入密码或勾选“使用空密码”才能测试。要让已启用的连接可用，请提供凭据后保存。
+          <label class="confirm editor-remember-password">
+            <input v-model="draft.rememberPassword" name="rememberPassword" type="checkbox" />
+            本次运行记住密码
+          </label>
+          <p class="hint credential-hint">
+            不勾选时，测试仍可使用当次输入；保存只保留配置，并清除当前连接已记住的密码。
+            <template v-if="!hasCredential">须输入密码或勾选“使用空密码”才能测试。</template>
           </p>
           <div
             class="tls-options"
@@ -483,6 +499,7 @@ onMounted(refresh);
   align-self: end;
   min-height: 32px;
 }
+.editor-fields > .editor-remember-password,
 .database-options,
 .credential-hint,
 .tls-options,

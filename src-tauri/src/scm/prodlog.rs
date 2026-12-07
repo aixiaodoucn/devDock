@@ -311,18 +311,12 @@ impl LogRuntime {
         if !numeric_id(&module_id) {
             return Err("InvalidInput: 需要数字模块 ID".into());
         }
-        let mut state = self.0.state.lock().await;
-        self.0.restore(&mut state).await?;
-        let session = state.session.as_mut().ok_or(SESSION_EXPIRED)?;
-        let result = post(session, GET_TARGETS, json!({"git_pid":module_id}))
+        self.0
+            .with_session(async |session| {
+                let value = post(session, GET_TARGETS, json!({"git_pid":module_id})).await?;
+                catalog(&module_id, &value)
+            })
             .await
-            .and_then(|value| catalog(&module_id, &value));
-        if let Err(ref error) = result {
-            self.0.expire(&mut state, error).await;
-        } else if session.remembered {
-            super::persist(session, self.0.credentials.clone()).await;
-        }
-        result
     }
 
     pub async fn search_prodlog(
@@ -344,55 +338,47 @@ impl LogRuntime {
         if !numeric_id(&module_id) || !(1..=MAX_MATCHES).contains(&max_lines) {
             return Err("InvalidInput: 无效的模块 ID 或匹配行数上限".into());
         }
-        let mut state = self.0.state.lock().await;
-        self.0.restore(&mut state).await?;
-        let session = state.session.as_mut().ok_or(SESSION_EXPIRED)?;
-        // 在同一登录会话内重新查询授权目标，不复用前端或上一次查询的清单。
-        let result: Result<ProdlogSearch> = async {
-            let cat = catalog(
-                &module_id,
-                &post(session, GET_TARGETS, json!({"git_pid":module_id})).await?,
-            )?;
-            let target = cat
-                .targets
-                .iter()
-                .find(|t| t.id == target_id)
-                .ok_or(INVALID_TARGET)?;
-            audit.select(std::iter::once(target));
-            let found = full_file::scan_one(
-                session,
-                &cat,
-                target,
-                &log_id,
-                archive_hour.as_deref(),
-                &keyword,
-                max_lines,
-                raw,
-            )
-            .await?;
-            audit.succeeded(0);
-            let scope = SearchScope {
-                module_id,
-                target_id,
-                log_id,
-                archive_hour: archive_hour.clone(),
-                file_scope: "fullFile",
-                returned_lines: found.lines.len(),
-            };
-            Ok(ProdlogSearch {
-                total_matches: found.total_matches,
-                lines: found.lines,
-                truncated: found.truncated,
-                scope,
+        self.0
+            .with_session(async |session| {
+                // 在同一登录会话内重新查询授权目标，不复用前端或上一次查询的清单。
+                let cat = catalog(
+                    &module_id,
+                    &post(session, GET_TARGETS, json!({"git_pid":module_id})).await?,
+                )?;
+                let target = cat
+                    .targets
+                    .iter()
+                    .find(|t| t.id == target_id)
+                    .ok_or(INVALID_TARGET)?;
+                audit.select(std::iter::once(target));
+                let found = full_file::scan_one(
+                    session,
+                    &cat,
+                    target,
+                    &log_id,
+                    archive_hour.as_deref(),
+                    &keyword,
+                    max_lines,
+                    raw,
+                )
+                .await?;
+                audit.succeeded(0);
+                let scope = SearchScope {
+                    module_id,
+                    target_id,
+                    log_id,
+                    archive_hour: archive_hour.clone(),
+                    file_scope: "fullFile",
+                    returned_lines: found.lines.len(),
+                };
+                Ok(ProdlogSearch {
+                    total_matches: found.total_matches,
+                    lines: found.lines,
+                    truncated: found.truncated,
+                    scope,
+                })
             })
-        }
-        .await;
-        if let Err(ref error) = result {
-            self.0.expire(&mut state, error).await;
-        } else if session.remembered {
-            super::persist(session, self.0.credentials.clone()).await;
-        }
-        result
+            .await
     }
 }
 

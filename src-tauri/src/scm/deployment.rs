@@ -215,20 +215,14 @@ impl MavenResult {
     }
 }
 
-async fn session(runtime: &Runtime) -> Result<Session> {
-    let mut state = runtime.state.lock().await;
-    runtime.restore(&mut state).await?;
-    state.session.clone().ok_or_else(|| SESSION_EXPIRED.into())
-}
-async fn bound_session(runtime: &Runtime, module: &DeployModule) -> Result<Session> {
-    let s = session(runtime).await?;
+fn check_binding(s: &Session, module: &DeployModule) -> Result<()> {
     if s.base.as_str() != module.base
         || s.username != module.account
         || s.generation != module.generation
     {
         return Err("SCM 登录账号或站点已变更，请重新准备".into());
     }
-    Ok(s)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -284,20 +278,23 @@ pub async fn discover(runtime: &Runtime, project_id: &str) -> Result<Vec<DeployM
     if !numeric_id(project_id) {
         return Err("SCM 项目 ID 必须为数字".into());
     }
-    let s = session(runtime).await?;
-    check_local_policy(&s.base, project_id)?;
-    let html = s
-        .get(PROJECT_PATH, &[("show_type", "2"), ("id", project_id)])
-        .await?;
-    let repos = parse_repositories(&s.get("/kpi/gitmode/list", &[]).await?)?;
-    parse(
-        &html,
-        &repos,
-        project_id,
-        &s.base,
-        &s.username,
-        s.generation,
-    )
+    runtime
+        .with_session(async |s| {
+            check_local_policy(&s.base, project_id)?;
+            let html = s
+                .get(PROJECT_PATH, &[("show_type", "2"), ("id", project_id)])
+                .await?;
+            let repos = parse_repositories(&s.get("/kpi/gitmode/list", &[]).await?)?;
+            parse(
+                &html,
+                &repos,
+                project_id,
+                &s.base,
+                &s.username,
+                s.generation,
+            )
+        })
+        .await
 }
 
 fn parse(
@@ -508,6 +505,14 @@ async fn post_with_limit(
     decode_response(http.as_u16(), &bytes)
 }
 fn decode_response(http: u16, bytes: &[u8]) -> std::result::Result<Value, PostError> {
+    if (200..300).contains(&http)
+        && std::str::from_utf8(bytes).is_ok_and(|text| {
+            let html = text.trim_start();
+            html.starts_with('<') && is_login_page(html)
+        })
+    {
+        return Err(PostError::Other(SESSION_EXPIRED.into()));
+    }
     let data = serde_json::from_slice::<Value>(bytes).ok();
     let status = data.as_ref().and_then(|v| v.get("status"));
     let code = status
@@ -546,86 +551,93 @@ fn number(v: &Value) -> Option<u64> {
 }
 
 pub async fn start(runtime: &Runtime, m: &DeployModule, stage: Stage) -> Result<Run> {
-    let s = bound_session(runtime, m).await?;
-    // 预检后规则仍可能修改，启动每个远端阶段前重新检查。
-    check_local_policy(&s.base, &m.project_id)?;
-    let (path, param) = match stage {
-        Stage::Compile if m.can_compile => (
-            "/kpi/compile/start",
-            json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"env":"dev","zk_ip":m.downstream}),
-        ),
-        Stage::Release if m.can_release => (
-            "/kpi/publish/release",
-            json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"env":"test","ip":m.upstream,"env_upstream_machine_ip":m.upstream,"env_downstream_machine_ip":m.downstream}),
-        ),
-        Stage::Maven if m.can_maven => (
-            "/kpi/review/doDeploy",
-            json!({"id":m.project_id,"git_pid":m.git_id,"branch":m.branch}),
-        ),
-        _ => return Err("模块未提供该测试环境操作或仓库已锁定".into()),
-    };
-    // 先取得固定日志的末尾偏移，旧日志可能在启动请求返回前就报告成功。
-    let maven_offset = if stage == Stage::Maven {
-        read_maven_log(&s, m, 0)
-            .await
-            .ok()
-            .and_then(|data| number(&data["offset"]))
-    } else {
-        None
-    };
-    let data = post(&s, path, param).await?;
-    let log_id = if stage == Stage::Maven {
-        None
-    } else {
-        let id = data["logid"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| data["logid"].as_u64().map(|v| v.to_string()))
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 128
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            })
-            .ok_or("操作可能已受理，但 SCM 未返回有效运行标识，请勿重复提交")?;
-        Some(id)
-    };
-    Ok(Run {
-        module: m.clone(),
-        stage,
-        log_id,
-        maven_offset,
-        raw_log_id: data["logid"].clone(),
-        log_url: m.log_url(stage),
-    })
+    runtime.with_session(async |s| {
+        check_binding(s, m)?;
+        // 预检后规则仍可能修改，启动每个远端阶段前重新检查。
+        check_local_policy(&s.base, &m.project_id)?;
+        let (path, param) = match stage {
+            Stage::Compile if m.can_compile => (
+                "/kpi/compile/start",
+                json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"env":"dev","zk_ip":m.downstream}),
+            ),
+            Stage::Release if m.can_release => (
+                "/kpi/publish/release",
+                json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"env":"test","ip":m.upstream,"env_upstream_machine_ip":m.upstream,"env_downstream_machine_ip":m.downstream}),
+            ),
+            Stage::Maven if m.can_maven => (
+                "/kpi/review/doDeploy",
+                json!({"id":m.project_id,"git_pid":m.git_id,"branch":m.branch}),
+            ),
+            _ => return Err("模块未提供该测试环境操作或仓库已锁定".into()),
+        };
+        // 先取得固定日志的末尾偏移，旧日志可能在启动请求返回前就报告成功。
+        let maven_offset = if stage == Stage::Maven {
+            match read_maven_log(s, m, 0).await {
+                Ok(data) => number(&data["offset"]),
+                Err(error) if error == SESSION_EXPIRED => return Err(error),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let data = post(s, path, param).await?;
+        let log_id = if stage == Stage::Maven {
+            None
+        } else {
+            let id = data["logid"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| data["logid"].as_u64().map(|v| v.to_string()))
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                })
+                .ok_or("操作可能已受理，但 SCM 未返回有效运行标识，请勿重复提交")?;
+            Some(id)
+        };
+        Ok(Run {
+            module: m.clone(),
+            stage,
+            log_id,
+            maven_offset,
+            raw_log_id: data["logid"].clone(),
+            log_url: m.log_url(stage),
+        })
+    }).await
 }
 
 pub async fn finish_compile(runtime: &Runtime, run: &Run) -> Result<()> {
     if run.stage != Stage::Compile {
         return Err("非编译任务不能设置完成标志".into());
     }
-    let s = bound_session(runtime, &run.module).await?;
-    post(
-        &s,
-        "/kpi/compile/setCompileFlag",
-        json!({"pid":wire_id(&run.module.project_id)?,"git_pid":wire_id(&run.module.git_id)?,"env":"dev"}),
-    )
-    .await
-    .map(|_| ())
+    runtime.with_session(async |s| {
+        check_binding(s, &run.module)?;
+        post(
+            s,
+            "/kpi/compile/setCompileFlag",
+            json!({"pid":wire_id(&run.module.project_id)?,"git_pid":wire_id(&run.module.git_id)?,"env":"dev"}),
+        )
+        .await
+        .map(|_| ())
+    }).await
 }
 
 pub async fn poll(runtime: &Runtime, run: &Run, offset: u64) -> Result<LogChunk> {
     let m = &run.module;
-    let s = bound_session(runtime, m).await?;
-    if run.stage == Stage::Maven {
-        return decode_maven_chunk(read_maven_log(&s, m, offset).await?, offset);
-    }
-    let param = json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}});
-    let response = read_log_response(run.stage, |limit| {
-        post_with_limit(&s, "/kpi/compile/getLog", &param, limit)
-    })
-    .await;
-    decode_run_chunk(run.stage, response, offset)
+    runtime.with_session(async |s| {
+        check_binding(s, m)?;
+        if run.stage == Stage::Maven {
+            return decode_maven_chunk(read_maven_log(s, m, offset).await?, offset);
+        }
+        let param = json!({"pid":wire_id(&m.project_id)?,"git_pid":wire_id(&m.git_id)?,"offset":offset,"logid":run.raw_log_id,"action":if run.stage==Stage::Compile{"compile"}else{"release"}});
+        let response = read_log_response(run.stage, |limit| {
+            post_with_limit(s, "/kpi/compile/getLog", &param, limit)
+        })
+        .await;
+        decode_run_chunk(run.stage, response, offset)
+    }).await
 }
 
 fn decode_run_chunk(

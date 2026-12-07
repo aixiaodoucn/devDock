@@ -1,10 +1,10 @@
-//! SQLPad 使用独立的本机私有存储条目，含密码的会话仅写入系统保护的存储，不保存免审批授权。
+//! SQLPad 仅兼容读取旧版私有会话文件，不再写入 Cookie、连接授权或密码。
 use super::*;
 use cookie_store::{Cookie, CookieStore};
 use reqwest::cookie::CookieStore as HttpCookies;
 use std::sync::RwLock;
 
-pub(super) const WARNING: &str = "本机安全凭据存储不可用，SQLPad 登录仅在本次运行有效";
+pub(super) const WARNING: &str = "本机私有会话存储不可用，SQLPad 登录仅在本次运行有效";
 pub(super) const CLEAR_WARNING: &str = "无法删除本机已记住的 SQLPad 会话";
 
 #[derive(Default)]
@@ -30,63 +30,28 @@ impl HttpCookies for Jar {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Saved {
     root: String,
     cookies: Vec<Cookie<'static>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    password: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     connection: Option<Connection>, // 旧版本单库格式
-    #[serde(default)]
     allowed: Option<Vec<Connection>>,
-    #[serde(default)]
     default_id: Option<String>,
 }
 impl Jar {
-    pub(super) fn snapshot(
-        &self,
-        root: &Url,
-        username: Option<&str>,
-        allowed: Vec<Connection>,
-        default_id: Option<String>,
-        password: Option<&str>,
-    ) -> Result<String> {
-        let store = self.0.read().map_err(|_| WARNING)?;
-        let mut cookies: Vec<_> = store.iter_unexpired().cloned().collect();
-        let password = password.filter(|p| !p.is_empty());
-        if cookies.is_empty() && password.is_none() {
-            return Err(WARNING.into());
-        }
-        cookies.sort_by(|a, b| {
-            (&a.domain, a.path.as_ref(), a.name()).cmp(&(&b.domain, b.path.as_ref(), b.name()))
-        });
-        serde_json::to_string(&Saved {
-            root: root.to_string(),
-            username: username.map(str::to_owned),
-            password: password.map(str::to_owned),
-            connection: None,
-            allowed: Some(allowed),
-            default_id,
-            cookies,
-        })
-        .map_err(|_| WARNING.into())
-    }
     pub(super) fn restore(value: &str) -> Result<Session> {
         let saved: Saved = serde_json::from_str(value).map_err(|_| INVALID_RESPONSE)?;
         let root = root_url(&saved.root)?;
         // 保留 Cookie 原始域、路径和到期时间，过期项不会被重新赋予有效期。
         let store =
             CookieStore::from_cookies(saved.cookies.into_iter().map(Ok::<_, String>), false)?;
-        let password = saved.password.filter(|p| !p.is_empty());
-        if store.iter_unexpired().next().is_none() && password.is_none() {
+        if store.iter_unexpired().next().is_none() {
             return Err(AUTH_REQUIRED.into());
         }
         let mut session = Session::new(root, Self(RwLock::new(store)))?;
         session.status.username = saved.username;
-        session.password = password;
+        session.status.remembered = true;
         if let Some(allowed) = saved.allowed {
             session.pending_connections = allowed;
             session.pending_default = saved.default_id;
@@ -106,12 +71,6 @@ pub(super) async fn load() -> Result<Option<String>> {
         .map_err(|_| WARNING)?
         .map_err(|_| WARNING.into())
 }
-pub(super) async fn save(value: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || crate::local_credentials::save(KEY, &value))
-        .await
-        .map_err(|_| WARNING)?
-        .map_err(|_| WARNING.into())
-}
 pub(super) async fn clear() -> Result<()> {
     tokio::task::spawn_blocking(|| crate::local_credentials::clear(KEY))
         .await
@@ -125,24 +84,24 @@ mod tests {
     #[test]
     fn remembered_user_and_connection_require_a_fresh_catalog() {
         let site = root_url("https://fixture.invalid").unwrap();
-        let jar = Jar::default();
-        let cookie = header::HeaderValue::from_static("session=test; Path=/; Secure");
-        jar.set_cookies(&mut [&cookie].into_iter(), &site);
+        let cookie = Cookie::parse("session=test; Path=/; Secure", &site).unwrap();
         let conn = Connection {
             id: "one".into(),
             name: "Example".into(),
             driver: "mysql".into(),
         };
-        let saved = jar
-            .snapshot(
-                &site,
-                Some("user@example.invalid"),
-                vec![conn.clone()],
-                Some(conn.id.clone()),
-                None,
-            )
-            .unwrap();
+        let saved = serde_json::json!({
+            "root": site.as_str(),
+            "cookies": [cookie],
+            "username": "user@example.invalid",
+            "allowed": [conn.clone()],
+            "default_id": conn.id,
+            "password": "ignored legacy field",
+        });
+        let saved = saved.to_string();
         let mut session = Jar::restore(&saved).unwrap();
+        assert!(session.status.remembered && !session.status.password_remembered);
+        assert!(session.password.is_none());
         assert_eq!(
             session.status.username.as_deref(),
             Some("user@example.invalid")
@@ -167,9 +126,7 @@ mod tests {
     #[test]
     fn migrates_legacy_single_grant_and_revalidates_multi_db_snapshots() {
         let root = root_url("https://fixture.invalid").unwrap();
-        let jar = Jar::default();
-        let cookie = header::HeaderValue::from_static("session=test; Path=/; Secure");
-        jar.set_cookies(&mut [&cookie].into_iter(), &root);
+        let cookie = Cookie::parse("session=test; Path=/; Secure", &root).unwrap();
         let catalog: Vec<_> = ["a", "b"]
             .into_iter()
             .map(|id| Connection {
@@ -178,10 +135,13 @@ mod tests {
                 driver: "mysql".into(),
             })
             .collect();
-        let snapshot = jar
-            .snapshot(&root, None, catalog.clone(), Some("b".into()), None)
-            .unwrap();
-        let mut old: Value = serde_json::from_str(&snapshot).unwrap();
+        let snapshot = serde_json::json!({
+            "root": root.as_str(),
+            "cookies": [cookie],
+            "allowed": catalog,
+            "default_id": "b",
+        });
+        let mut old = snapshot.clone();
         let map = old.as_object_mut().unwrap();
         map.remove("allowed");
         map.remove("default_id");
@@ -194,7 +154,7 @@ mod tests {
         legacy.update_connections(catalog.clone()).unwrap();
         assert_eq!(legacy.status.allowed_ids, ["a"]);
         assert_eq!(legacy.status.selected_id.as_deref(), Some("a"));
-        let mut multi = Jar::restore(&snapshot).unwrap();
+        let mut multi = Jar::restore(&snapshot.to_string()).unwrap();
         assert!(multi.status.allowed_ids.is_empty());
         multi.update_connections(catalog.clone()).unwrap();
         assert_eq!(multi.status.allowed_ids, ["a", "b"]);
@@ -206,37 +166,27 @@ mod tests {
     }
 
     #[test]
-    fn restores_password_without_reviving_expired_cookies() {
+    fn password_cannot_restore_an_expired_sqlpad_session() {
         let root = root_url("https://fixture.invalid").unwrap();
-        let jar = Jar::default();
-        let expired = header::HeaderValue::from_static("session=stale; Max-Age=0");
-        jar.set_cookies(&mut [&expired].into_iter(), &root);
-        for password in [None, Some("")] {
-            assert!(jar
-                .snapshot(&root, Some("me"), vec![], None, password)
-                .is_err());
-        }
-        let snapshot = jar
-            .snapshot(&root, Some("me"), vec![], None, Some(" fixture "))
-            .unwrap();
-        let session = Jar::restore(&snapshot).unwrap();
-        assert_eq!(session.password.as_deref(), Some(" fixture "));
-        assert!(session.jar.cookies(&root).is_none());
-        let mut stale: Value = serde_json::from_str(&snapshot).unwrap();
-        stale.as_object_mut().unwrap().remove("password");
-        assert!(matches!(Jar::restore(&stale.to_string()), Err(e) if e == AUTH_REQUIRED));
+        let expired = Cookie::parse("session=stale; Max-Age=0", &root).unwrap();
+        let value = serde_json::json!({
+            "root": root.as_str(),
+            "cookies": [expired],
+            "password": "legacy fixture",
+        });
+        assert!(matches!(Jar::restore(&value.to_string()), Err(e) if e == AUTH_REQUIRED));
     }
 
     #[test]
-    fn round_trip_preserves_scope_and_excludes_expired_cookies() {
+    fn restores_original_cookie_scope_without_reviving_expired_cookies() {
         let root = root_url("https://fixture.invalid").unwrap();
-        let jar = Jar::default();
-        let cookie =
-            header::HeaderValue::from_static("session=fixture; Path=/api; Secure; HttpOnly");
-        let expired = header::HeaderValue::from_static("expired=no; Path=/; Max-Age=0");
-        jar.set_cookies(&mut [&cookie, &expired].into_iter(), &root);
-        let value = jar.snapshot(&root, None, vec![], None, None).unwrap();
-        assert!(!value.contains("expired=no"));
+        let cookie = Cookie::parse("session=fixture; Path=/api; Secure; HttpOnly", &root).unwrap();
+        let expired = Cookie::parse("expired=no; Path=/; Max-Age=0", &root).unwrap();
+        let value = serde_json::json!({
+            "root": root.as_str(),
+            "cookies": [cookie, expired],
+        })
+        .to_string();
         let session = Jar::restore(&value).unwrap();
         assert!(session.status.username.is_none() && session.pending_connections.is_empty());
         let (site, restored) = (session.root, session.jar);

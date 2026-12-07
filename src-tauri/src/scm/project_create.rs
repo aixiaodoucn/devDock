@@ -254,10 +254,11 @@ impl Session {
         if !id.is_empty() {
             return Ok(id);
         }
-        if let Ok(after) = self.matching_projects(input).await {
-            return Ok(newly_created_id(&before, &after).unwrap_or_default());
+        match self.matching_projects(input).await {
+            Ok(after) => Ok(newly_created_id(&before, &after).unwrap_or_default()),
+            Err(error) if error == SESSION_EXPIRED => Err(error),
+            Err(_) => Ok(String::new()),
         }
-        Ok(String::new())
     }
 }
 
@@ -311,19 +312,7 @@ impl Runtime {
         &self,
         f: impl AsyncFnOnce(&Session) -> Result<T>,
     ) -> Result<T> {
-        let mut state = self.state.lock().await;
-        self.restore(&mut state).await?;
-        let session = state
-            .session
-            .as_mut()
-            .ok_or_else(|| SESSION_EXPIRED.to_owned())?;
-        let result = f(session).await;
-        if let Err(ref error) = result {
-            self.expire(&mut state, error).await;
-        } else if session.remembered {
-            persist(session, self.credentials.clone()).await;
-        }
-        result
+        self.with_session(f).await
     }
     pub async fn create_options(&self) -> Result<CreateOptions> {
         self.project_form_session(async |session| Ok(session.create_form().await?.options))
@@ -336,12 +325,23 @@ impl Runtime {
         audit: &mut edit::ProjectAudit,
     ) -> Result<String> {
         *audit = Default::default();
-        self.project_form_session(async |session| {
-            session
-                .create_project(&input, authors.as_deref(), audit)
-                .await
-        })
-        .await
+        let result = self
+            .project_form_session(async |session| {
+                session
+                    .create_project(&input, authors.as_deref(), audit)
+                    .await
+            })
+            .await;
+        match result {
+            // 创建已确认；回查 ID 遇到过期时处理会话，但仍报告创建成功以免重复提交。
+            Err(error)
+                if audit.project_name.is_some()
+                    && matches!(error.as_str(), SESSION_EXPIRED | SESSION_RESTORED) =>
+            {
+                Ok(String::new())
+            }
+            other => other,
+        }
     }
 }
 

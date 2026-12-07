@@ -36,6 +36,8 @@ pub struct Input {
     #[serde(default)]
     tls_mode: TlsMode,
     pub(super) password: Option<String>,
+    // 旧调用未传此字段时保留原行为；桌面表单总是明确传入。
+    remember_password: Option<bool>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "StoredProfile")]
@@ -327,7 +329,9 @@ impl Sessions {
         let (p, i) = draft(profiles, &input, true)?;
         let password = match input.password {
             Some(password) => password,
-            None if Self::unchanged_endpoint(profiles, i, &p) => {
+            None if input.remember_password != Some(false)
+                && Self::unchanged_endpoint(profiles, i, &p) =>
+            {
                 self.password(&p).ok_or(SESSION_REQUIRED)?.to_owned()
             }
             None => return Err(SESSION_REQUIRED.into()),
@@ -354,7 +358,9 @@ impl Sessions {
 
         // 文件成功写入后才提交会话更新，失败的保存不影响原配置和密码。
         let p = &profiles[row];
-        if let Some(password) = input.password {
+        if input.remember_password == Some(false) {
+            self.0.remove(&p.id);
+        } else if let Some(password) = input.password {
             self.0.insert(
                 p.id.clone(),
                 SessionPassword {
@@ -714,6 +720,86 @@ mod tests {
             json!({"connections": []})
         );
         assert_eq!(sessions.password(&profiles[0]), None);
+    }
+
+    #[test]
+    fn explicit_opt_out_tests_a_draft_but_saves_only_config_and_clears_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mysql-direct-v1.json");
+        let mut sessions = Sessions::default();
+        let saved = sessions
+            .save_at(
+                &path,
+                input(json!({"password":"draft-secret","rememberPassword":false})),
+            )
+            .unwrap();
+        let id = saved["connections"][0]["id"].as_str().unwrap();
+        assert_eq!(saved["connections"][0]["sessionReady"], false);
+        let profiles = load_from(&path).unwrap();
+        assert_eq!(
+            sessions
+                .testing(
+                    &profiles,
+                    input(json!({"id":id,"password":"draft-secret","rememberPassword":false}))
+                )
+                .unwrap()
+                .1,
+            "draft-secret"
+        );
+        assert_eq!(sessions.has_enabled_at(&path), Ok(false));
+
+        let ready = sessions
+            .save_at(
+                &path,
+                input(json!({"id":id,"password":"","rememberPassword":true})),
+            )
+            .unwrap();
+        assert_eq!(ready["connections"][0]["sessionReady"], true);
+        assert_eq!(ready["connections"][0]["hasPassword"], false);
+        let ready = sessions
+            .save_at(&path, input(json!({"id":id,"rememberPassword":true})))
+            .unwrap();
+        assert_eq!(ready["connections"][0]["sessionReady"], true);
+        let ready = sessions
+            .save_at(
+                &path,
+                input(json!({"password":"other-secret","rememberPassword":true})),
+            )
+            .unwrap();
+        let other = ready["connections"][1]["id"].as_str().unwrap();
+        let profiles = load_from(&path).unwrap();
+        assert_eq!(
+            sessions
+                .testing(&profiles, input(json!({"id":id,"rememberPassword":false})))
+                .err()
+                .as_deref(),
+            Some(SESSION_REQUIRED)
+        );
+        assert_eq!(sessions.selected(&profiles, id, None).unwrap().1, "");
+
+        let cleared = sessions
+            .save_at(&path, input(json!({"id":id,"rememberPassword":false})))
+            .unwrap();
+        assert_eq!(cleared["connections"][0]["sessionReady"], false);
+        assert_eq!(
+            sessions.selected(&profiles, id, None).err().as_deref(),
+            Some(SESSION_REQUIRED)
+        );
+        assert_eq!(
+            sessions.selected(&profiles, other, None).unwrap().1,
+            "other-secret"
+        );
+        let restarted = Sessions::default();
+        assert_eq!(restarted.has_enabled_at(&path), Ok(false));
+        let on_disk = fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "draft-secret",
+            "other-secret",
+            "password",
+            "rememberPassword",
+        ] {
+            assert!(!on_disk.contains(forbidden));
+        }
     }
 
     #[test]

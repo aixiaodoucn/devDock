@@ -165,174 +165,54 @@ fn clear_at(root: &Path, key: &str) -> Result<()> {
 }
 
 const SQLPAD: &str = "sqlpad";
-const PROTECTED: &str = "sqlpad-protected-v1:";
+const LEGACY_PROTECTED_PREFIX: &str = "sqlpad-protected-v1:";
 
-// 旧快照没有密码，继续使用原来的私有文件。拒绝从普通文件接受任何密码字段。
-fn has_password(value: &str) -> Result<bool> {
+// 普通会话文件只支持 Cookie 快照，拒绝任何含密码字段的旧文件或新写入。
+fn validate_sqlpad_snapshot(value: &str) -> Result<()> {
     let fields = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value)
         .map_err(|_| UNAVAILABLE)?;
-    Ok(fields.contains_key("password"))
-}
-
-fn load_sqlpad(value: String, open: impl FnOnce(&str) -> Result<String>) -> Result<String> {
-    if let Some(blob) = value.strip_prefix(PROTECTED) {
-        open(blob)
-    } else if has_password(&value)? {
-        Err(UNAVAILABLE.into())
-    } else {
-        Ok(value)
+    if fields.contains_key("password") {
+        return Err(UNAVAILABLE.into());
     }
-}
-
-fn save_sqlpad(
-    root: &Path,
-    value: &str,
-    protect: impl FnOnce(&Path, &str) -> Result<()>,
-) -> Result<()> {
-    if has_password(value)? {
-        return protect(root, value); // 后端失败不得回退到明文文件。
-    }
-    remove_sqlpad_secret(root)?;
-    write_at(root, SQLPAD, value)
-}
-
-fn remove_sqlpad_secret(root: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    if read_at(root, SQLPAD)?.as_deref() == Some(PROTECTED) {
-        use security_framework::passwords::delete_generic_password;
-        match delete_generic_password(keychain_service(), SQLPAD) {
-            Ok(()) => (),
-            Err(e) if e.code() == -25300 => (), // errSecItemNotFound
-            Err(_) => return Err(UNAVAILABLE.into()),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = root;
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn keychain_service() -> &'static str {
-    if cfg!(debug_assertions) {
-        crate::app_identity::DEVELOPMENT_ID
-    } else {
-        crate::app_identity::PRODUCTION_ID
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn protect_sqlpad(root: &Path, value: &str) -> Result<()> {
-    use security_framework::passwords::set_generic_password;
-    // 先写引用，保证后续即便被中断，注销也能找到并删除钥匙串条目。
-    write_at(root, SQLPAD, PROTECTED)?;
-    set_generic_password(keychain_service(), SQLPAD, value.as_bytes())
-        .map_err(|_| UNAVAILABLE.into())
-}
-
-#[cfg(target_os = "macos")]
-fn open_sqlpad(blob: &str) -> Result<String> {
-    use security_framework::passwords::get_generic_password;
-    if !blob.is_empty() {
-        return Err(UNAVAILABLE.into());
-    }
-    let bytes = get_generic_password(keychain_service(), SQLPAD).map_err(|_| UNAVAILABLE)?;
-    String::from_utf8(bytes).map_err(|_| UNAVAILABLE.into())
-}
-
-#[cfg(windows)]
-fn dpapi(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-        },
+fn load_sqlpad_at(root: &Path) -> Result<Option<String>> {
+    let Some(value) = read_at(root, SQLPAD)? else {
+        return Ok(None);
     };
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(UNAVAILABLE.into());
+    // 旧钥匙串标记及 DPAPI 密文都不可恢复，不调用任何系统凭据接口。
+    if value.starts_with(LEGACY_PROTECTED_PREFIX) {
+        return Ok(None);
     }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // DPAPI 使用当前 Windows 用户密钥；两个 API 均只读 input，输出由 LocalFree 释放。
-    let data = unsafe {
-        let ok = if encrypt {
-            CryptProtectData(
-                &input,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if ok == 0 || output.pbData.is_null() {
-            return Err(UNAVAILABLE.into());
-        }
-        let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData.cast());
-        data
-    };
-    Ok(data)
+    validate_sqlpad_snapshot(&value)?;
+    Ok(Some(value))
 }
 
-#[cfg(windows)]
-fn protect_sqlpad(root: &Path, value: &str) -> Result<()> {
-    let bytes = dpapi(value.as_bytes(), true)?;
-    let sealed = serde_json::to_string(&bytes).map_err(|_| UNAVAILABLE)?;
-    write_at(root, SQLPAD, &format!("{PROTECTED}{sealed}"))
-}
-
-#[cfg(windows)]
-fn open_sqlpad(blob: &str) -> Result<String> {
-    let bytes: Vec<u8> = serde_json::from_str(blob).map_err(|_| UNAVAILABLE)?;
-    String::from_utf8(dpapi(&bytes, false)?).map_err(|_| UNAVAILABLE.into())
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn protect_sqlpad(_: &Path, _: &str) -> Result<()> {
-    Err(UNAVAILABLE.into())
-}
-#[cfg(not(any(target_os = "macos", windows)))]
-fn open_sqlpad(_: &str) -> Result<String> {
-    Err(UNAVAILABLE.into())
+fn save_sqlpad_at(root: &Path, value: &str) -> Result<()> {
+    validate_sqlpad_snapshot(value)?;
+    // 如有旧标记，只原子替换本机文件，不接触系统凭据。
+    write_at(root, SQLPAD, value)
 }
 
 pub(crate) fn load(key: &str) -> Result<Option<String>> {
-    let value = read_at(&root()?, key)?;
+    let root = root()?;
     if key == SQLPAD {
-        value.map(|v| load_sqlpad(v, open_sqlpad)).transpose()
+        load_sqlpad_at(&root)
     } else {
-        Ok(value)
+        read_at(&root, key)
     }
 }
 pub(crate) fn save(key: &str, value: &str) -> Result<()> {
     let root = root()?;
     if key == SQLPAD {
-        save_sqlpad(&root, value, protect_sqlpad)
+        save_sqlpad_at(&root, value)
     } else {
         write_at(&root, key, value)
     }
 }
 pub(crate) fn clear(key: &str) -> Result<()> {
-    let root = root()?;
-    if key == SQLPAD {
-        remove_sqlpad_secret(&root)?;
-    }
-    clear_at(&root, key)
+    clear_at(&root()?, key)
 }
 
 #[cfg(test)]
@@ -361,40 +241,40 @@ mod tests {
         assert_eq!(read_at(&dev, "scm").unwrap().as_deref(), Some("scm"));
     }
     #[test]
-    fn sqlpad_password_never_reaches_the_private_file() {
+    fn sqlpad_skips_legacy_protected_files_and_only_replaces_or_removes_the_marker() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("app");
-        let legacy = r#"{"cookies":[]}"#;
-        let secret = r#"{"password":"private fixture"}"#;
-        save_sqlpad(&root, legacy, |_, _| panic!("legacy snapshot")).unwrap();
-        let stored = read_at(&root, SQLPAD).unwrap().unwrap();
-        assert_eq!(load_sqlpad(stored, |_| unreachable!()).unwrap(), legacy);
-        assert!(save_sqlpad(&root, secret, |_, _| Err(UNAVAILABLE.into())).is_err());
-        assert_eq!(read_at(&root, SQLPAD).unwrap().as_deref(), Some(legacy));
-        assert!(load_sqlpad(secret.into(), |_| unreachable!()).is_err());
+        let ordinary = r#"{"cookies":[]}"#;
+        assert_eq!(load_sqlpad_at(&root).unwrap(), None);
+        for marker in [LEGACY_PROTECTED_PREFIX, "sqlpad-protected-v1:[1,2,3]"] {
+            write_at(&root, SQLPAD, marker).unwrap();
+            assert_eq!(load_sqlpad_at(&root).unwrap(), None);
+            assert_eq!(read_at(&root, SQLPAD).unwrap().as_deref(), Some(marker));
+            save_sqlpad_at(&root, ordinary).unwrap();
+            assert_eq!(load_sqlpad_at(&root).unwrap().as_deref(), Some(ordinary));
 
-        // 模拟系统保护后端，不触碰开发者真实钥匙串。
-        let mut vault = String::new();
-        save_sqlpad(&root, secret, |root, value| {
-            vault = value.into();
-            write_at(root, SQLPAD, PROTECTED)
-        })
-        .unwrap();
-        let stored = read_at(&root, SQLPAD).unwrap().unwrap();
-        assert_eq!(stored, PROTECTED);
-        assert_eq!(load_sqlpad(stored, |_| Ok(vault)).unwrap(), secret);
+            write_at(&root, SQLPAD, marker).unwrap();
+            clear_at(&root, SQLPAD).unwrap();
+            assert_eq!(read_at(&root, SQLPAD).unwrap(), None);
+        }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn dpapi_protects_snapshot_and_rejects_tampering() {
-        let tmp = tempfile::tempdir().unwrap();
-        let secret = r#"{"password":"private fixture"}"#;
-        protect_sqlpad(tmp.path(), secret).unwrap();
-        let stored = read_at(tmp.path(), SQLPAD).unwrap().unwrap();
-        assert!(!stored.contains("private fixture"));
-        assert_eq!(load_sqlpad(stored, open_sqlpad).unwrap(), secret);
-        assert!(open_sqlpad("[1,2,3]").is_err());
+    fn sqlpad_rejects_any_password_field_on_read_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        let ordinary = r#"{"cookies":[]}"#;
+        for untrusted in [
+            r#"{"password":"private fixture","cookies":[]}"#,
+            r#"{"password":null,"cookies":[]}"#,
+        ] {
+            save_sqlpad_at(&root, ordinary).unwrap();
+            assert!(save_sqlpad_at(&root, untrusted).is_err());
+            assert_eq!(read_at(&root, SQLPAD).unwrap().as_deref(), Some(ordinary));
+
+            write_at(&root, SQLPAD, untrusted).unwrap();
+            assert!(load_sqlpad_at(&root).is_err());
+        }
     }
 
     #[cfg(unix)]
