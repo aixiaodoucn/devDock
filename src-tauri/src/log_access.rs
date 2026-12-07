@@ -328,6 +328,9 @@ async fn dispatch(
     ) {
         return while_service_active(lease, crate::project_git::dispatch(&app, tool, &args)).await;
     }
+    if log_mcp::is_mysql(tool) {
+        return while_service_active(lease, crate::mysql_direct::call(&app, tool, &args)).await;
+    }
     if tool == "prod_db_list_connections" {
         return while_service_active(lease, async {
             let db = app.state::<crate::sqlpad::Runtime>();
@@ -338,6 +341,8 @@ async fn dispatch(
     }
     if matches!(tool, "prod_db_describe_table" | "prod_db_query_readonly") {
         let db = app.state::<crate::sqlpad::Runtime>();
+        // MCP 可仅凭 MySQL 配置启动，SQLPad 会话在首次查询时恢复。
+        db.restore_ready().await?;
         let prepared = db.prepare(tool, &args).await?;
         if !prepared.auto_approve {
             crate::db_approval::approve(&app, &prepared.connection, &prepared.preview).await?;
@@ -623,41 +628,52 @@ async fn set_mcp_enabled(app: &AppHandle, enabled: bool) -> Result<Status> {
     Ok(status(None))
 }
 
+// 已启用直连时跳过其他来源，避免其会话或网络状态阻塞启动。
+async fn require_mcp_source(
+    mysql_enabled: bool,
+    other_ready: impl std::future::Future<Output = bool>,
+) -> Result<()> {
+    if mysql_enabled || other_ready.await {
+        Ok(())
+    } else {
+        Err("请先启用 MySQL 直连并设置本次会话密码、登录项目或日志 SCM，或登录 SQLPad 并选定只读连接".into())
+    }
+}
+
 async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> Result<Status> {
     if guard.exiting {
         return Err("工作台正在退出".into());
     }
     if guard.server.is_none() {
-        // 三种数据源共享传输但不共享会话。仅在其他来源均不可用时检查项目 SCM。
         let runtime = app.state::<Runtime>();
         install_exit_hook(app, &runtime)?;
-        let db = app.state::<crate::sqlpad::Runtime>();
-        let sql_ready = if restoring {
-            db.restore_ready().await.unwrap_or(false)
-        } else {
-            db.ready().await
-        };
-        let log_ready = if !restoring
-            && sql_ready
-            && !app.state::<scm::LogRuntime>().has_live_session().await
-        {
-            false
-        } else {
-            app.state::<scm::LogRuntime>()
-                .status()
-                .await
-                .is_ok_and(|s| s.connected)
-        };
-        if !log_ready
-            && !sql_ready
-            && !app
-                .state::<scm::Runtime>()
-                .status()
-                .await
-                .is_ok_and(|s| s.connected)
-        {
-            return Err("请先登录项目 SCM、日志 SCM，或登录 SQLPad 并选定只读连接".into());
-        }
+        require_mcp_source(crate::mysql_direct::has_enabled(app), async {
+            let db = app.state::<crate::sqlpad::Runtime>();
+            let sql_ready = if restoring {
+                db.restore_ready().await.unwrap_or(false)
+            } else {
+                db.ready().await
+            };
+            let log_ready = if !restoring
+                && sql_ready
+                && !app.state::<scm::LogRuntime>().has_live_session().await
+            {
+                false
+            } else {
+                app.state::<scm::LogRuntime>()
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.connected)
+            };
+            log_ready
+                || sql_ready
+                || app
+                    .state::<scm::Runtime>()
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.connected)
+        })
+        .await?;
         let prefs = Preferences::load(&tasks::data_dir(&app)?)?;
         let handle = app.clone();
         let (service, lease) = tokio::sync::watch::channel(());
@@ -703,6 +719,19 @@ pub async fn log_mcp_disable(app: AppHandle, window: WebviewWindow) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_alone_can_start_mcp_without_probing_other_sources() {
+        tauri::async_runtime::block_on(async {
+            assert!(
+                require_mcp_source(true, async { panic!("不应探测其他来源") })
+                    .await
+                    .is_ok()
+            );
+            assert!(require_mcp_source(false, async { true }).await.is_ok());
+            assert!(require_mcp_source(false, async { false }).await.is_err());
+        });
+    }
 
     #[test]
     fn log_history_uses_the_authorized_catalog_name() {

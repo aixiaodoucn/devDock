@@ -96,7 +96,7 @@ describe('菜单栏快捷弹框', () => {
     handlers.clear();
     vi.mocked(api.load).mockResolvedValue(config);
     vi.mocked(api.gitBranch).mockResolvedValue('main');
-    vi.mocked(api.quickPanelStatuses).mockResolvedValue({
+    vi.mocked(api.quickPanelStatuses).mockReset().mockResolvedValue({
       mcp: false,
       projectScm: false,
       logScm: false,
@@ -108,9 +108,13 @@ describe('菜单栏快捷弹框', () => {
     vi.mocked(api.showMain).mockResolvedValue();
     vi.mocked(api.hideQuickPanel).mockResolvedValue();
   });
-  it('每次展开刷新底部四个具名状态点，读取失败不影响项目', async () => {
+  it('每次展开刷新五个状态灯，MySQL 直连独立显示三态，读取失败不影响项目', async () => {
+    const statuses = { mcp: false, projectScm: false, logScm: null, sqlpad: true };
     vi.mocked(api.quickPanelStatuses)
-      .mockResolvedValueOnce({ mcp: true, projectScm: false, logScm: null, sqlpad: true })
+      .mockResolvedValueOnce({ ...statuses, mysqlDirect: true })
+      .mockResolvedValueOnce({ ...statuses, mcp: true, mysqlDirect: false })
+      .mockResolvedValueOnce({ ...statuses, mysqlDirect: null })
+      .mockResolvedValueOnce(statuses)
       .mockRejectedValueOnce(new Error('读取失败'));
     const panel = await mount();
     try {
@@ -121,17 +125,19 @@ describe('菜单栏快捷弹框', () => {
       open();
       await flush();
       expect(dots().map((dot) => dot.title)).toEqual([
-        '本机 MCP：已启用',
+        '本机 MCP：未启用',
         '项目 SCM：未登录',
         '日志 SCM：状态未知',
         'SQLPad：已登录',
+        'MySQL 直连：已启用',
       ]);
       expect(
         dots().map((dot) => [dot.classList.contains('online'), dot.classList.contains('offline')]),
       ).toEqual([
-        [true, false],
+        [false, true],
         [false, true],
         [false, false],
+        [true, false],
         [true, false],
       ]);
       expect(dots().map((dot) => dot.textContent?.trim())).toEqual([
@@ -139,11 +145,26 @@ describe('菜单栏快捷弹框', () => {
         '项目 SCM',
         '日志 SCM',
         'SQLPad',
+        'MySQL 直连',
       ]);
       expect(panel.root.querySelector('.quick-header .quick-services')).toBeNull();
       expect(panel.root.textContent).not.toContain('本地运行 · 日志在对应工具查看');
+      for (const [state, offline] of [
+        ['未启用', true],
+        ['状态未知', false],
+        ['状态未知', false],
+      ] as const) {
+        open();
+        await flush();
+        const mysql = dots().find((dot) => dot.textContent?.trim() === 'MySQL 直连');
+        expect(mysql?.title).toBe(`MySQL 直连：${state}`);
+        expect(mysql?.getAttribute('aria-label')).toBe(mysql?.title);
+        expect(mysql?.classList.contains('online')).toBe(false);
+        expect(mysql?.classList.contains('offline')).toBe(offline);
+      }
       open();
       await flush();
+      expect(api.quickPanelStatuses).toHaveBeenCalledTimes(5);
       expect(dots().every((dot) => dot.title.endsWith('状态未知'))).toBe(true);
       expect(panel.root.querySelectorAll('.quick-project')).toHaveLength(2);
     } finally {
@@ -156,6 +177,7 @@ describe('菜单栏快捷弹框', () => {
       projectScm: true,
       logScm: false,
       sqlpad: true,
+      mysqlDirect: true,
     });
     let finish!: (enabled: boolean) => void;
     vi.mocked(api.quickPanelSetMcpEnabled)
@@ -179,7 +201,8 @@ describe('菜单栏快捷弹框', () => {
       await flush();
       expect(api.quickPanelSetMcpEnabled).toHaveBeenLastCalledWith(false);
       expect(toggle.textContent?.trim()).toBe('启用 MCP');
-      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(2);
+      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(3);
+      expect(panel.root.querySelector('[aria-label="MySQL 直连：已启用"]')).not.toBeNull();
     } finally {
       panel.dispose();
     }
@@ -187,8 +210,8 @@ describe('菜单栏快捷弹框', () => {
   it('启停失败不误报服务状态，刷新后可以重试', async () => {
     const offline = { mcp: false, projectScm: true, logScm: true, sqlpad: true };
     vi.mocked(api.quickPanelStatuses)
-      .mockResolvedValueOnce({ ...offline })
-      .mockResolvedValueOnce({ ...offline });
+      .mockResolvedValueOnce({ ...offline, mysqlDirect: false })
+      .mockResolvedValueOnce({ ...offline, mysqlDirect: true });
     vi.mocked(api.quickPanelSetMcpEnabled).mockRejectedValueOnce(new Error('内部信息'));
     const panel = await mount();
     try {
@@ -200,9 +223,11 @@ describe('菜单栏快捷弹框', () => {
       expect(panel.root.querySelector('[role="alert"]')?.textContent).toContain('启用 MCP 失败');
       expect(panel.root.textContent).not.toContain('内部信息');
       expect(button.textContent?.trim()).toBe('刷新状态');
+      expect(panel.root.querySelector('[aria-label="MySQL 直连：未启用"]')).not.toBeNull();
       button.click();
       await flush();
       expect(button.textContent?.trim()).toBe('启用 MCP');
+      expect(panel.root.querySelector('[aria-label="MySQL 直连：已启用"]')).not.toBeNull();
       expect(api.quickPanelSetMcpEnabled).toHaveBeenCalledTimes(1);
     } finally {
       panel.dispose();
@@ -212,7 +237,13 @@ describe('菜单栏快捷弹框', () => {
     let finish!: (statuses: Awaited<ReturnType<typeof api.quickPanelStatuses>>) => void;
     vi.mocked(api.quickPanelStatuses)
       .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
-      .mockResolvedValueOnce({ mcp: true, projectScm: true, logScm: true, sqlpad: true });
+      .mockResolvedValueOnce({
+        mcp: true,
+        projectScm: true,
+        logScm: true,
+        sqlpad: true,
+        mysqlDirect: true,
+      });
     const panel = await mount();
     try {
       const open = () => handlers.get('quick-panel-opened')?.({ payload: null });
@@ -222,9 +253,9 @@ describe('菜单栏快捷弹框', () => {
       expect(panel.root.querySelector<HTMLButtonElement>('.quick-action')?.disabled).toBe(false);
       open();
       await flush();
-      finish({ mcp: false, projectScm: false, logScm: false, sqlpad: false });
+      finish({ mcp: false, projectScm: false, logScm: false, sqlpad: false, mysqlDirect: false });
       await flush();
-      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(4);
+      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(5);
     } finally {
       panel.dispose();
     }

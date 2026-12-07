@@ -7,6 +7,7 @@ defineProps<{
   connected: boolean;
   disabled: boolean;
   refreshLabel?: string;
+  hideLogout?: boolean;
 }>();
 defineEmits<{ refresh: []; logout: [] }>();
 </script>
@@ -28,7 +29,7 @@ defineEmits<{ refresh: []; logout: [] }>();
         刷新状态
       </button>
       <button
-        v-if="connected"
+        v-if="connected && !hideLogout"
         type="button"
         class="button small negative"
         :disabled="disabled"

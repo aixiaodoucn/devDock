@@ -22,6 +22,9 @@ import type {
   BackendGitOperation,
   PomBlockChoice,
   LogMcpStatus,
+  MysqlDirectInput,
+  MysqlDirectStatus,
+  MysqlDirectTestResult,
   ScmHistoryDetail,
   ScmHistoryKind,
   ScmHistoryRecord,
@@ -41,7 +44,12 @@ import type {
 } from './types';
 import { defaultConfig, normalizeProjectPlatforms } from './types';
 
-export type QuickPanelStatuses = Record<'mcp' | 'projectScm' | 'logScm' | 'sqlpad', boolean | null>;
+export type QuickPanelStatuses = Record<
+  'mcp' | 'projectScm' | 'logScm' | 'sqlpad',
+  boolean | null
+> & {
+  mysqlDirect?: boolean | null;
+};
 export type LogMcpScanScope = 'first' | 'all';
 export const desktop = isTauri();
 // 浏览器预览使用独立本地存储；构建和外部程序调用始终只在桌面应用中执行。
@@ -183,6 +191,36 @@ export const api = {
   },
   sqlpadDecideApproval(requestId: string, approved: boolean) {
     return native<void>('sqlpad_decide_approval', { requestId, approved });
+  },
+  mysqlExecutionHistory() {
+    return native<SqlpadExecutionSummary[]>('mysql_execution_history');
+  },
+  mysqlExecutionDetail(id: string) {
+    return native<SqlpadExecutionDetail>('mysql_execution_detail', { id });
+  },
+  mysqlHistoryLimit() {
+    return native<number>('mysql_history_limit');
+  },
+  mysqlSetHistoryLimit(limit: number) {
+    return native<number>('mysql_set_history_limit', { limit });
+  },
+  mysqlDeleteExecution(id: string) {
+    return native<void>('mysql_delete_execution', { id });
+  },
+  mysqlClearHistory() {
+    return native<void>('mysql_clear_history');
+  },
+  mysqlDirectStatus() {
+    return native<MysqlDirectStatus>('mysql_direct_status');
+  },
+  mysqlDirectSave(connection: MysqlDirectInput) {
+    return native<MysqlDirectStatus>('mysql_direct_save', { connection });
+  },
+  mysqlDirectTest(connection: MysqlDirectInput) {
+    return native<MysqlDirectTestResult>('mysql_direct_test', { connection });
+  },
+  mysqlDirectRemove(connectionId: string) {
+    return native<MysqlDirectStatus>('mysql_direct_remove', { connectionId });
   },
   sqlpadStatus() {
     return native<SqlpadStatus>('sqlpad_status');

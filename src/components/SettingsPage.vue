@@ -18,6 +18,7 @@ import ScmLogOptions from './ScmLogOptions.vue';
 import ScmConnection from './ScmConnection.vue';
 import LogMcpConnection from './LogMcpConnection.vue';
 import SqlpadConnection from './SqlpadConnection.vue';
+import MysqlDirectConnection from './MysqlDirectConnection.vue';
 import SqlpadExecutionHistory from './SqlpadExecutionHistory.vue';
 import ScmExecutionHistory from './ScmExecutionHistory.vue';
 import McpToolCatalog from './McpToolCatalog.vue';
@@ -62,6 +63,7 @@ const MCP_TABS = [
   { id: 'connections', label: '连接与权限' },
   { id: 'catalog', label: '工具目录' },
   { id: 'history', label: 'SQLPad 执行记录' },
+  { id: 'mysql-history', label: 'MySQL 直连执行记录' },
   ...SCM_HISTORY_TABS,
 ] as const;
 const mcpTab = ref<(typeof MCP_TABS)[number]['id']>(MCP_TABS[0].id);
@@ -557,6 +559,14 @@ watch(
               <SqlpadExecutionHistory v-if="mcpTab === 'history'" />
             </section>
             <section
+              role="tabpanel"
+              id="mcp-mysql-history-panel"
+              aria-labelledby="mcp-mysql-history-tab"
+              :hidden="mcpTab !== 'mysql-history'"
+            >
+              <SqlpadExecutionHistory v-if="mcpTab === 'mysql-history'" source="mysql" />
+            </section>
+            <section
               v-for="tab in SCM_HISTORY_TABS"
               :key="tab.id"
               role="tabpanel"
@@ -590,13 +600,16 @@ watch(
                   </ScmConnection>
                   <SqlpadConnection />
                 </div>
+                <MysqlDirectConnection />
                 <LogMcpConnection :key="logSessionRevision" />
               </div>
             </section>
           </template>
           <section v-else class="panel">
             <h2>MCP 服务</h2>
-            <p>请在 Dev Dock 桌面主窗口配置项目 SCM、生产日志 SCM、SQLPad 连接和 MCP 客户端。</p>
+            <p>
+              请在 Dev Dock 桌面主窗口配置项目 SCM、生产日志 SCM、SQLPad、MySQL 直连和 MCP 客户端。
+            </p>
           </section>
         </div>
         <section

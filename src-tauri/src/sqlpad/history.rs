@@ -2,7 +2,7 @@
 mod store;
 use super::*;
 use std::{fs, path::Path, sync::Mutex as SyncMutex};
-pub(crate) use store::History;
+pub(crate) use store::{History, Summary};
 use tauri::{AppHandle, Manager};
 
 const LIMIT: usize = 100;
@@ -89,7 +89,7 @@ pub(crate) async fn sqlpad_rerun_execution(
 pub(crate) async fn sqlpad_execution_history(
     window: WebviewWindow,
     app: AppHandle,
-) -> Result<Vec<store::Summary>> {
+) -> Result<Vec<Summary>> {
     ensure_backend_window(&window)?;
     app.state::<History>().list(&directory(&app)?)
 }
@@ -100,6 +100,15 @@ pub(crate) struct Detail {
     result: Option<Value>,
     error: Option<String>,
 }
+impl Execution {
+    pub(crate) fn into_detail(self) -> Detail {
+        Detail {
+            sql: self.sql,
+            result: self.result,
+            error: self.error,
+        }
+    }
+}
 #[tauri::command]
 pub(crate) async fn sqlpad_execution_detail(
     window: WebviewWindow,
@@ -108,11 +117,7 @@ pub(crate) async fn sqlpad_execution_detail(
 ) -> Result<Detail> {
     ensure_backend_window(&window)?;
     let record = app.state::<History>().detail(&directory(&app)?, &id)?;
-    Ok(Detail {
-        sql: record.sql,
-        result: record.result,
-        error: record.error,
-    })
+    Ok(record.into_detail())
 }
 #[tauri::command]
 pub(crate) async fn sqlpad_history_limit(window: WebviewWindow, app: AppHandle) -> Result<usize> {

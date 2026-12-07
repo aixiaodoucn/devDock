@@ -154,6 +154,22 @@ describe('后端 Git 与 SCM 桌面接口', () => {
       ['sqlpad_clear_history', undefined],
     ]);
   });
+  it('MySQL 直连执行记录使用独立桌面命令', async () => {
+    await api.mysqlExecutionHistory();
+    await api.mysqlExecutionDetail('mysql-id');
+    await api.mysqlHistoryLimit();
+    await api.mysqlSetHistoryLimit(10);
+    await api.mysqlDeleteExecution('mysql-id');
+    await api.mysqlClearHistory();
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ['mysql_execution_history', undefined],
+      ['mysql_execution_detail', { id: 'mysql-id' }],
+      ['mysql_history_limit', undefined],
+      ['mysql_set_history_limit', { limit: 10 }],
+      ['mysql_delete_execution', { id: 'mysql-id' }],
+      ['mysql_clear_history', undefined],
+    ]);
+  });
   it('SQLPad 重新执行只向桌面端传递原记录 ID', async () => {
     await api.sqlpadRerunExecution('record-id');
     expect(invoke).toHaveBeenCalledWith('sqlpad_rerun_execution', { id: 'record-id' });

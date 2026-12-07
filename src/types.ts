@@ -198,6 +198,40 @@ export interface SqlpadPendingApproval {
   expiresAt: number;
 }
 
+export type MysqlDirectTlsMode = 'verifyIdentity' | 'required' | 'disabled';
+
+export interface MysqlDirectInput {
+  id?: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  databases: string[];
+  enabled: boolean;
+  tlsMode: MysqlDirectTlsMode;
+  /** 省略时复用匹配的运行会话；空字符串明确表示使用空密码。 */
+  password?: string;
+}
+export interface MysqlDirectConnection extends Omit<
+  MysqlDirectInput,
+  'password' | 'tlsMode' | 'databases'
+> {
+  id: string;
+  databases?: string[];
+  database?: string;
+  tlsMode?: MysqlDirectTlsMode;
+  /** 运行会话已提供凭据，包含明确使用空密码。 */
+  sessionReady: boolean;
+  /** 当前会话持有非空密码。 */
+  hasPassword: boolean;
+}
+export interface MysqlDirectTestResult {
+  databases: string[];
+}
+export interface MysqlDirectStatus {
+  connections: MysqlDirectConnection[];
+}
+
 export interface SqlpadStatus {
   connected: boolean;
   username: string | null;

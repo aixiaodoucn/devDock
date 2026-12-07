@@ -6,12 +6,14 @@ import type { McpCatalogTool } from '../types';
 const SOURCE_LABELS: Record<string, string> = {
   scm: 'SCM 日志',
   sqlpad: 'SQLPad 数据库',
+  'mysql-direct': 'MySQL 直连',
   'scm-project': '项目 SCM',
   'backend-git': '后端项目 Git',
 };
 const ENVIRONMENT_LABELS: Record<string, string> = {
   production: '生产环境',
   project: '项目站点',
+  configured: '已配置的数据库',
   local: '本机',
 };
 const tools = ref<McpCatalogTool[]>([]);

@@ -14,6 +14,7 @@ pub mod log_bridge;
 mod log_mcp;
 mod manifest;
 mod mcp_clients;
+mod mysql_direct;
 mod nvm;
 mod paths;
 #[path = "log_access/project_git.rs"]
@@ -1211,6 +1212,7 @@ pub fn run() {
         .manage(db_approval::Runtime::default())
         .manage(sqlpad::Runtime::default())
         .manage(sqlpad::history::History::default())
+        .manage(mysql_direct::history::MysqlHistory::default())
         .manage(log_access::Runtime::default())
         .manage(tasks::Runtime::default())
         .manage(StartupLogs::default())
@@ -1316,6 +1318,16 @@ pub fn run() {
             sqlpad::history::sqlpad_delete_execution,
             sqlpad::history::sqlpad_clear_history,
             sqlpad::history::sqlpad_rerun_execution,
+            mysql_direct::mysql_direct_status,
+            mysql_direct::mysql_direct_save,
+            mysql_direct::mysql_direct_remove,
+            mysql_direct::mysql_direct_test,
+            mysql_direct::history::mysql_execution_history,
+            mysql_direct::history::mysql_execution_detail,
+            mysql_direct::history::mysql_history_limit,
+            mysql_direct::history::mysql_set_history_limit,
+            mysql_direct::history::mysql_delete_execution,
+            mysql_direct::history::mysql_clear_history,
             sqlpad::sqlpad_status,
             sqlpad::sqlpad_login,
             sqlpad::sqlpad_select_connection,

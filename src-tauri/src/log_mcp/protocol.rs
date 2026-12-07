@@ -8,6 +8,12 @@ const LIST_CONNECTIONS: &str = "prod_db_list_connections";
 const DESCRIBE: &str = "prod_db_describe_table";
 const QUERY: &str = "prod_db_query_readonly";
 
+const MYSQL_CONNECTIONS: &str = "mysql_list_connections";
+const MYSQL_TABLES: &str = "mysql_list_tables";
+const MYSQL_DESCRIBE: &str = "mysql_describe_table";
+const MYSQL_EXECUTE: &str = "mysql_execute";
+const MYSQL_TIMEOUT_MESSAGE: &str = "MySQL 直连｜调用超时，执行状态未知，请勿自动重试";
+
 const OPTIONS: &str = "scm_project_options";
 const MODULES: &str = "scm_project_modules";
 const CREATE: &str = "scm_create_project";
@@ -48,6 +54,7 @@ fn channel(name: &str) -> (&'static str, &'static str) {
     match name {
         OPTIONS | MODULES | CREATE | UPDATE | REMOVE | DEPLOY_PREPARE | DEPLOY_EXECUTE
         | DEPLOY_STATUS | EXPORT_LOG => ("scm-project", "project"),
+        name if is_mysql(name) => ("mysql-direct", "configured"),
         name if is_git(name) => ("backend-git", "local"),
         LIST_CONNECTIONS | DESCRIBE | QUERY => ("sqlpad", "production"),
         _ => ("scm", "production"),
@@ -58,6 +65,13 @@ fn is_git(name: &str) -> bool {
     matches!(
         name,
         GIT_PREPARE | GIT_EXECUTE | GIT_STATE | GIT_POM_CONFLICTS | GIT_RESOLVE_POM
+    )
+}
+
+pub(crate) fn is_mysql(name: &str) -> bool {
+    matches!(
+        name,
+        MYSQL_CONNECTIONS | MYSQL_TABLES | MYSQL_DESCRIBE | MYSQL_EXECUTE
     )
 }
 
@@ -94,6 +108,8 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
                 format!("项目 SCM。使用偏好设置中登录的项目 SCM 站点。{description}")
             } else if is_git(name) {
                 format!("后端项目 Git。仅针对显式指定的工作台项目。{description}")
+            } else if is_mysql(name) {
+                format!("MySQL 直连。仅使用桌面端已启用且本次会话凭据就绪的连接，无需桌面审批。{description}")
             } else if name == LIST_CONNECTIONS {
                 format!("生产环境 · SQLPad。{description}")
             } else if is_sqlpad(name) {
@@ -153,6 +169,42 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
         &[],
         json!({}),
         "列出 MCP 可以查询的生产数据库连接，标出默认连接和每个连接的 ID。",
+    );
+    let mysql_field =
+        |description| json!({"type":"string","pattern":r"\S","description":description});
+    let connection_id = mysql_field("直连连接 ID，由 mysql_list_connections 返回。");
+    let database = mysql_field("从该连接的 databases 中原样选择库名。单库可省略，多库必须显式指定，不接受未勾选的库。库名不含控制字符，最多 255 个 UTF-8 字节。");
+    let mysql_connections = entry(
+        MYSQL_CONNECTIONS,
+        "列出启用的 MySQL 连接",
+        "返回可调用的连接名称和 ID，以及各连接已选库名的字符串数组 databases。只有单库连接额外返回兼容字段 database。",
+        &[],
+        json!({}),
+        "查看已启用的 MySQL 直连连接，以及每个连接的已选库列表 databases。",
+    );
+    let mysql_tables = entry(
+        MYSQL_TABLES,
+        "列出 MySQL 表",
+        "列出指定数据库的表，结果中的 database 表示本次使用的库。",
+        &["connectionId"],
+        json!({"connectionId":connection_id,"database":database}),
+        "从连接的 databases 中选择 sales，传入 connectionId 和 database 列出其中的表。",
+    );
+    let mysql_describe = entry(
+        MYSQL_DESCRIBE,
+        "查看 MySQL 表结构",
+        "按表名查询指定数据库的列信息，结果中的 database 表示本次使用的库。",
+        &["connectionId", "table"],
+        json!({"connectionId":connection_id,"database":database,"table":mysql_field("要查看的表名。")}),
+        "从连接的 databases 中选择 sales，传入 connectionId、database 和 table 查看 orders 的表结构。",
+    );
+    let mysql_execute = entry(
+        MYSQL_EXECUTE,
+        "执行 MySQL 语句",
+        "直接执行单条 SELECT、INSERT、UPDATE 或 DELETE。参数和结果中的 database 表示连接的初始数据库，不限制跨库 SQL；实际权限由 MySQL 账号决定。写入可能已生效，超时请核对结果，勿自动重试。",
+        &["connectionId", "sql"],
+        json!({"connectionId":connection_id,"database":database,"sql":mysql_field("要直接执行的一条 SQL 语句。")}),
+        "从连接的 databases 中选择 sales，传入 connectionId、database 和 sql 执行 SELECT 1。",
     );
     let ident = |description: &str| json!({"type":"string", "pattern":"^[A-Za-z_][A-Za-z0-9_]{0,62}$", "description":description});
     let mut db_properties =
@@ -340,6 +392,10 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
         connections,
         describe,
         query,
+        mysql_connections,
+        mysql_tables,
+        mysql_describe,
+        mysql_execute,
         options,
         modules,
         create,
@@ -612,6 +668,28 @@ pub(super) fn valid_args(name: &str, args: &Value, match_limit: usize) -> bool {
     if matches!(name, OPTIONS | MODULES | CREATE | UPDATE | REMOVE) {
         return valid_project_args(name, args);
     }
+    if is_mysql(name) {
+        let required: &[&str] = match name {
+            MYSQL_TABLES => &["connectionId"],
+            MYSQL_DESCRIBE => &["connectionId", "table"],
+            MYSQL_EXECUTE => &["connectionId", "sql"],
+            _ => &[],
+        };
+        return args.as_object().is_some_and(|map| {
+            // 是否必须选库及库名匹配由后端依据连接配置决定；协议不填默认值。
+            required
+                .iter()
+                .all(|key| args[*key].as_str().is_some_and(|s| !s.trim().is_empty()))
+                && map.iter().all(|(key, value)| {
+                    required.contains(&key.as_str())
+                        || (name != MYSQL_CONNECTIONS
+                            && key == "database"
+                            && value
+                                .as_str()
+                                .is_some_and(crate::mysql_direct::valid_database_name))
+                })
+        });
+    }
     if name == LIST_CONNECTIONS {
         return args.as_object().is_some_and(|map| map.is_empty());
     }
@@ -746,6 +824,10 @@ where
                 Some(LIST_CONNECTIONS) => LIST_CONNECTIONS,
                 Some(DESCRIBE) => DESCRIBE,
                 Some(QUERY) => QUERY,
+                Some(MYSQL_CONNECTIONS) => MYSQL_CONNECTIONS,
+                Some(MYSQL_TABLES) => MYSQL_TABLES,
+                Some(MYSQL_DESCRIBE) => MYSQL_DESCRIBE,
+                Some(MYSQL_EXECUTE) => MYSQL_EXECUTE,
                 Some(OPTIONS) => OPTIONS,
                 Some(MODULES) => MODULES,
                 Some(CREATE) => CREATE,
@@ -763,7 +845,7 @@ where
                 _ => return invalid(),
             };
             let mut args = match params.get("arguments") {
-                None if name == LIST_CONNECTIONS => json!({}),
+                None if matches!(name, LIST_CONNECTIONS | MYSQL_CONNECTIONS) => json!({}),
                 _ => params["arguments"].clone(),
             };
             if !valid_args(name, &args, match_limit) {
@@ -776,7 +858,7 @@ where
                 match name {
                     SCAN | CREATE | UPDATE | REMOVE | GIT_PREPARE | GIT_EXECUTE
                     | GIT_RESOLVE_POM | DEPLOY_EXECUTE => Duration::from_secs(150),
-                    DESCRIBE | QUERY => Duration::from_secs(100),
+                    DESCRIBE | QUERY | MYSQL_EXECUTE => Duration::from_secs(100),
                     _ => TOOL_TIMEOUT,
                 },
                 dispatch(name, args),
@@ -802,6 +884,7 @@ where
                     }
                 }
                 // 回调可能携带凭据、路径或后端诊断，只返回固定分类。
+                Ok(Err(e)) if is_mysql(name) => (mysql_error(&e).into(), true),
                 Ok(Err(e)) if is_sqlpad(name) => {
                     (format!("生产环境 · SQLPad｜{}", sqlpad_error(&e)), true)
                 }
@@ -913,6 +996,7 @@ where
                         true,
                     )
                 }
+                Err(_) if is_mysql(name) => (MYSQL_TIMEOUT_MESSAGE.into(), true),
                 Err(_) if is_sqlpad(name) => (
                     "生产环境 · SQLPad｜调用超时，执行状态未知，请勿自动重试".into(),
                     true,
@@ -947,6 +1031,22 @@ where
     match encode(&json!({"jsonrpc":"2.0","id":id,"result":result})) {
         Some(bytes) => response(200, bytes),
         None => error(id, -32603, "Result too large"),
+    }
+}
+
+pub(crate) fn mysql_error(message: &str) -> &'static str {
+    match message {
+        "MYSQL_HISTORY_START" => "MySQL 直连｜无法保存本机执行记录，未执行数据库操作",
+        "连接未启用" | "连接不存在" => "MySQL 直连｜所选连接不存在或未启用，请调用 mysql_list_connections 核对 connectionId",
+        crate::mysql_direct::SESSION_REQUIRED => "MySQL 直连｜请在 DevDock 中重新输入本次会话密码并保存连接，未执行数据库操作",
+        crate::mysql_direct::DATABASE_REQUIRED => "MySQL 直连｜多库连接必须指定 database，请从 mysql_list_connections 返回的 databases 中选择",
+        crate::mysql_direct::DATABASE_NOT_SELECTED => "MySQL 直连｜database 不在此连接已选库中，请调用 mysql_list_connections 核对 databases",
+        "只允许单条 SELECT、INSERT、UPDATE 或 DELETE；不支持注释、反斜杠转义或文件操作" => "MySQL 直连｜只允许单条 SELECT、INSERT、UPDATE 或 DELETE，不支持注释、反斜杠转义或文件操作",
+        "MySQL 结果超过大小限制，请缩小查询范围" => "MySQL 直连｜结果超出限制，请缩小查询范围",
+        "MySQL 写入未收到可靠确认，结果未知；请查询数据，不要直接重试" => "MySQL 直连｜写入结果未知，请先查询数据确认，勿自动重试",
+        "MySQL 连接超时" | "MySQL 操作超时；写操作结果未知，请勿直接重试" => MYSQL_TIMEOUT_MESSAGE,
+        "MCP 服务已停用；已提交的写入请先核对结果" => "MySQL 直连｜调用已中断，执行状态未知，请勿自动重试",
+        _ => "MySQL 直连｜无法确认执行结果，请核对连接、权限及数据，勿自动重试",
     }
 }
 

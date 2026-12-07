@@ -1,19 +1,56 @@
 <script setup lang="ts">
-import { ref, shallowRef } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { api } from '../api';
 import type { SqlpadExecutionDetail, SqlpadExecutionSummary } from '../types';
 
-const props = defineProps<{ record: SqlpadExecutionSummary }>();
+const props = defineProps<{ record: SqlpadExecutionSummary; source: 'sqlpad' | 'mysql' }>();
 const detail = shallowRef<SqlpadExecutionDetail>();
 const loading = ref(false);
 const failed = ref(false);
+
+const mysqlResult = computed(() => {
+  const result = detail.value?.result;
+  if (props.source !== 'mysql' || !result || typeof result !== 'object') return;
+  if ('affectedRows' in result && typeof result.affectedRows === 'number') {
+    return {
+      kind: 'write' as const,
+      affectedRows: result.affectedRows,
+      lastInsertId:
+        'lastInsertId' in result && typeof result.lastInsertId === 'string'
+          ? result.lastInsertId
+          : undefined,
+    };
+  }
+  if (!('columns' in result) || !('rows' in result)) return;
+  const { columns, rows } = result;
+  if (
+    !Array.isArray(columns) ||
+    !columns.length ||
+    !columns.every((column) => typeof column?.name === 'string') ||
+    !Array.isArray(rows) ||
+    !rows.every((row) => Array.isArray(row) && row.length === columns.length)
+  )
+    return;
+  return {
+    kind: 'table' as const,
+    columns: columns as { name: string; type?: string }[],
+    rows: rows as unknown[][],
+    truncated: 'truncated' in result && result.truncated === true,
+  };
+});
+
+function formatCell(value: unknown) {
+  if (value === null) return 'NULL';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
 
 async function loadDetail() {
   if (loading.value || detail.value) return;
   loading.value = true;
   failed.value = false;
   try {
-    detail.value = await api.sqlpadExecutionDetail(props.record.id);
+    const request = props.source === 'mysql' ? api.mysqlExecutionDetail : api.sqlpadExecutionDetail;
+    detail.value = await request(props.record.id);
   } catch {
     failed.value = true;
   } finally {
@@ -42,11 +79,49 @@ function onToggle(event: Event) {
       读取详情失败。<button type="button" class="button small" @click="loadDetail">重试</button>
     </div>
     <div v-else-if="detail" class="record-body">
-      <h4>执行 SQL</h4>
+      <h4>{{ source === 'mysql' && record.tool !== 'mysql_execute' ? '操作说明' : '执行 SQL' }}</h4>
       <pre><code>{{ detail.sql }}</code></pre>
       <template v-if="detail.error !== null"
         ><h4>错误信息</h4>
         <pre>{{ detail.error }}</pre>
+      </template>
+      <template v-else-if="mysqlResult?.kind === 'write'">
+        <h4>写入结果</h4>
+        <div class="write-result">
+          <span>影响行数：{{ mysqlResult.affectedRows }}</span>
+          <span v-if="mysqlResult.lastInsertId && mysqlResult.lastInsertId !== '0'">
+            最后插入 ID：{{ mysqlResult.lastInsertId }}
+          </span>
+        </div>
+      </template>
+      <template v-else-if="mysqlResult?.kind === 'table'">
+        <h4>查询结果</h4>
+        <div class="result-table" role="region" aria-label="查询结果表" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th
+                  v-for="(column, index) in mysqlResult.columns"
+                  :key="index"
+                  :title="column.type"
+                  scope="col"
+                >
+                  {{ column.name }}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <!-- 列名可能重复；MySQL 数据行按列位置返回。 -->
+              <tr v-for="(row, rowIndex) in mysqlResult.rows" :key="rowIndex">
+                <td v-for="(value, columnIndex) in row" :key="columnIndex">
+                  {{ formatCell(value) }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="!mysqlResult.rows.length">没有返回数据行。</p>
+        <p v-if="mysqlResult.truncated">结果已截断，仅显示已保存的数据行。</p>
       </template>
       <template v-else
         ><h4>查询结果</h4>
@@ -118,6 +193,40 @@ time {
   margin: 12px 0 5px;
   font-size: 12px;
   color: var(--text-secondary);
+}
+.result-table {
+  max-height: 24rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.result-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.result-table th,
+.result-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.result-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-subtle);
+}
+.write-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  font-variant-numeric: tabular-nums;
 }
 pre {
   margin: 0;

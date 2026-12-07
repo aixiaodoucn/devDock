@@ -27,7 +27,7 @@ use tokio::{
 #[path = "log_mcp/protocol.rs"]
 mod protocol;
 pub(crate) use protocol::sqlpad_error;
-pub(crate) use protocol::{tool_catalog, CatalogEntry};
+pub(crate) use protocol::{is_mysql, mysql_error, tool_catalog, CatalogEntry};
 #[cfg(test)]
 #[path = "log_mcp/tests.rs"]
 mod tests;

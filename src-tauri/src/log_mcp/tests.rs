@@ -41,7 +41,7 @@ fn loopback_protocol_and_guards() {
             let result = &reply["result"][key];
             assert!(!result.is_null());
             if method == "tools/list" {
-                assert_eq!(result.as_array().unwrap().len(), 20);
+                assert_eq!(result.as_array().unwrap().len(), tool_catalog(500).len());
             } else if method == "tools/call" {
                 let payload: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(payload["environment"], "production");
@@ -136,6 +136,10 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
         ("prod_db_list_connections", "sqlpad", "SQLPad"),
         ("prod_db_describe_table", "sqlpad", "SQLPad"),
         ("prod_db_query_readonly", "sqlpad", "SQLPad"),
+        ("mysql_list_connections", "mysql-direct", "MySQL"),
+        ("mysql_list_tables", "mysql-direct", "MySQL"),
+        ("mysql_describe_table", "mysql-direct", "MySQL"),
+        ("mysql_execute", "mysql-direct", "MySQL"),
         ("scm_project_options", "scm-project", "项目 SCM"),
         ("scm_project_modules", "scm-project", "项目 SCM"),
         ("scm_create_project", "scm-project", "项目 SCM"),
@@ -222,6 +226,7 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
             match source {
                 "scm-project" => "project",
                 "backend-git" => "local",
+                "mysql-direct" => "configured",
                 _ => "production",
             }
         );
@@ -890,4 +895,183 @@ fn pom_tools_reject_unscoped_or_invalid_choices() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn mysql_catalog_documents_optional_database_selection() {
+    let catalog = serde_json::to_value(tool_catalog(500)).unwrap();
+    let tools = catalog.as_array().unwrap();
+    for (name, required) in [
+        ("mysql_list_connections", json!([])),
+        ("mysql_list_tables", json!(["connectionId"])),
+        ("mysql_describe_table", json!(["connectionId", "table"])),
+        ("mysql_execute", json!(["connectionId", "sql"])),
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], required);
+        assert_eq!(schema["additionalProperties"], false);
+        if name == "mysql_list_connections" {
+            assert_eq!(schema["properties"], json!({}));
+            assert!(tool["description"].as_str().unwrap().contains("databases"));
+        } else {
+            let database = &schema["properties"]["database"];
+            assert_eq!(database["type"], "string");
+            assert_eq!(database["pattern"], r"\S");
+            assert!(database.get("default").is_none());
+            assert!(database["description"].as_str().unwrap().contains("必须"));
+            assert!(tool["example"].as_str().unwrap().contains("database"));
+        }
+    }
+}
+
+#[test]
+fn mysql_rejects_invalid_arguments_before_dispatch() {
+    sqlpad_test_runtime().block_on(async {
+        for (name, args) in [
+            ("mysql_list_connections", json!({"unexpected":true})),
+            ("mysql_list_connections", Value::Null),
+            ("mysql_list_tables", json!({})),
+            ("mysql_list_tables", json!({"connectionId":123})),
+            (
+                "mysql_describe_table",
+                json!({"connectionId":"db","table":" "}),
+            ),
+            ("mysql_execute", json!({"connectionId":"db","sql":null})),
+            (
+                "mysql_execute",
+                json!({"connectionId":"db","sql":"SELECT 1","approved":true}),
+            ),
+            ("mysql_other", json!({})),
+            ("mysql_list_connections", json!({"database":"sales"})),
+        ] {
+            let reply = db_call(name, args, |_, _| async {
+                panic!("invalid mysql dispatch")
+            })
+            .await;
+            assert_eq!(reply["error"]["code"], -32602);
+        }
+        for (name, base) in [
+            ("mysql_list_tables", json!({"connectionId":"db"})),
+            (
+                "mysql_describe_table",
+                json!({"connectionId":"db","table":"orders"}),
+            ),
+            (
+                "mysql_execute",
+                json!({"connectionId":"db","sql":"SELECT 1"}),
+            ),
+        ] {
+            for database in [
+                json!(""),
+                json!("　 "),
+                json!(17),
+                json!(["sales"]),
+                Value::Null,
+                json!("a\0b"),
+                json!("库".repeat(86)),
+            ] {
+                let mut args = base.clone();
+                args["database"] = database;
+                let reply = db_call(name, args, |_, _| async {
+                    panic!("invalid database dispatch")
+                })
+                .await;
+                assert_eq!(reply["error"]["code"], -32602);
+            }
+        }
+    });
+}
+
+#[test]
+fn mysql_database_selection_errors_reach_client_without_details() {
+    sqlpad_test_runtime().block_on(async {
+        for (args, err, expected) in [
+            (
+                json!({"connectionId":"db","sql":"SELECT 1"}),
+                "多库连接必须指定 database",
+                "多库连接必须指定 database",
+            ),
+            (
+                json!({"connectionId":"db","sql":"SELECT 1","database":"private_database"}),
+                "database 不在此连接已选库中",
+                "database 不在此连接已选库中",
+            ),
+            (
+                json!({"connectionId":"db","sql":"SELECT 1","database":"private_database"}),
+                "database 不在此连接已选库中: private_database",
+                "勿自动重试",
+            ),
+        ] {
+            let reply = db_call("mysql_execute", args.clone(), |_, forwarded| {
+                assert_eq!(forwarded, args);
+                std::future::ready(Err(err.into()))
+            })
+            .await;
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected) && !text.contains("private_database"));
+        }
+    });
+}
+
+#[test]
+fn mysql_execute_dispatches_once_and_redacts_driver_errors() {
+    sqlpad_test_runtime().block_on(async {
+        let args = json!({"connectionId":"db","sql":"UPDATE t SET n=n+1"});
+        for (error, expected) in [
+            ("连接未启用", "核对 connectionId"),
+            ("连接不存在", "核对 connectionId"),
+            (
+                "只允许单条 SELECT、INSERT、UPDATE 或 DELETE；不支持注释、反斜杠转义或文件操作",
+                "只允许单条 SELECT",
+            ),
+            ("MySQL 结果超过大小限制，请缩小查询范围", "缩小查询范围"),
+            ("MySQL 连接超时", "执行状态未知，请勿自动重试"),
+            (
+                "MySQL 操作超时；写操作结果未知，请勿直接重试",
+                "执行状态未知，请勿自动重试",
+            ),
+            (
+                "MySQL 写入未收到可靠确认，结果未知；请查询数据，不要直接重试",
+                "写入结果未知，请先查询数据确认，勿自动重试",
+            ),
+            ("MYSQL_HISTORY_START", "未执行数据库操作"),
+            (
+                "MySQL 连接缺少本次会话密码，请重新输入密码或显式选择空密码",
+                "重新输入本次会话密码并保存连接，未执行数据库操作",
+            ),
+            (
+                "MCP 服务已停用；已提交的写入请先核对结果",
+                "调用已中断，执行状态未知",
+            ),
+            ("连接不存在: private driver detail", "勿自动重试"),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let reply = db_call("mysql_execute", args.clone(), |_, _| {
+                calls.set(calls.get() + 1);
+                std::future::ready(Err(error.into()))
+            })
+            .await;
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected) && !text.contains("private"));
+            assert_eq!(calls.get(), 1);
+        }
+
+        let calls = std::cell::Cell::new(0);
+        let began = tokio::time::Instant::now();
+        let reply = db_call("mysql_execute", args, |_, _| {
+            calls.set(calls.get() + 1);
+            std::future::pending()
+        })
+        .await;
+        assert_eq!(calls.get(), 1);
+        assert_eq!(began.elapsed(), Duration::from_secs(100));
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("执行状态未知，请勿自动重试"));
+    });
 }

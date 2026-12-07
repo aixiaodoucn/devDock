@@ -73,6 +73,7 @@ pub(crate) struct QuickPanelStatuses {
     project_scm: Option<bool>,
     log_scm: Option<bool>,
     sqlpad: Option<bool>,
+    mysql_direct: Option<bool>,
 }
 
 #[tauri::command]
@@ -87,11 +88,12 @@ pub(crate) async fn quick_panel_statuses(
     let log = app.state::<crate::scm::LogRuntime>();
     let db = app.state::<crate::sqlpad::Runtime>();
     let mcp = app.state::<crate::log_access::Runtime>().enabled_snapshot();
-    // 三个独立认证源并发验证，每项单独报告失败或超时。
-    let (project_scm, log_scm, sqlpad) = futures_util::future::join3(
+    // 认证状态与本机 MySQL 配置并发读取，每项单独处理失败或超时。
+    let (project_scm, log_scm, sqlpad, mysql_direct) = futures_util::future::join4(
         bounded_status(project.connected_snapshot()),
         bounded_status(log.connected_snapshot()),
         bounded_status(db.connected_snapshot()),
+        bounded_status(crate::mysql_direct::enabled_snapshot(app.clone())),
     )
     .await;
     Ok(QuickPanelStatuses {
@@ -99,6 +101,7 @@ pub(crate) async fn quick_panel_statuses(
         project_scm,
         log_scm,
         sqlpad,
+        mysql_direct,
     })
 }
 
@@ -118,18 +121,26 @@ mod status_tests {
         let mcp = crate::log_access::Runtime::default();
         assert_eq!(mcp.enabled_snapshot(), Some(false));
         let _busy = mcp.0.try_lock().unwrap();
-        let statuses = QuickPanelStatuses {
-            mcp: mcp.enabled_snapshot(),
-            project_scm: Some(true),
-            log_scm: Some(false),
-            sqlpad: None,
-        };
-        assert_eq!(
-            serde_json::to_value(statuses).unwrap(),
-            serde_json::json!({
-                "mcp": null, "projectScm": true, "logScm": false, "sqlpad": null
-            })
-        );
+        for (mysql_direct, expected) in [
+            (Some(true), serde_json::json!(true)),
+            (Some(false), serde_json::json!(false)),
+            (None, serde_json::Value::Null),
+        ] {
+            let statuses = QuickPanelStatuses {
+                mcp: mcp.enabled_snapshot(),
+                project_scm: Some(true),
+                log_scm: Some(false),
+                sqlpad: None,
+                mysql_direct,
+            };
+            assert_eq!(
+                serde_json::to_value(statuses).unwrap(),
+                serde_json::json!({
+                    "mcp": null, "projectScm": true, "logScm": false, "sqlpad": null,
+                    "mysqlDirect": expected
+                })
+            );
+        }
     }
 }
 

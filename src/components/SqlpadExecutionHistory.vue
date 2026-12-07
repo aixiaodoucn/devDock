@@ -5,7 +5,29 @@ import ExecutionDeleteDialog from './ExecutionDeleteDialog.vue';
 import SqlpadExecutionDetails from './SqlpadExecutionDetails.vue';
 import type { SqlpadExecutionSummary } from '../types';
 
+const props = withDefaults(defineProps<{ source?: 'sqlpad' | 'mysql' }>(), { source: 'sqlpad' });
+const HISTORY_SOURCES = {
+  sqlpad: {
+    title: 'SQLPad 执行记录',
+    list: api.sqlpadExecutionHistory,
+    getLimit: api.sqlpadHistoryLimit,
+    setLimit: api.sqlpadSetHistoryLimit,
+    remove: api.sqlpadDeleteExecution,
+    clear: api.sqlpadClearHistory,
+  },
+  mysql: {
+    title: 'MySQL 直连执行记录',
+    list: api.mysqlExecutionHistory,
+    getLimit: api.mysqlHistoryLimit,
+    setLimit: api.mysqlSetHistoryLimit,
+    remove: api.mysqlDeleteExecution,
+    clear: api.mysqlClearHistory,
+  },
+};
+const historySource = computed(() => HISTORY_SOURCES[props.source]);
+
 const records = ref<SqlpadExecutionSummary[]>([]);
+const mysqlDetailsRevision = ref(0);
 const loading = ref(false);
 const failed = ref(false);
 const rerunningId = ref<string | null>(null);
@@ -32,7 +54,7 @@ async function loadLimit() {
   limitLoading.value = true;
   limitError.value = false;
   try {
-    limit.value = draft.value = await api.sqlpadHistoryLimit();
+    limit.value = draft.value = await historySource.value.getLimit();
   } catch {
     limitError.value = true;
   } finally {
@@ -47,7 +69,7 @@ async function saveLimit() {
   pending.value = null;
   actionError.value = '';
   try {
-    limit.value = draft.value = await api.sqlpadSetHistoryLimit(Number(draft.value));
+    limit.value = draft.value = await historySource.value.setLimit(Number(draft.value));
     await refresh();
   } catch {
     actionError.value = '保存保留上限失败，请重试。';
@@ -67,8 +89,8 @@ async function confirmRemoval() {
   saving.value = true;
   actionError.value = '';
   try {
-    if (action.kind === 'delete') await api.sqlpadDeleteExecution(action.id);
-    else await api.sqlpadClearHistory();
+    if (action.kind === 'delete') await historySource.value.remove(action.id);
+    else await historySource.value.clear();
     await refresh();
   } catch {
     actionError.value =
@@ -80,7 +102,8 @@ async function confirmRemoval() {
 }
 
 async function rerun(record: SqlpadExecutionSummary) {
-  if (record.canRerun !== true || busy.value) return;
+  // MySQL 记录可能是写入操作，不允许从历史恢复执行。
+  if (props.source !== 'sqlpad' || record.canRerun !== true || busy.value) return;
   pending.value = null;
   actionError.value = '';
   rerunningId.value = record.id;
@@ -101,12 +124,17 @@ async function refresh() {
   loading.value = true;
   failed.value = false;
   try {
-    const history = await api.sqlpadExecutionHistory();
-    // 历史记录按「来源 · 库名 [连接 ID]」保存，列表和重跑提示只展示库名。
-    records.value = history.map((record) => ({
-      ...record,
-      connection: record.connection.replace(/^https?:\/\/\S+ · (.*) \[[^\]]+\]$/u, '$1'),
-    }));
+    const history = await historySource.value.list();
+    // SQLPad 保存「来源 · 库名 [连接 ID]」，列表和重跑提示只展示库名。
+    records.value =
+      props.source === 'sqlpad'
+        ? history.map((record) => ({
+            ...record,
+            connection: record.connection.replace(/^https?:\/\/\S+ · (.*) \[[^\]]+\]$/u, '$1'),
+          }))
+        : history;
+    // 待定的 MySQL 写入可能已结束，刷新后重新展开才能读取最新结果。
+    if (props.source === 'mysql') mysqlDetailsRevision.value++;
   } catch {
     // 读取失败时不显示旧连接的数据，也不泄露底层错误详情。
     records.value = [];
@@ -122,11 +150,17 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="panel sqlpad-history" aria-label="SQLPad 执行记录" :aria-busy="loading">
+  <section class="panel sqlpad-history" :aria-label="historySource.title" :aria-busy="loading">
     <header>
       <div>
-        <h3>SQLPad 执行记录</h3>
-        <p class="history-note">本机保存查询的实际 SQL 和返回的业务数据。</p>
+        <h3>{{ historySource.title }}</h3>
+        <p class="history-note">
+          {{
+            source === 'mysql'
+              ? '本机保存执行的实际 SQL 和返回的业务数据。'
+              : '本机保存查询的实际 SQL 和返回的业务数据。'
+          }}
+        </p>
       </div>
       <button
         ref="refreshButton"
@@ -148,7 +182,7 @@ onMounted(() => {
           max="10000"
           step="1"
           aria-label="历史保留上限"
-          aria-describedby="sqlpad-limit-note"
+          :aria-describedby="`${source}-limit-note`"
           :disabled="busy || limit === null"
         />
         条</label
@@ -170,7 +204,7 @@ onMounted(() => {
         清空记录
       </button>
     </div>
-    <p id="sqlpad-limit-note" class="history-note">
+    <p :id="`${source}-limit-note`" class="history-note retention-note">
       可保留 1–10000 条，默认 100 条。降低上限并保存后会立即清理超出的最旧记录。
     </p>
     <p v-if="limitError" role="alert">
@@ -203,9 +237,10 @@ onMounted(() => {
     <p v-else-if="loading" role="status">正在读取执行记录…</p>
     <p v-else-if="!records.length" role="status">暂无执行记录。</p>
     <div v-for="record in records" :key="record.id" class="history-row">
-      <SqlpadExecutionDetails :record="record" />
+      <SqlpadExecutionDetails :key="mysqlDetailsRevision" :record="record" :source="source" />
       <div class="history-actions">
         <button
+          v-if="source === 'sqlpad'"
           class="button small primary"
           type="button"
           :disabled="record.canRerun !== true || busy"
@@ -223,7 +258,9 @@ onMounted(() => {
           删除
         </button>
       </div>
-      <small v-if="record.canRerun !== true" :id="`rerun-reason-${record.id}`"
+      <small
+        v-if="source === 'sqlpad' && record.canRerun !== true"
+        :id="`rerun-reason-${record.id}`"
         >此记录缺少安全重新执行所需的信息。</small
       >
     </div>
@@ -289,7 +326,7 @@ onMounted(() => {
   height: var(--control-height-small);
   padding-block: 0;
 }
-#sqlpad-limit-note {
+.retention-note {
   margin-bottom: 12px;
 }
 </style>

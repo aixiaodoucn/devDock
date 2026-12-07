@@ -94,6 +94,19 @@ it('项目 SCM 与 Git 有独立分组及授权提示，不显示日志策略', 
   expect(root.textContent).not.toContain('当前日志策略');
 });
 
+it('MySQL 直连和 SQLPad 分组独立，不推断直连数据库的环境', async () => {
+  calls.mcpToolCatalog.mockResolvedValue([
+    { ...tool, name: 'mysql_execute', source: 'mysql-direct', environment: 'configured' },
+    { ...tool, name: 'prod_db_query_readonly', source: 'sqlpad', environment: 'production' },
+  ]);
+  mount();
+  await settle();
+  const groups = root.querySelectorAll('.group');
+  expect(groups[0].textContent).toMatch(/MySQL 直连.*已配置的数据库/s);
+  expect(groups[0].textContent).not.toContain('生产环境');
+  expect(groups[1].textContent).toMatch(/SQLPad 数据库.*生产环境/s);
+});
+
 it('目录加载失败可重试，本机状态读取失败也能查看目录', async () => {
   calls.mcpToolCatalog.mockRejectedValueOnce(new Error('private detail'));
   calls.logMcpStatus.mockRejectedValueOnce(new Error('private detail'));

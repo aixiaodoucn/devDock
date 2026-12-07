@@ -155,10 +155,10 @@ impl History {
         }
         result
     }
-    pub(super) fn list(&self, dir: &Path) -> Result<Vec<Summary>> {
+    pub(crate) fn list(&self, dir: &Path) -> Result<Vec<Summary>> {
         self.with(dir, |i| Ok(i.records.clone()))
     }
-    pub(super) fn detail(&self, dir: &Path, id: &str) -> Result<Execution> {
+    pub(crate) fn detail(&self, dir: &Path, id: &str) -> Result<Execution> {
         self.with(dir, |i| {
             if !i.records.iter().any(|r| r.id == id) {
                 return Err("找不到原执行记录，请刷新".into());
@@ -166,10 +166,10 @@ impl History {
             read_detail(dir, id)
         })
     }
-    pub(super) fn limit(&self, dir: &Path) -> Result<usize> {
+    pub(crate) fn limit(&self, dir: &Path) -> Result<usize> {
         self.with(dir, |i| Ok(i.limit))
     }
-    pub(super) fn set_limit(&self, dir: &Path, limit: usize) -> Result<usize> {
+    pub(crate) fn set_limit(&self, dir: &Path, limit: usize) -> Result<usize> {
         if !(1..=MAX_LIMIT).contains(&limit) {
             return Err("保留条数必须是 1–10000 的整数".into());
         }
@@ -180,7 +180,7 @@ impl History {
             Ok(limit)
         })
     }
-    pub(super) fn remove(&self, dir: &Path, id: Option<&str>) -> Result<()> {
+    pub(crate) fn remove(&self, dir: &Path, id: Option<&str>) -> Result<()> {
         self.with(dir, |i| {
             let mut removed = Vec::new();
             i.records.retain(|r| {
@@ -193,6 +193,15 @@ impl History {
             });
             commit(dir, i, removed)
         })
+    }
+    pub(crate) fn start_unreplayable(
+        &self,
+        dir: &Path,
+        tool: &str,
+        connection: &str,
+        sql: &str,
+    ) -> Result<String> {
+        self.start(dir, tool, connection, sql, None, None)
     }
     pub(super) fn start(
         &self,
@@ -237,17 +246,29 @@ impl History {
         })
     }
     pub(super) fn finish(&self, dir: &Path, id: &str, outcome: &Result<Value>) -> Result<()> {
+        self.finish_public(
+            dir,
+            id,
+            outcome
+                .as_ref()
+                .map_err(|e| crate::log_mcp::sqlpad_error(e)),
+        )
+    }
+    // 复用落盘格式，错误必须由各通道先映射为固定的公开消息。
+    pub(crate) fn finish_public(
+        &self,
+        dir: &Path,
+        id: &str,
+        outcome: std::result::Result<&Value, &'static str>,
+    ) -> Result<()> {
         self.with(dir, |i| {
             // 已删除、清空或淘汰的在途记录完成后不能重新出现。
             let Some(row) = i.records.iter_mut().find(|r| r.id == id) else {
                 return Ok(());
             };
             let mut record = read_detail(dir, id)?;
-            record.result = outcome.as_ref().ok().cloned();
-            record.error = outcome
-                .as_ref()
-                .err()
-                .map(|e| crate::log_mcp::sqlpad_error(e).to_owned());
+            record.result = outcome.ok().cloned();
+            record.error = outcome.err().map(str::to_owned);
             write(&detail_path(dir, id)?, &record)?;
             row.has_result = record.result.is_some();
             write(&dir.join(INDEX), i)

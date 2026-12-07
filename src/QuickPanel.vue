@@ -56,6 +56,7 @@ const STATUS_SOURCES = [
   ['projectScm', '项目 SCM', '已登录', '未登录'],
   ['logScm', '日志 SCM', '已登录', '未登录'],
   ['sqlpad', 'SQLPad', '已登录', '未登录'],
+  ['mysqlDirect', 'MySQL 直连', '已启用', '未启用'],
 ] as const;
 const services = ref<QuickPanelStatuses | null>(null);
 const statusDots = computed(() =>
@@ -94,7 +95,7 @@ async function changeMcp() {
   const enabled = !services.value.mcp;
   changingMcp.value = true;
   try {
-    // 只在后端确认后更新圆点，不改变三个数据源的登录状态。
+    // 后端确认后只更新本机 MCP 的状态灯。
     const confirmed = await api.quickPanelSetMcpEnabled(enabled);
     if (!disposed) services.value.mcp = confirmed;
   } catch {

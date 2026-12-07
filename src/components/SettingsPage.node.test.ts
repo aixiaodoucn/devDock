@@ -26,6 +26,13 @@ vi.mock('../api', () => ({
     sqlpadClearHistory: vi.fn(),
     sqlpadDeleteExecution: vi.fn(),
     sqlpadRerunExecution: vi.fn(),
+    mysqlDirectStatus: vi.fn().mockResolvedValue({ connections: [] }),
+    mysqlExecutionHistory: vi.fn(),
+    mysqlExecutionDetail: vi.fn(),
+    mysqlHistoryLimit: vi.fn().mockResolvedValue(100),
+    mysqlSetHistoryLimit: vi.fn(),
+    mysqlDeleteExecution: vi.fn(),
+    mysqlClearHistory: vi.fn(),
     sqlpadStatus: vi
       .fn()
       .mockResolvedValue({ connected: false, baseUrl: '', connections: [], selectedId: null }),
@@ -1205,6 +1212,155 @@ it('校验并保存保留上限，删除和清空都需要再次确认', async (
   }
 });
 
+it('MySQL 历史独立加载，按列位置展示查询结果、写入结果和失败信息，且不能重跑', async () => {
+  const summary = {
+    id: 'mysql-read',
+    startedAt: 1700000000000,
+    tool: 'mysql_execute',
+    connection: '直连 · demo',
+    canRerun: true, // 即使后端误设，也不可在 MySQL 历史中重跑。
+    hasResult: true,
+  };
+  vi.mocked(api.mysqlExecutionHistory).mockResolvedValueOnce([
+    summary,
+    { ...summary, id: 'mysql-write' },
+    { ...summary, id: 'mysql-failed', hasResult: false },
+  ]);
+  vi.mocked(api.mysqlExecutionDetail)
+    .mockResolvedValueOnce({
+      sql: 'SELECT label, alias AS label, active FROM demo',
+      result: {
+        columns: [
+          { name: 'label', type: 'VARCHAR' },
+          { name: 'label', type: 'VARCHAR' },
+          { name: 'active', type: 'BOOLEAN' },
+        ],
+        rows: [['<script>sample</script>', null, false]],
+        truncated: true,
+      },
+      error: null,
+    })
+    .mockResolvedValueOnce({
+      sql: 'UPDATE demo SET active = FALSE WHERE id = 42',
+      result: { affectedRows: 0, lastInsertId: '9007199254740993' },
+      error: null,
+    })
+    .mockResolvedValueOnce({
+      sql: 'DELETE FROM demo WHERE id = 42',
+      result: null,
+      error: '写入失败',
+    });
+  const panel = mount();
+  try {
+    expect(api.mysqlExecutionHistory).not.toHaveBeenCalled();
+    expect(api.mysqlHistoryLimit).not.toHaveBeenCalled();
+    panel.root.querySelector<HTMLButtonElement>('#mcp-mysql-history-tab')!.click();
+    await flush();
+    const history = panel.root.querySelector<HTMLElement>('#mcp-mysql-history-panel')!;
+    expect(history.textContent).toContain('本机保存');
+    expect(history.textContent).toContain('业务数据');
+    expect(history.textContent).toContain(summary.connection);
+    expect(history.textContent).not.toContain('重新执行');
+    expect(api.sqlpadExecutionHistory).not.toHaveBeenCalled();
+    expect(api.mysqlExecutionDetail).not.toHaveBeenCalled();
+    expect(api.mysqlHistoryLimit).toHaveBeenCalledOnce();
+    const [read, write, failed] = Array.from(history.querySelectorAll('details'));
+    for (const row of [read, write, failed]) {
+      row.open = true;
+      row.dispatchEvent(new Event('toggle'));
+      await flush();
+    }
+    expect(vi.mocked(api.mysqlExecutionDetail).mock.calls).toEqual([
+      ['mysql-read'],
+      ['mysql-write'],
+      ['mysql-failed'],
+    ]);
+    expect(api.sqlpadExecutionDetail).not.toHaveBeenCalled();
+    expect([...read.querySelectorAll('th')].map((th) => th.textContent)).toEqual([
+      'label',
+      'label',
+      'active',
+    ]);
+    expect([...read.querySelectorAll('td')].map((td) => td.textContent)).toEqual([
+      '<script>sample</script>',
+      'NULL',
+      'false',
+    ]);
+    expect(read.querySelector('script')).toBeNull();
+    expect(read.textContent).toContain('结果已截断');
+    expect(write.textContent).toContain('影响行数：0');
+    expect(write.textContent).toContain('9007199254740993');
+    expect(failed.textContent).toContain('写入失败');
+  } finally {
+    panel.dispose();
+  }
+});
+
+it('MySQL 历史刷新、保留上限、删除和清空只操作 MySQL 记录', async () => {
+  const first = {
+    id: 'mysql-1',
+    startedAt: 1,
+    tool: 'mysql_execute',
+    connection: '直连',
+    hasResult: true,
+  };
+  const second = { ...first, id: 'mysql-2' };
+  vi.mocked(api.mysqlExecutionHistory)
+    .mockResolvedValueOnce([first])
+    .mockResolvedValueOnce([first, second])
+    .mockResolvedValueOnce([first, second])
+    .mockResolvedValueOnce([second])
+    .mockResolvedValueOnce([]);
+  vi.mocked(api.mysqlExecutionDetail)
+    .mockResolvedValueOnce({ sql: 'SELECT 1', result: null, error: '尚未取得执行结果' })
+    .mockResolvedValueOnce({
+      sql: 'SELECT 1',
+      result: { columns: [{ name: 'value', type: 'INT' }], rows: [] },
+      error: null,
+    });
+  vi.mocked(api.mysqlSetHistoryLimit).mockResolvedValueOnce(20);
+  vi.mocked(api.mysqlDeleteExecution).mockResolvedValueOnce();
+  vi.mocked(api.mysqlClearHistory).mockResolvedValueOnce();
+  const panel = mount();
+  try {
+    panel.root.querySelector<HTMLButtonElement>('#mcp-mysql-history-tab')!.click();
+    await flush();
+    const history = panel.root.querySelector<HTMLElement>('#mcp-mysql-history-panel')!;
+    const expandFirst = async () => {
+      const row = history.querySelector('details')!;
+      row.open = true;
+      row.dispatchEvent(new Event('toggle'));
+      await flush();
+    };
+    await expandFirst();
+    expect(history.textContent).toContain('尚未取得执行结果');
+    await clickScm(history, '刷新记录');
+    expect(history.querySelectorAll('.history-row')).toHaveLength(2);
+    expect(history.textContent).not.toContain('尚未取得执行结果');
+    await expandFirst();
+    expect(history.textContent).toContain('没有返回数据行');
+    await change(history, 'input[type=number]', '20');
+    await clickScm(history, '保存上限');
+    expect(api.mysqlSetHistoryLimit).toHaveBeenCalledExactlyOnceWith(20);
+    expect(history.querySelector<HTMLInputElement>('input[type=number]')!.value).toBe('20');
+    await clickScm(history, '删除');
+    expect(api.mysqlDeleteExecution).not.toHaveBeenCalled();
+    await clickScm(history, '确认删除');
+    expect(api.mysqlDeleteExecution).toHaveBeenCalledExactlyOnceWith('mysql-1');
+    expect(history.querySelectorAll('.history-row')).toHaveLength(1);
+    await clickScm(history, '清空记录');
+    expect(api.mysqlClearHistory).not.toHaveBeenCalled();
+    await clickScm(history, '确认清空');
+    expect(api.mysqlClearHistory).toHaveBeenCalledOnce();
+    expect(history.textContent).toContain('暂无执行记录');
+    expect(api.sqlpadSetHistoryLimit).not.toHaveBeenCalled();
+    expect(api.sqlpadDeleteExecution).not.toHaveBeenCalled();
+    expect(api.sqlpadClearHistory).not.toHaveBeenCalled();
+  } finally {
+    panel.dispose();
+  }
+});
+
 it('工作台登录入口打开连接与权限并将键盘焦点移到项目 SCM 卡片', async () => {
   const panel = mount(defaultConfig().settings, true);
   try {
@@ -1259,6 +1415,7 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
       '连接与权限',
       '工具目录',
       'SQLPad 执行记录',
+      'MySQL 直连执行记录',
       'SCM 生产日志查询',
       'SCM 项目变更',
     ]);
@@ -1272,6 +1429,7 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
       '项目 SCM 登录',
       '日志 SCM 登录',
       '生产 SQLPad 数据库',
+      'MySQL 直连',
       '本机 MCP 服务',
     ]);
     expect(login.querySelector('input[value="all"]')).toBeTruthy();
@@ -1280,6 +1438,7 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
     expect(panel.root.querySelector('[aria-label="本机 MCP 服务"] .query-options')).toBeNull();
     expect(panel.root.querySelector('[aria-label="生产 SQLPad 数据库"] form')).toBeTruthy();
     expect(api.sqlpadStatus).toHaveBeenCalledOnce();
+    expect(api.mysqlDirectStatus).toHaveBeenCalledOnce();
     expect(api.logScmStatus).toHaveBeenCalled();
     await change(login, '[name=baseUrl]', 'https://example.invalid');
     await change(login, '[name=username]', 'logs');

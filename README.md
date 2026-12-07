@@ -50,10 +50,12 @@ pnpm tauri dev
 
 仅预览界面可运行 `pnpm dev`。浏览器预览使用独立 localStorage，不读写桌面应用配置，不执行本地构建和终端命令。
 
+本地开发优先用 `pnpm test:rust` 跑 Rust 库测试；用 `pnpm test:rust mysql -- --test-threads=1` 可按名称筛选并传递测试参数。macOS 上复用 Cargo 的构建产物，只把待运行的测试程序复制到独立临时目录并在结束后清理副本，减少系统评估时反复访问拥挤的 `target/debug/deps` 目录。不关闭系统检查，也不改动桌面应用或 MCP 程序。用 `pnpm test:rust-runner` 可单独验证这个测试入口。
+
 ```sh
 pnpm build                       # 类型检查与前端生产构建
 pnpm test                        # 配置合并测试
-cargo test --manifest-path src-tauri/Cargo.toml
+pnpm test:rust                   # Rust 库单元测试（macOS 从临时目录运行测试程序）
 bash scripts/test-hbuilderx.sh    # macOS：WGT 匹配和菜单占位项，不触发打包
 bash scripts/test-hbuilderx.sh --live-menus # 只读检查当前 HBuilderX 菜单，不点击运行/发行
 bash scripts/test-terminal.sh     # macOS：原生终端参数与引用测试，不打开终端
@@ -290,7 +292,7 @@ DevDock 在后台发送本地构建和 SCM 编译部署的结果通知，收起�
 
 启动 DevDock 后，macOS 菜单栏显示单色图标。左键点击显示快捷弹框，再次点击、点击外部或按 Esc 收起；弹框顶部提供 Logo 和「打开 DevDock」。macOS 快捷窗由独立非激活 NSPanel 承载，允许加入当前桌面及全屏空间，普通主窗口保持原有桌面归属。
 
-- 底部显示本机 MCP、项目 SCM、日志 SCM 和 SQLPad 的名称与状态。绿点表示已启用或已登录，红点表示已停用或未登录，灰点表示暂时无法确认。可直接启用或停用 MCP，无需打开偏好设置。
+- 底部显示本机 MCP、项目 SCM、日志 SCM、SQLPad 和 MySQL 直连的状态。绿点表示已启用或已登录，红点表示未启用或未登录，灰点表示暂时无法确认。MySQL 直连绿点表示至少有一个连接已启用给 MCP 且本次会话已设置密码，不代表数据库在线；本机 MCP 的监听状态仍单独显示。可直接启用或停用本机 MCP，无需打开偏好设置。
 - 内容按项目分组，展开后可执行已配置的运行、发行或终端命令，支持搜索项目和命令。
 - 项目右侧箭头会打开主窗口并定位对应项目；未配置快捷命令的项目可直接进入主窗口操作区。
 - 快捷执行复用主窗口的权限检查、所选 Node 管理器、版本和终端配置；任务日志可在主窗口查看。每次打开都会刷新项目配置，并跟随当前主题。向终端交接命令前先收起快捷窗并释放键盘焦点，让终端窗口正常显示。

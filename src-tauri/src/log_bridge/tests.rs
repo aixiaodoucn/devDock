@@ -90,3 +90,61 @@ fn reused_port_gets_neither_bearer_nor_request() {
             }
         });
 }
+
+#[test]
+fn mysql_calls_cross_the_authenticated_bridge_with_unchanged_arguments() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // 用替身模拟 mysql_direct::call 的契约，不连接数据库。
+            let connections = json!([
+                {"id":"db","name":"Single","database":"sales","databases":["sales"]},
+                {"id":"multi","name":"Multi","databases":["sales"," reporting"]}
+            ]);
+            let mock_connections = connections.clone();
+            let server = start_log_mcp(true, 0, move |tool, args| {
+                let mock_connections = mock_connections.clone();
+                async move {
+                    if tool == "mysql_list_connections" {
+                        assert_eq!(args, json!({}));
+                        return Ok(json!({"connections":mock_connections}));
+                    }
+                    let database = args["database"].as_str().unwrap_or("sales");
+                    Ok(json!({"tool":tool,"args":args,"database":database}))
+                }
+            }).await.unwrap().unwrap();
+            let record = Record::from_server(&server);
+            for (name, args, database) in [
+                ("mysql_list_connections", None, None),
+                ("mysql_list_connections", Some(json!({})), None),
+                ("mysql_list_tables", Some(json!({"connectionId":"db"})), Some("sales")),
+                ("mysql_list_tables", Some(json!({"connectionId":"multi","database":" reporting"})), Some(" reporting")),
+                ("mysql_describe_table", Some(json!({"connectionId":"db","table":"orders"})), Some("sales")),
+                ("mysql_describe_table", Some(json!({"connectionId":"multi","database":" reporting","table":"orders"})), Some(" reporting")),
+                ("mysql_execute", Some(json!({"connectionId":"db","sql":"SELECT 1"})), Some("sales")),
+                ("mysql_execute", Some(json!({"connectionId":"db","sql":"INSERT INTO t VALUES (1)"})), Some("sales")),
+                ("mysql_execute", Some(json!({"connectionId":"multi","database":" reporting","sql":"INSERT INTO t VALUES (1)"})), Some(" reporting")),
+            ] {
+                let mut params = json!({"name":name});
+                if let Some(args) = &args {
+                    params["arguments"] = args.clone();
+                }
+                let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+                let reply = forward(&record, serde_json::to_vec(&msg).unwrap()).await.unwrap().unwrap();
+                assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+                let value: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(value["source"], "mysql-direct");
+                assert_eq!(value["environment"], "configured");
+                if let Some(database) = database {
+                    assert_eq!(value["tool"], name);
+                    assert_eq!(value["args"], args.unwrap());
+                    assert_eq!(value["database"], database);
+                } else {
+                    assert_eq!(value["connections"], connections);
+                }
+            }
+            server.shutdown().await;
+        });
+}
