@@ -66,6 +66,106 @@ fn on_panel_main_thread(
 pub const TRAY_ID: &str = "dev-dock-tray";
 pub const QUICK_PANEL: &str = "quick-panel";
 
+#[derive(Default)]
+struct PendingRefresh(std::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<bool>>>>);
+
+impl PendingRefresh {
+    async fn run(
+        &self,
+        refresh: impl std::future::Future<Output = Option<bool>> + Send + 'static,
+    ) -> Option<bool> {
+        let mut result = {
+            let mut pending = self.0.lock().unwrap();
+            if let Some(active) = pending
+                .as_ref()
+                .filter(|active| active.has_changed().is_ok())
+            {
+                active.clone()
+            } else {
+                let (send, receive) = tokio::sync::watch::channel(None);
+                // 托盘超时只停止等待；会话恢复和结果发布独立完成。
+                tokio::spawn(async move {
+                    send.send_replace(refresh.await);
+                });
+                *pending = Some(receive.clone());
+                receive
+            }
+        };
+        result.changed().await.ok()?;
+        let status = *result.borrow_and_update();
+        status
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionRefresh {
+    project_scm: PendingRefresh,
+    log_scm: PendingRefresh,
+    sqlpad: PendingRefresh,
+}
+
+pub(crate) struct SessionStatuses {
+    pub project_scm: Option<bool>,
+    pub log_scm: Option<bool>,
+    pub sqlpad: Option<bool>,
+}
+
+pub(crate) async fn refresh_sessions(app: &AppHandle, bounded: bool) -> SessionStatuses {
+    async fn wait(
+        bounded: bool,
+        refresh: impl std::future::Future<Output = Option<bool>>,
+    ) -> Option<bool> {
+        if bounded {
+            bounded_status(refresh).await
+        } else {
+            refresh.await
+        }
+    }
+
+    let refresh = app.state::<SessionRefresh>();
+    let (project_scm, log_scm, sqlpad) = futures_util::future::join3(
+        wait(
+            bounded,
+            refresh.project_scm.run({
+                let app = app.clone();
+                async move {
+                    app.state::<crate::scm::Runtime>()
+                        .refresh_connection()
+                        .await
+                }
+            }),
+        ),
+        wait(
+            bounded,
+            refresh.log_scm.run({
+                let app = app.clone();
+                async move {
+                    app.state::<crate::scm::LogRuntime>()
+                        .refresh_connection()
+                        .await
+                }
+            }),
+        ),
+        wait(
+            bounded,
+            refresh.sqlpad.run({
+                let app = app.clone();
+                async move {
+                    app.state::<crate::sqlpad::Runtime>()
+                        .refresh_connection()
+                        .await
+                }
+            }),
+        ),
+    )
+    .await;
+    SessionStatuses {
+        project_scm,
+        log_scm,
+        sqlpad,
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QuickPanelStatuses {
@@ -85,21 +185,23 @@ pub(crate) async fn quick_panel_statuses(
     if window.label() != QUICK_PANEL {
         return Err("请在托盘快捷面板读取状态".into());
     }
-    let project = app.state::<crate::scm::Runtime>();
-    let log = app.state::<crate::scm::LogRuntime>();
-    let db = app.state::<crate::sqlpad::Runtime>();
-    let mcp = app.state::<crate::log_access::Runtime>().enabled_snapshot();
     // 认证状态与本机配置并发读取，每项单独处理失败或超时。
-    let (project_scm, log_scm, sqlpad, mysql_direct, jump) = futures_util::future::join5(
-        bounded_status(project.connected_snapshot()),
-        bounded_status(log.connected_snapshot()),
-        bounded_status(db.connected_snapshot()),
+    let (
+        SessionStatuses {
+            project_scm,
+            log_scm,
+            sqlpad,
+        },
+        mysql_direct,
+        jump,
+    ) = futures_util::future::join3(
+        refresh_sessions(&app, true),
         bounded_status(crate::mysql_direct::enabled_snapshot(app.clone())),
         bounded_status(crate::jump::ready_snapshot(app.clone())),
     )
     .await;
     Ok(QuickPanelStatuses {
-        mcp,
+        mcp: app.state::<crate::log_access::Runtime>().enabled_snapshot(),
         project_scm,
         log_scm,
         sqlpad,
@@ -148,6 +250,32 @@ mod status_tests {
     }
 
     #[test]
+    fn quick_panel_timeout_leaves_shared_refresh_running() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let refresh = PendingRefresh::default();
+                let (release, released) = tokio::sync::oneshot::channel();
+                let first = refresh.run(async move {
+                    released.await.unwrap();
+                    Some(true)
+                });
+                assert_eq!(bounded_status(first).await, None);
+                let next = refresh.run(async { panic!("refresh already in flight") });
+                let complete = async {
+                    tokio::task::yield_now().await;
+                    release.send(()).unwrap();
+                };
+                let (result, ()) = futures_util::future::join(next, complete).await;
+                assert_eq!(result, Some(true));
+                assert_eq!(refresh.run(async { Some(false) }).await, Some(false));
+            });
+    }
+
+    #[test]
     fn quick_panel_status_timeout_is_unknown() {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -184,6 +312,10 @@ pub fn show_main_window(app: AppHandle, project_id: Option<String>) -> Result<()
     main.show().map_err(|e| e.to_string())?;
     main.unminimize().map_err(|e| e.to_string())?;
     main.set_focus().map_err(|e| e.to_string())?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        refresh_sessions(&handle, false).await;
+    });
     if let Some(project_id) = project_id {
         app.emit_to("main", "open-project", project_id)
             .map_err(|e| e.to_string())?;

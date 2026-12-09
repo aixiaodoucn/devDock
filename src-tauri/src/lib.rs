@@ -1214,6 +1214,7 @@ pub fn run() {
         .manage(sqlpad::history::History::default())
         .manage(mysql_direct::history::MysqlHistory::default())
         .manage(log_access::Runtime::default())
+        .manage(tray::SessionRefresh::default())
         .manage(tasks::Runtime::default())
         .manage(StartupLogs::default())
         .setup(|app| {
@@ -1257,7 +1258,8 @@ pub fn run() {
             // 在取得本机实例锁后异步恢复，登录站点不可用不会阻塞窗口启动。
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if log_access::restore_on_startup(handle.clone())
+                let sessions = tray::refresh_sessions(&handle, false).await;
+                if log_access::restore_on_startup(handle.clone(), sessions)
                     .await
                     .is_err()
                 {

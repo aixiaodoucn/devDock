@@ -10,12 +10,12 @@ impl Default for LogRuntime {
 }
 
 impl LogRuntime {
-    pub(crate) async fn connected_snapshot(&self) -> Option<bool> {
-        self.0.connected_snapshot().await
+    pub(crate) async fn refresh_connection(&self) -> Option<bool> {
+        self.0.refresh_connection().await
     }
 
     pub(crate) async fn has_live_session(&self) -> bool {
-        self.0.state.lock().await.session.is_some()
+        self.0.has_live_session().await
     }
     pub async fn login(
         &self,

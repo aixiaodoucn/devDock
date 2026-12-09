@@ -579,7 +579,10 @@ pub async fn log_mcp_status(app: AppHandle, window: WebviewWindow) -> Result<Sta
     Ok(status(guard.server.as_ref()))
 }
 
-pub(crate) async fn restore_on_startup(app: AppHandle) -> Result<()> {
+pub(crate) async fn restore_on_startup(
+    app: AppHandle,
+    sessions: crate::tray::SessionStatuses,
+) -> Result<()> {
     let runtime = app.state::<Runtime>();
     let mut guard = runtime.0.lock().await;
     // 与手动停用、切换账号共用锁，避免延迟到达的恢复重新打开已停用的服务。
@@ -589,7 +592,9 @@ pub(crate) async fn restore_on_startup(app: AppHandle) -> Result<()> {
     {
         return Ok(());
     }
-    enable_locked(&app, &mut guard, true).await.map(|_| ())
+    enable_locked(&app, &mut guard, Some(sessions))
+        .await
+        .map(|_| ())
 }
 
 #[tauri::command]
@@ -625,7 +630,7 @@ async fn set_mcp_enabled(app: &AppHandle, enabled: bool) -> Result<Status> {
     let runtime = app.state::<Runtime>();
     let mut guard = runtime.0.lock().await;
     if enabled {
-        return enable_locked(app, &mut guard, false).await;
+        return enable_locked(app, &mut guard, None).await;
     }
     // 用户显式停用也清理上一次异常退出留下的记录。
     guard.cleanup_pending = true;
@@ -645,7 +650,11 @@ async fn require_mcp_source(
     }
 }
 
-async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> Result<Status> {
+async fn enable_locked(
+    app: &AppHandle,
+    guard: &mut Access,
+    startup_sessions: Option<crate::tray::SessionStatuses>,
+) -> Result<Status> {
     if guard.exiting {
         return Err("工作台正在退出".into());
     }
@@ -658,14 +667,16 @@ async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> 
                 return true;
             }
             let db = app.state::<crate::sqlpad::Runtime>();
-            let sql_ready = if restoring {
-                db.restore_ready().await.unwrap_or(false)
-            } else {
-                db.ready().await
-            };
-            let log_ready = if !restoring
-                && sql_ready
-                && !app.state::<scm::LogRuntime>().has_live_session().await
+            if let Some(sessions) = &startup_sessions {
+                // 启动只使用已验证且仍存在的会话，避免再次请求或触发旧 Cookie 恢复。
+                return (sessions.sqlpad == Some(true) && db.ready().await)
+                    || (sessions.log_scm == Some(true)
+                        && app.state::<scm::LogRuntime>().has_live_session().await)
+                    || (sessions.project_scm == Some(true)
+                        && app.state::<scm::Runtime>().has_live_session().await);
+            }
+            let sql_ready = db.ready().await;
+            let log_ready = if sql_ready && !app.state::<scm::LogRuntime>().has_live_session().await
             {
                 false
             } else {
@@ -697,7 +708,7 @@ async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> 
         guard.publish(server, &LocalStore)?;
         guard.service_lease = Some(service);
         guard.scan_all = prefs.scan_all;
-        if !restoring && !prefs.resume_service {
+        if startup_sessions.is_none() && !prefs.resume_service {
             if let Err(error) = Preferences::set_resume(&tasks::data_dir(app)?, true) {
                 guard.revoke().await?;
                 return Err(error);

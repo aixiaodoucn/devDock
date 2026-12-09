@@ -53,6 +53,8 @@ pub(crate) struct Status {
     remembered: bool,
     password_remembered: bool,
     warning: Option<String>,
+    #[serde(skip)]
+    disconnected_unknown: bool,
 }
 
 struct Session {
@@ -77,33 +79,12 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) async fn connected_snapshot(&self) -> Option<bool> {
-        let slot = self.session.try_lock().ok()?;
-        let probe = slot.as_ref().map(|s| (s.client.clone(), s.root.clone()));
-        let loaded = self.restore_attempted.load(Ordering::Relaxed);
-        drop(slot);
-        let (client, root) = match probe {
-            Some(probe) => probe,
-            None if !loaded => {
-                let Some(value) = self.credentials.load(Entry::LegacyCookie).await.ok()? else {
-                    return Some(false);
-                };
-                match credentials::Jar::restore(&value) {
-                    Ok(session) => (session.client, session.root),
-                    Err(error) if error == AUTH_REQUIRED => return Some(false),
-                    Err(_) => return None,
-                }
-            }
-            None => return Some(false),
-        };
-        // 托盘只探测连接，不读取密码、不更新授权，也不触发重登。
-        match Session::fetch_connections(&client, &root)
-            .await
-            .and_then(|rows| Session::validate_connections(&rows))
-        {
-            Ok(()) => Some(true),
-            Err(error) if error == AUTH_REQUIRED => Some(false),
-            Err(_) => None,
+    pub(crate) async fn refresh_connection(&self) -> Option<bool> {
+        let mut slot = self.session.lock().await;
+        match self.status_locked(&mut slot, true).await {
+            Ok(status) if !status.disconnected_unknown => Some(status.connected),
+            Err(error) if status_rejected(&error) => Some(false),
+            _ => None,
         }
     }
 
@@ -115,11 +96,22 @@ impl Runtime {
     }
 
     // 仅实际状态、启动或查询进入这里；会话锁保证冷启动最多尝试一次。
-    async fn restore_if_needed(&self, slot: &mut Option<Session>) -> Result<Option<Status>> {
-        if slot.is_some() || self.restore_attempted.swap(true, Ordering::Relaxed) {
+    async fn restore_if_needed(
+        &self,
+        slot: &mut Option<Session>,
+        allow_legacy: bool,
+    ) -> Result<Option<Status>> {
+        if slot.is_some() || self.restore_attempted.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let warning = match self.credentials.load(Entry::Password).await {
+        let saved = self.credentials.load(Entry::Password).await;
+        // 自动入口跳过旧 Cookie，保留主动进入设置时的兼容恢复机会。
+        if !allow_legacy && matches!(&saved, Ok(None)) {
+            return Ok(None);
+        }
+        self.restore_attempted.store(true, Ordering::Relaxed);
+        let mut disconnected_unknown = false;
+        let warning = match saved {
             Ok(Some(value)) => {
                 let restored = match PasswordSnapshot::decode(&value) {
                     Ok((saved, root)) => self.restore_password(slot, saved, root).await,
@@ -138,17 +130,24 @@ impl Runtime {
                 Ok(Some(value)) => match credentials::Jar::restore(&value) {
                     Ok(session) => {
                         *slot = Some(session);
-                        return self.refresh_status(slot).await.map(Some);
+                        return self.refresh_status(slot, false).await.map(Some);
                     }
                     Err(_) => self.clear_entry(Entry::LegacyCookie).await,
                 },
                 Ok(None) => None, // 兼容层会跳过历史系统凭据标记。
-                Err(error) => Some(error),
+                Err(error) => {
+                    disconnected_unknown = true;
+                    Some(error)
+                }
             },
-            Err(error) => Some(error),
+            Err(error) => {
+                disconnected_unknown = true;
+                Some(error)
+            }
         };
         let status = Status {
             warning,
+            disconnected_unknown,
             ..Default::default()
         };
         *self.disconnected.lock().await = status.clone();
@@ -191,7 +190,8 @@ impl Runtime {
                     .or(Some(credentials::RESTORE_WARNING.into())),
                 ..Default::default()
             },
-            Err(_) => Status {
+            Err(error) => Status {
+                disconnected_unknown: !status_rejected(&error),
                 password_remembered: true,
                 warning: Some(credentials::RESTORE_WARNING.into()),
                 ..Default::default()
@@ -201,13 +201,17 @@ impl Runtime {
 
     async fn status(&self) -> Result<Status> {
         let mut slot = self.session.lock().await;
-        if let Some(status) = self.restore_if_needed(&mut slot).await? {
-            return Ok(status);
-        }
-        self.refresh_status(&mut slot).await
+        self.status_locked(&mut slot, false).await
     }
 
-    async fn refresh_status(&self, slot: &mut Option<Session>) -> Result<Status> {
+    async fn status_locked(&self, slot: &mut Option<Session>, automatic: bool) -> Result<Status> {
+        if let Some(status) = self.restore_if_needed(slot, !automatic).await? {
+            return Ok(status);
+        }
+        self.refresh_status(slot, automatic).await
+    }
+
+    async fn refresh_status(&self, slot: &mut Option<Session>, automatic: bool) -> Result<Status> {
         let Some(session) = slot.as_mut() else {
             return Ok(self.disconnected.lock().await.clone());
         };
@@ -218,6 +222,15 @@ impl Runtime {
                     self.persist_password(session).await;
                 }
                 Ok(session.status.clone())
+            }
+            // 保存失败的内存密码仍可由原有的主动入口使用。
+            Err(e)
+                if e == AUTH_REQUIRED
+                    && automatic
+                    && session.password.is_some()
+                    && !session.status.password_remembered =>
+            {
+                Err(e)
             }
             Err(e) if e == AUTH_REQUIRED => match self.recover_expired(slot).await {
                 Ok(session) => Ok(session.status.clone()),
@@ -254,7 +267,8 @@ impl Runtime {
                 }
                 Err(e) if e == AUTH_REQUIRED => self.forget().await,
                 // 临时故障不删除已保存凭据；本次运行仍不会重复尝试冷启动。
-                Err(_) => {
+                Err(error) => {
+                    disconnected.disconnected_unknown = !status_rejected(&error);
                     disconnected.password_remembered = password_remembered;
                     disconnected.warning = Some(credentials::RESTORE_WARNING.into());
                     None
@@ -366,6 +380,13 @@ fn root_url(input: &str) -> Result<Url> {
         return Err("请输入不含凭据、查询参数或页面路径的 SQLPad HTTPS 根地址".into());
     }
     Ok(url)
+}
+
+fn status_rejected(error: &str) -> bool {
+    matches!(
+        error,
+        AUTH_REQUIRED | REQUEST_REJECTED | "SQLPad 请求失败（HTTP 403）"
+    )
 }
 
 async fn json_response(mut response: Response) -> Result<Value> {
@@ -847,19 +868,11 @@ mod tests {
             session.pending_default = Some("test".into());
             let runtime = Runtime::default();
             *runtime.session.lock().await = Some(session);
-            assert_eq!(runtime.connected_snapshot().await, Some(true));
-            assert!(runtime
-                .session
-                .lock()
-                .await
-                .as_ref()
-                .unwrap()
-                .status
-                .allowed_ids
-                .is_empty());
-            assert!(runtime.restore_ready().await.unwrap());
-            assert_eq!(runtime.connected_snapshot().await, Some(false));
-            assert!(runtime.session.lock().await.is_some());
+            assert_eq!(runtime.refresh_connection().await, Some(true));
+            assert!(runtime.ready().await);
+            assert_eq!(runtime.refresh_connection().await, Some(true));
+            assert_eq!(runtime.refresh_connection().await, Some(false));
+            assert!(runtime.session.lock().await.is_none());
         });
         worker.join().unwrap();
     }
@@ -901,6 +914,98 @@ mod tests {
             }
         });
         (root, worker)
+    }
+
+    #[test]
+    fn automatic_refresh_skips_legacy_cookie_and_respects_logout() {
+        tauri::async_runtime::block_on(async {
+            let runtime = Runtime::default();
+            runtime.credentials.fixture.write().unwrap().cookie = Some("legacy fixture".into());
+            let busy = runtime.session.lock().await;
+            let refresh = runtime.refresh_connection();
+            futures_util::pin_mut!(refresh);
+            assert!(futures_util::poll!(refresh.as_mut()).is_pending());
+            drop(busy);
+            assert_eq!(refresh.await, Some(false));
+            assert!(!runtime.restore_attempted.load(Ordering::Relaxed));
+            assert!(runtime.credentials.fixture.read().unwrap().cookie.is_some());
+            runtime.status().await.unwrap();
+            assert!(runtime.restore_attempted.load(Ordering::Relaxed));
+            assert!(runtime.credentials.fixture.read().unwrap().cookie.is_none());
+
+            runtime.logout().await;
+            runtime
+                .credentials
+                .fixture
+                .write()
+                .unwrap()
+                .fail_load_password = true;
+            assert_eq!(runtime.refresh_connection().await, Some(false));
+        });
+    }
+
+    #[test]
+    fn automatic_refresh_only_recovers_expired_sessions_with_remembered_passwords() {
+        for remember in [false, true] {
+            let mut steps = vec![
+                ("GET /api/connections/", "200 OK", CATALOG),
+                ("GET /api/connections/", "401 Unauthorized", ""),
+            ];
+            if remember {
+                steps.extend([
+                    ("POST /api/signin", "200 OK", "{}"),
+                    ("GET /api/connections/", "200 OK", CATALOG),
+                ]);
+            }
+            let (root, worker) = mock_api(steps);
+            tauri::async_runtime::block_on(async {
+                let runtime = mock_expiring_runtime(root, remember);
+                let args = serde_json::json!({"table":"demo","columns":["name"]});
+                let prepared = runtime
+                    .prepare("prod_db_query_readonly", &args)
+                    .await
+                    .unwrap();
+                assert_eq!(runtime.refresh_connection().await, Some(true));
+                assert_eq!(runtime.refresh_connection().await, Some(remember));
+                let expected = if remember { "DB_STALE" } else { AUTH_REQUIRED };
+                assert_eq!(runtime.execute(prepared).await.unwrap_err(), expected);
+                if remember {
+                    let slot = runtime.session.lock().await;
+                    let status = &slot.as_ref().unwrap().status;
+                    assert_eq!(status.allowed_ids, ["db"]);
+                    assert_eq!(status.selected_id.as_deref(), Some("db"));
+                }
+                runtime.logout().await;
+                assert_eq!(runtime.refresh_connection().await, Some(false));
+            });
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn automatic_refresh_reports_rejection_and_transient_recovery_failure_separately() {
+        for (response, expected) in [("403 Forbidden", Some(false)), ("503 Unavailable", None)] {
+            let (root, worker) = mock_api(vec![
+                ("GET /api/connections/", "401 Unauthorized", ""),
+                ("POST /api/signin", response, ""),
+            ]);
+            tauri::async_runtime::block_on(async {
+                let runtime = mock_expiring_runtime(root, true);
+                assert_eq!(runtime.refresh_connection().await, expected);
+                assert_eq!(runtime.refresh_connection().await, expected);
+                assert_eq!(
+                    runtime
+                        .credentials
+                        .fixture
+                        .read()
+                        .unwrap()
+                        .password
+                        .is_some(),
+                    expected.is_none()
+                );
+            });
+            worker.join().unwrap();
+        }
     }
 
     #[test]
@@ -969,6 +1074,7 @@ mod tests {
             ("POST /api/signin", "200 OK", "{}"),
             ("GET /api/connections/", "200 OK", CATALOG),
             ("GET /api/connections/", "401 Unauthorized", ""),
+            ("GET /api/connections/", "401 Unauthorized", ""),
             ("POST /api/signin", "200 OK", "{}"),
             ("GET /api/connections/", "200 OK", CATALOG),
         ]);
@@ -988,6 +1094,7 @@ mod tests {
                 .unwrap()
                 .password
                 .is_none());
+            assert_eq!(runtime.refresh_connection().await, Some(false));
             let restored = runtime.status().await.unwrap();
             assert!(restored.connected && !restored.password_remembered);
             assert_eq!(restored.warning.as_deref(), Some(credentials::SAVE_WARNING));
@@ -1030,9 +1137,8 @@ mod tests {
                 fixture.cookie = Some("legacy fixture would be cleared if accessed".into());
                 fixture.fail_load_password = true;
             }
-            // 托盘不读取密码，也不消耗实际查询的一次恢复机会。
-            assert_eq!(runtime.connected_snapshot().await, None);
             assert!(!runtime.restore_attempted.load(Ordering::Relaxed));
+            assert_eq!(runtime.refresh_connection().await, None);
             assert!(runtime.list_allowed_connections().await.is_err());
             assert!(runtime.restore_attempted.load(Ordering::Relaxed));
             runtime

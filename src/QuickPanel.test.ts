@@ -259,6 +259,11 @@ describe('菜单栏快捷弹框', () => {
       const open = () => handlers.get('quick-panel-opened')?.({ payload: null });
       open();
       await flush();
+      for (const name of ['项目 SCM', '日志 SCM', 'SQLPad']) {
+        const dot = panel.root.querySelector(`[aria-label="${name}：状态未知"]`);
+        expect(dot).not.toBeNull();
+        expect(dot?.classList.contains('offline')).toBe(false);
+      }
       await toggleFirstProject(panel.root);
       expect(panel.root.querySelector<HTMLButtonElement>('.quick-action')?.disabled).toBe(false);
       open();
@@ -266,6 +271,9 @@ describe('菜单栏快捷弹框', () => {
       finish({ mcp: false, projectScm: false, logScm: false, sqlpad: false, mysqlDirect: false });
       await flush();
       expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(5);
+      for (const name of ['项目 SCM', '日志 SCM', 'SQLPad']) {
+        expect(panel.root.querySelector(`[aria-label="${name}：已登录"].online`)).not.toBeNull();
+      }
     } finally {
       panel.dispose();
     }
