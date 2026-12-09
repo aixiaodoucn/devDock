@@ -781,7 +781,7 @@ function connectionChanged(status: ScmStatus) {
   for (const [id, snapshot] of props.pageCache ?? []) {
     if (snapshot.session !== sessionKey) props.pageCache?.delete(id);
   }
-  // 项目 SCM 会话由偏好设置维护，工作台只消费会话状态。
+  // 项目 SCM 会话由设置维护，工作台只消费会话状态。
   ++generation;
   invalidateRepositoryRefresh();
   activity.value = '';
@@ -1105,7 +1105,7 @@ onMounted(() => {
       }
     })
     .catch(() => {
-      if (!disposed) error.value = '无法检查项目 SCM 登录状态，请在偏好设置中刷新状态。';
+      if (!disposed) error.value = '无法检查项目 SCM 登录状态，请在设置中刷新状态。';
     })
     .finally(() => {
       if (!disposed) checkingProjectSession.value = false;
@@ -1165,8 +1165,8 @@ onBeforeUnmount(() => {
     <p v-if="activity" role="status">{{ activity }}…</p>
     <p v-else-if="editProject?.saving" role="status">正在保存 SCM 项目…</p>
     <p v-if="desktop && !connected && !checkingProjectSession" class="hint">
-      {{ sessionExpired ? '项目 SCM 会话已过期' : '项目 SCM 尚未连接' }}，请前往「偏好设置 → MCP
-      服务 → 连接与权限」中的「项目 SCM 登录」。
+      {{ sessionExpired ? '项目 SCM 会话已过期' : '项目 SCM 尚未连接' }}，请前往「设置 → 连接与工具
+      → 连接与权限」中的「项目 SCM 登录」。
       <button type="button" class="button small tone-change" @click="emit('openProjectScm')">
         去登录
       </button>

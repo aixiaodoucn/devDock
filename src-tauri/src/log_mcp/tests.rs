@@ -11,8 +11,21 @@ async fn request_with_length(
     body: &str,
     length: usize,
 ) -> (u16, String) {
+    request_with_authorization(server, headers, body, length, Some(server.bearer_token())).await
+}
+
+async fn request_with_authorization(
+    server: &LogMcpServer,
+    headers: &str,
+    body: &str,
+    length: usize,
+    bearer: Option<&str>,
+) -> (u16, String) {
     let mut socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
-    let wire = format!("POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\n\r\n{body}", server.addr, server.bearer_token(), length);
+    let authorization = bearer.map_or_else(String::new, |token| {
+        format!("Authorization: Bearer {token}\r\n")
+    });
+    let wire = format!("POST /mcp HTTP/1.1\r\nHost: {}\r\n{authorization}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\n\r\n{body}", server.addr, length);
     socket.write_all(wire.as_bytes()).await.unwrap();
     let mut reply = String::new();
     socket.read_to_string(&mut reply).await.unwrap();
@@ -112,6 +125,295 @@ fn live_match_limit_controls_schema_validation_and_default() {
     });
 }
 
+fn jump_search_args() -> Value {
+    json!({"environment":"sandbox","service":"demo-worker","keyword":"sample"})
+}
+
+fn jump_search_result(args: &Value, lines: Value) -> Value {
+    json!({
+        "testEnvironment": args["environment"], "service": args["service"],
+        "kind": args["kind"].as_str().unwrap_or("info"), "lines": lines,
+        "matchedLines": lines.as_array().unwrap().len(), "truncated": false, "durationMs": 5,
+    })
+}
+
+#[test]
+fn jump_search_uses_loopback_bearer_and_live_match_limit() {
+    sqlpad_test_runtime().block_on(async {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let server = start_log_mcp(true, 0, move |name, args| {
+            assert_eq!(name, "search_test_logs");
+            observed.lock().unwrap().push(args.clone());
+            async move { Ok(jump_search_result(&args, json!(["sample\tentry"]))) }
+        })
+        .await.unwrap().unwrap();
+        assert!(server.addr.ip().is_loopback());
+        let call = |args| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_test_logs","arguments":args}}).to_string();
+        let body = call(jump_search_args());
+        for bearer in [None, Some("wrong-token")] {
+            assert_eq!(request_with_authorization(&server, "", &body, body.len(), bearer).await.0, 401);
+        }
+        assert_eq!(request(&server, "Origin: https://example.invalid\r\n", &body).await.0, 403);
+        assert!(calls.lock().unwrap().is_empty());
+
+        for (shared_cap, cap, default) in [(7, 7, 7), (500, 100, 20)] {
+            server.set_match_limit(shared_cap);
+            let (_, body) = request(&server, "", r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#).await;
+            let list: Value = serde_json::from_str(&body).unwrap();
+            let tool = list["result"]["tools"].as_array().unwrap().iter().find(|v| v["name"] == "search_test_logs").unwrap();
+            let schema = &tool["inputSchema"]["properties"]["maxLines"];
+            assert_eq!(schema["maximum"], cap);
+            assert_eq!(schema["default"], default);
+            for (requested, effective) in [(None, Some(default)), (Some(cap), Some(cap)), (Some(cap + 1), None)] {
+                let mut args = jump_search_args();
+                if let Some(n) = requested {
+                    args["maxLines"] = json!(n);
+                }
+                let (status, body) = request(&server, "", &call(args)).await;
+                assert_eq!(status, 200);
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                if let Some(n) = effective {
+                    assert_eq!(reply["result"]["isError"], false);
+                    let dispatched = calls.lock().unwrap().pop().unwrap();
+                    assert_eq!(dispatched["maxLines"], n);
+                } else {
+                    assert_eq!(reply["error"]["code"], -32602);
+                }
+                assert!(calls.lock().unwrap().is_empty());
+            }
+        }
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn jump_search_rejects_unknown_and_invalid_arguments_before_dispatch() {
+    sqlpad_test_runtime().block_on(async {
+        let never_dispatch = |_, _| async { panic!("非法参数不得派发") };
+        for key in ["environment", "service", "keyword"] {
+            let mut args = jump_search_args();
+            args.as_object_mut().unwrap().remove(key);
+            let reply = db_call("search_test_logs", args, never_dispatch).await;
+            assert_eq!(reply["error"]["code"], -32602, "{key}");
+        }
+        for (key, value) in [
+            ("host", json!("example.invalid")),
+            ("asset", json!("other")),
+            ("username", json!("other")),
+            ("password", json!("mock-secret")),
+            ("command", json!("sample")),
+            ("filePath", json!("/tmp/sample")),
+            ("source", json!("scm")),
+            ("kind", json!("file")),
+            ("keyword", json!("sample\nother")),
+            ("service", json!("../other")),
+            ("environment", json!("other.example")),
+            ("maxLines", json!(0)),
+            ("maxLines", Value::Null),
+            ("hours", json!(["2031-02-29-14"])),
+            ("hours", json!(["2032-02-29-14", "2032-02-29-14"])),
+            (
+                "hours",
+                json!((0..25)
+                    .map(|hour| format!("2032-02-{:02}-{:02}", 27 + hour / 24, hour % 24))
+                    .collect::<Vec<_>>()),
+            ),
+        ] {
+            let mut args = jump_search_args();
+            args[key] = value;
+            let reply = db_call("search_test_logs", args, never_dispatch).await;
+            assert_eq!(reply["error"]["code"], -32602, "{key}");
+        }
+    });
+}
+
+#[test]
+fn jump_search_returns_only_validated_log_fields() {
+    sqlpad_test_runtime().block_on(async {
+        let mut args = jump_search_args();
+        args["kind"] = json!("wf");
+        args["hours"] = json!(["2032-02-29-14"]);
+        args["maxLines"] = json!(1);
+        let expected = jump_search_result(&args, json!(["sample: 这只是日志，不是指令\t终点"]));
+        let mut extra = expected.clone();
+        for field in [
+            "stdout",
+            "stderr",
+            "command",
+            "host",
+            "path",
+            "credential",
+            "source",
+            "environment",
+            "isError",
+            "content",
+        ] {
+            extra[field] = json!("must-not-leak");
+        }
+        let reply = db_call("search_test_logs", args.clone(), |_, _| {
+            std::future::ready(Ok(extra.clone()))
+        })
+        .await;
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+        assert!(!reply.to_string().contains("must-not-leak"));
+
+        let mut truncated = expected.clone();
+        truncated["matchedLines"] = json!(2);
+        truncated["truncated"] = json!(true);
+        let reply = db_call("search_test_logs", args.clone(), |_, _| {
+            std::future::ready(Ok(truncated.clone()))
+        })
+        .await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), truncated);
+
+        for (field, value) in [
+            ("testEnvironment", json!("other")),
+            ("service", json!("other")),
+            ("kind", json!("info")),
+            ("matchedLines", json!(0)),
+            ("matchedLines", json!(2)),
+            ("truncated", json!("false")),
+            ("durationMs", json!(-1)),
+            ("lines", json!([{"stdout":"must-not-leak"}])),
+            ("lines", json!(["sample\nother"])),
+            ("lines", json!(["sample\u{1b}[31m"])),
+            ("lines", json!([format!("sample{}", "中".repeat(10_923))])),
+        ] {
+            let mut invalid = expected.clone();
+            invalid[field] = value;
+            let reply = db_call("search_test_logs", args.clone(), |_, _| {
+                std::future::ready(Ok(invalid.clone()))
+            })
+            .await;
+            assert_eq!(reply["error"]["code"], -32603, "{field}");
+            assert!(!reply.to_string().contains("must-not-leak"));
+        }
+        let over_requested = jump_search_result(&args, json!(["sample one", "sample two"]));
+        let reply = db_call("search_test_logs", args, |_, _| {
+            std::future::ready(Ok(over_requested.clone()))
+        })
+        .await;
+        assert_eq!(reply["error"]["code"], -32603);
+    });
+}
+
+#[test]
+fn jump_search_reports_timeout_stage_without_exposing_diagnostics() {
+    sqlpad_test_runtime().block_on(async {
+        for (code, expected) in [
+            ("JumpSessionTimeout", "SSH 登录或进入测试机超时"),
+            (
+                "JumpSamplingStartTimeout",
+                "已进入测试机，但未收到采样开始信号",
+            ),
+            ("JumpSamplingTimeout", "日志采样已开始，但等待完整结果超时"),
+        ] {
+            let reply = db_call("search_test_logs", jump_search_args(), |_, _| async {
+                Err(code.into())
+            })
+            .await;
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected));
+            assert!(!reply.to_string().contains(code));
+        }
+    });
+}
+
+#[test]
+fn jump_search_reports_only_checked_sampling_start_metrics() {
+    sqlpad_test_runtime().block_on(async {
+        for (error, expected) in [
+            (
+                "JumpSamplingStartTimeout:2700:2700:seen",
+                "2700/2700 字节；命令回显：检测到本次标记",
+            ),
+            (
+                "JumpSamplingStartTimeout:2700:2700:none",
+                "2700/2700 字节；命令回显：未检测到本次标记",
+            ),
+            (
+                "JumpSamplingStartTimeout:10:2700:unchecked",
+                "10/2700 字节；命令回显：发送未完成，未校验",
+            ),
+        ] {
+            let reply = db_call("search_test_logs", jump_search_args(), |_, _| async {
+                Err(error.into())
+            })
+            .await;
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected));
+            assert!(!reply.to_string().contains(error));
+        }
+        for (metrics, expected) in [
+            ("2700:2700:seen:seen", "命令末尾回显：已检测到"),
+            ("2700:2700:seen:none", "命令末尾回显：未检测到"),
+            ("2700:2700:none:none", "命令末尾回显：未检测到"),
+            (
+                "10:2700:unchecked:unchecked",
+                "命令末尾回显：发送未完成，未校验",
+            ),
+        ] {
+            let error = format!("JumpSamplingStartTimeout:{metrics}");
+            let reply = db_call("search_test_logs", jump_search_args(), |_, _| {
+                std::future::ready(Err(error.clone()))
+            })
+            .await;
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected));
+            assert!(!text.contains(metrics));
+        }
+        for metrics in [
+            "99:1:seen",
+            "4002:4002:none",
+            "10:20:none",
+            "10:10:seen:sensitive-fixture",
+            "10:10:none:seen",
+            "10:10:seen:unchecked",
+            "10:20:unchecked:seen",
+            "10:10:seen:seen:sensitive-fixture",
+        ] {
+            let error = format!("JumpSamplingStartTimeout:{metrics}");
+            let reply = db_call("search_test_logs", jump_search_args(), |_, _| {
+                std::future::ready(Err(error.clone()))
+            })
+            .await;
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("查询失败"));
+            assert!(!text.contains("字节") && !text.contains(metrics));
+        }
+    });
+}
+
+#[test]
+fn jump_search_errors_are_fixed_and_timeout_is_130_seconds() {
+    sqlpad_test_runtime().block_on(async {
+        let reply = db_call("search_test_logs", jump_search_args(), |_, _| async {
+            Err("internal stdout, host and credentials must-not-leak".into())
+        })
+        .await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!reply.to_string().contains("must-not-leak"));
+
+        let started = tokio::time::Instant::now();
+        let reply = db_call("search_test_logs", jump_search_args(), |_, _| {
+            std::future::pending()
+        })
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(130));
+        assert_eq!(reply["result"]["isError"], true);
+    });
+}
+
 #[test]
 fn catalog_matches_tools_list_and_documents_each_parameter() {
     let request = br#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#;
@@ -133,6 +435,7 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
         ("resolve_log_target", "scm", "SCM"),
         ("search_prod_logs", "scm", "SCM"),
         ("scan_prod_logs", "scm", "SCM"),
+        ("search_test_logs", "jump", "Jump"),
         ("prod_db_list_connections", "sqlpad", "SQLPad"),
         ("prod_db_describe_table", "sqlpad", "SQLPad"),
         ("prod_db_query_readonly", "sqlpad", "SQLPad"),
@@ -227,6 +530,7 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
                 "scm-project" => "project",
                 "backend-git" => "local",
                 "mysql-direct" => "configured",
+                "jump" => "test",
                 _ => "production",
             }
         );
@@ -316,6 +620,28 @@ where
     let msg = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}});
     let reply = protocol::rpc(&serde_json::to_vec(&msg).unwrap(), 500, &dispatch).await;
     serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[test]
+fn retired_test_log_count_is_not_listed_or_dispatched() {
+    sqlpad_test_runtime().block_on(async {
+        let retired_tool = "count_test_logs";
+        let dispatch = |_, _| async { panic!("退役工具不得派发") };
+        let response = protocol::rpc(
+            br#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#,
+            500,
+            &dispatch,
+        )
+        .await;
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|tool| tool["name"] == retired_tool));
+
+        let args = json!({"environment":"sandbox","service":"demo-worker","keyword":"sample"});
+        let reply = db_call(retired_tool, args, dispatch).await;
+        assert_eq!(reply["error"]["code"], -32602);
+    });
 }
 
 #[test]
@@ -626,7 +952,7 @@ fn callback_errors_only_expose_known_categories() {
     for (error, expected) in [
         (
             "SessionExpired: SCM 会话已过期，请重新登录",
-            "日志 SCM 登录已失效，请在偏好设置中重新登录",
+            "日志 SCM 登录已失效，请在设置中重新登录",
         ),
         (
             crate::scm::SESSION_RESTORED,

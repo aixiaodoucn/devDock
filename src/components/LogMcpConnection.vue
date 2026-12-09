@@ -29,7 +29,7 @@ async function request(action: 'status' | 'enable' | 'disable' | 'token') {
   error.value = '';
   visibleToken.value = '';
   try {
-    // 凭据仅在主动显示时读取，隐藏或离开偏好设置即清除。
+    // 凭据仅在主动显示时读取，隐藏或离开设置即清除。
     if (action === 'token') {
       const token = await api.logMcpToken();
       if (active) visibleToken.value = token;
@@ -110,7 +110,7 @@ onBeforeUnmount(() => {
           status ? (status.enabled ? '已启用' : '已停用') : pending ? '正在检查…' : '状态未知'
         }}</span>
         <button
-          class="button small"
+          class="button small status-refresh"
           type="button"
           :disabled="pending || clientBusy.claude || clientBusy.codex"
           @click="refresh"
@@ -120,7 +120,7 @@ onBeforeUnmount(() => {
         <button
           v-if="status"
           class="button small"
-          :class="status.enabled ? 'negative' : 'positive'"
+          :class="status.enabled ? 'negative' : 'primary'"
           type="button"
           :disabled="pending"
           @click="request(status.enabled ? 'disable' : 'enable')"
@@ -146,7 +146,7 @@ onBeforeUnmount(() => {
           <small v-if="!clientBusy[client]">{{ clientStatus[client]?.message }}</small>
           <button
             v-if="clientStatus[client]?.state === 'available'"
-            class="button small positive"
+            class="button small primary"
             type="button"
             :disabled="clientBusy[client]"
             @click="updateClient(client, 'connect')"

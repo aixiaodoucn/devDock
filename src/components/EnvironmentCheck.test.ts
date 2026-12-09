@@ -159,7 +159,7 @@ describe('环境体检', () => {
     const panel = await mount();
     expect(panel.button('检查中').disabled).toBe(true);
     panel.button('编辑项目').click();
-    panel.button('偏好设置').click();
+    panel.button('设置').click();
     expect(panel.edit).toHaveBeenCalledOnce();
     expect(panel.preferences).toHaveBeenCalledOnce();
     panel.button('关闭').click();

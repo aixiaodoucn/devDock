@@ -61,6 +61,10 @@ afterEach(() => {
   app.unmount();
   root.remove();
 });
+it('在标题栏中把新增连接放在刷新状态之后', () => {
+  const refresh = root.querySelector('header [aria-label="刷新 MySQL 直连状态"]');
+  expect(refresh?.nextElementSibling).toBe(button('新增连接'));
+});
 it('新增默认禁用且记住密码，取消勾选后保存只提交配置', async () => {
   button('新增连接').click();
   await nextTick();

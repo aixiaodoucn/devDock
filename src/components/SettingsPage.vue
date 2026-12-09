@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Palette,
   Check,
+  CircleHelp,
 } from 'lucide-vue-next';
 import type { Settings, Tools, ThemeName } from '../types';
 import { NODE_MANAGER_LABELS, THEME_OPTIONS } from '../types';
@@ -21,7 +22,9 @@ import SqlpadConnection from './SqlpadConnection.vue';
 import MysqlDirectConnection from './MysqlDirectConnection.vue';
 import SqlpadExecutionHistory from './SqlpadExecutionHistory.vue';
 import ScmExecutionHistory from './ScmExecutionHistory.vue';
+import JumpLogs from './JumpLogs.vue';
 import McpToolCatalog from './McpToolCatalog.vue';
+import HelpPage from './HelpPage.vue';
 import PathInput from './PathInput.vue';
 import AiToolsEditor from './AiToolsEditor.vue';
 import { isWindows } from '../platform';
@@ -56,17 +59,23 @@ const NOTIFICATION_MODES = {
   off: '关闭通知',
 } satisfies Record<Settings['taskNotifications'], string>;
 const SCM_HISTORY_TABS = [
-  { id: 'log', label: 'SCM 生产日志查询' },
-  { id: 'project', label: 'SCM 项目变更' },
+  { id: 'project', label: 'SCM项目记录', title: 'SCM 项目变更' },
+  { id: 'log', label: 'SCM日志记录', title: 'SCM 生产日志查询' },
 ] as const;
 const MCP_TABS = [
   { id: 'connections', label: '连接与权限' },
   { id: 'catalog', label: '工具目录' },
-  { id: 'history', label: 'SQLPad 执行记录' },
-  { id: 'mysql-history', label: 'MySQL 直连执行记录' },
+  { id: 'history', label: 'SQLPad记录' },
+  { id: 'mysql-history', label: 'MySQL直连记录' },
   ...SCM_HISTORY_TABS,
+  { id: 'jump', label: 'Jump日志记录' },
 ] as const;
 const mcpTab = ref<(typeof MCP_TABS)[number]['id']>(MCP_TABS[0].id);
+const jumpConnection = ref<InstanceType<typeof JumpLogs>>();
+function openJumpConnection() {
+  mcpTab.value = 'connections';
+  void nextTick(() => jumpConnection.value?.$el.focus());
+}
 function navigateMcpTabs(event: KeyboardEvent) {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
@@ -80,11 +89,12 @@ function navigateMcpTabs(event: KeyboardEvent) {
     ?.focus();
 }
 const SETTINGS_SECTIONS = [
-  { id: 'mcp', label: 'MCP 服务', icon: Plug },
+  { id: 'mcp', label: '连接与工具', icon: Plug },
   { id: 'tools', label: '开发工具', icon: SlidersHorizontal },
   { id: 'commands', label: '终端命令', icon: Terminal },
   { id: 'backup', label: '配置随你迁移', icon: ShieldCheck },
   { id: 'appearance', label: '外观主题', icon: Palette },
+  { id: 'help', label: '使用帮助', icon: CircleHelp },
 ] as const;
 const activeSection = ref<(typeof SETTINGS_SECTIONS)[number]['id']>(props.initialSection ?? 'mcp');
 const projectScm = ref<InstanceType<typeof ScmConnection>>();
@@ -240,14 +250,14 @@ watch(
   <section class="settings-page">
     <div class="page-heading">
       <div>
-        <div class="eyebrow">偏好设置</div>
+        <div class="eyebrow">设置</div>
         <h1>让工具适应你的习惯<span class="heading-dot">.</span></h1>
         <p>配置本机开发环境，备份你的工作台。</p>
       </div>
       <SlidersHorizontal :size="32" class="heading-icon" />
     </div>
     <div class="preferences-layout">
-      <nav class="preferences-nav" aria-label="偏好设置分类">
+      <nav class="preferences-nav" aria-label="设置分类">
         <button
           v-for="item in SETTINGS_SECTIONS"
           :key="item.id"
@@ -267,7 +277,7 @@ watch(
           @submit.prevent="saveDraft"
         >
           <div class="settings-tools-grid">
-            <section v-show="activeSection === 'tools'" class="panel">
+            <section v-show="activeSection === 'tools'" class="panel development-tools">
               <div class="panel-heading">
                 <div>
                   <h2>开发工具</h2>
@@ -532,7 +542,7 @@ watch(
           <template v-if="desktop">
             <div
               role="tablist"
-              aria-label="MCP 服务视图"
+              aria-label="连接与工具视图"
               class="mcp-tabs"
               @keydown="navigateMcpTabs"
             >
@@ -574,7 +584,19 @@ watch(
               :aria-labelledby="`mcp-${tab.id}-tab`"
               :hidden="mcpTab !== tab.id"
             >
-              <ScmExecutionHistory v-if="mcpTab === tab.id" :kind="tab.id" :label="tab.label" />
+              <ScmExecutionHistory v-if="mcpTab === tab.id" :kind="tab.id" :label="tab.title" />
+            </section>
+            <section
+              role="tabpanel"
+              id="mcp-jump-panel"
+              aria-labelledby="mcp-jump-tab"
+              :hidden="mcpTab !== 'jump'"
+            >
+              <JumpLogs
+                v-if="mcpTab === 'jump'"
+                view="logs"
+                @open-connection="openJumpConnection"
+              />
             </section>
             <section
               role="tabpanel"
@@ -601,17 +623,19 @@ watch(
                   <SqlpadConnection />
                 </div>
                 <MysqlDirectConnection />
+                <JumpLogs ref="jumpConnection" view="connection" tabindex="-1" />
                 <LogMcpConnection :key="logSessionRevision" />
               </div>
             </section>
           </template>
           <section v-else class="panel">
-            <h2>MCP 服务</h2>
+            <h2>连接与工具</h2>
             <p>
               请在 Dev Dock 桌面主窗口配置项目 SCM、生产日志 SCM、SQLPad、MySQL 直连和 MCP 客户端。
             </p>
           </section>
         </div>
+        <HelpPage v-if="activeSection === 'help'" class="settings-help" />
         <section
           v-if="activeSection === 'appearance'"
           class="appearance-section"
@@ -703,28 +727,41 @@ watch(
 .preferences-content {
   min-width: 0;
 }
-/* 颜色按操作含义区分；仅影响 MCP 页，不改变共享登录组件在其他页面的外观。 */
-.mcp-settings :deep(.button:not(.primary)) {
-  --action-text: var(--accent-text);
-  --action-fill: var(--accent-soft);
-  --action-border: var(--accent-border);
-  color: var(--action-text);
-  background: var(--action-fill);
-  border-color: var(--action-border);
+.settings-help.help-page {
+  padding: 0;
 }
-.mcp-settings :deep(.button.positive) {
-  --action-text: var(--success-text);
-  --action-fill: var(--success-soft);
-  --action-border: color-mix(in srgb, var(--success-text) 32%, var(--paper));
+.development-tools :deep(:is(.button, .icon-button):not(.primary, :disabled)) {
+  color: var(--accent-text);
+  border: 1px solid var(--accent);
+  background: var(--paper);
 }
-.mcp-settings :deep(.button.negative) {
-  --action-text: var(--danger);
-  --action-fill: var(--danger-soft);
-  --action-border: var(--danger-border);
+.development-tools :deep(:is(.button, .icon-button):not(.primary, :disabled):hover) {
+  background: var(--accent-soft);
 }
-.mcp-settings :deep(.button:not(.primary):hover:not(:disabled)) {
-  background: color-mix(in srgb, var(--action-text) 9%, var(--action-fill));
-  border-color: var(--action-text);
+/* MCP 次按钮使用中性色，选中的连接沿用自身的主题配色。 */
+.mcp-settings :deep(.button:where(:not(.primary, .danger, .negative, [aria-pressed='true']))) {
+  color: var(--ink);
+  background: var(--paper);
+}
+.mcp-settings
+  :deep(
+    .button:where(:not(.primary, .danger, .negative, [aria-pressed='true'])):hover:not(:disabled)
+  ) {
+  background: var(--surface-subtle);
+  border-color: var(--accent-border);
+}
+.mcp-settings :deep(.button.status-refresh:not(:disabled)) {
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+/* 退出、停用、删除等操作在 MCP 设置中统一使用红色描边。 */
+.mcp-settings :deep(.button:is(.danger, .negative)) {
+  color: var(--danger);
+  background: var(--paper);
+  border-color: var(--danger);
+}
+.mcp-settings :deep(.button:is(.danger, .negative):hover:not(:disabled)) {
+  background: var(--danger-soft);
 }
 .mcp-settings :deep(.button:disabled) {
   color: var(--muted);

@@ -250,7 +250,7 @@ describe('Node 项目版本选择', () => {
         expect(dialog.root.querySelector('[aria-label="选择版本数据目录"]')).toBeNull();
         expect(dialog.root.textContent).toContain('公共环境模式');
         expect(dialog.root.textContent).toContain(dir);
-        expect(dialog.root.textContent).toContain('偏好设置');
+        expect(dialog.root.textContent).toContain('管理器和目录请到设置修改');
         await dialog.select(version.version);
         expect(await dialog.submit()).toMatchObject({
           nodeManager: 'inherit',
@@ -365,7 +365,7 @@ describe('Node 项目版本选择', () => {
       expect(dialog.root.querySelector('#project-node-manager')).toBeNull();
       expect(dialog.root.querySelector('#project-node-version')).toBeNull();
       expect(dialog.root.textContent).toContain('v18.20.8（本机未检测到）');
-      expect(dialog.root.textContent).toContain('请到偏好设置配置');
+      expect(dialog.root.textContent).toContain('请到设置配置');
       expect(await dialog.submit()).toMatchObject(project);
     } finally {
       dialog.dispose();

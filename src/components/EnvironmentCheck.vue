@@ -166,7 +166,7 @@ onUnmounted(() => {
                   class="button small"
                   @click="emit('settings')"
                 >
-                  偏好设置
+                  设置
                 </button>
               </div>
             </li>
@@ -176,7 +176,7 @@ onUnmounted(() => {
       </div>
       <footer class="modal-footer environment-footer">
         <button class="button" @click="emit('edit')">编辑项目</button
-        ><button class="button" @click="emit('settings')">偏好设置</button
+        ><button class="button" @click="emit('settings')">设置</button
         ><button
           class="button primary"
           :disabled="!desktop || checking || authorizing"

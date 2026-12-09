@@ -54,7 +54,9 @@ impl Access {
     pub(crate) async fn disable_and_forget(&mut self, app: &AppHandle) -> Result<()> {
         // 即使无法写入偏好，也先终止本次监听，不让旧账号继续访问。
         let saved = tasks::data_dir(app).and_then(|dir| Preferences::set_resume(&dir, false));
-        self.revoke().await?;
+        let revoked = self.revoke().await;
+        crate::jump::close_sessions(app);
+        revoked?;
         saved
     }
     pub async fn revoke(&mut self) -> Result<()> {
@@ -330,6 +332,9 @@ async fn dispatch(
     }
     if log_mcp::is_mysql(tool) {
         return while_service_active(lease, crate::mysql_direct::call(&app, tool, &args)).await;
+    }
+    if tool == "search_test_logs" {
+        return while_service_active(lease, crate::jump::mcp_search(app, args)).await;
     }
     if tool == "prod_db_list_connections" {
         return while_service_active(lease, async {
@@ -636,7 +641,7 @@ async fn require_mcp_source(
     if mysql_enabled || other_ready.await {
         Ok(())
     } else {
-        Err("请先为 MySQL 直连保存可用密码并启用连接、登录项目或日志 SCM，或登录 SQLPad 并选定只读连接".into())
+        Err("请先配置可用的 Jump 登录和测试环境绑定、为 MySQL 直连保存可用密码并启用连接、登录项目或日志 SCM，或登录 SQLPad 并选定只读连接".into())
     }
 }
 
@@ -648,6 +653,10 @@ async fn enable_locked(app: &AppHandle, guard: &mut Access, restoring: bool) -> 
         let runtime = app.state::<Runtime>();
         install_exit_hook(app, &runtime)?;
         require_mcp_source(crate::mysql_direct::has_enabled(app), async {
+            // Jump 就绪时可以单独启用，不需要探测生产工具的登录状态。
+            if crate::jump::has_ready(app) {
+                return true;
+            }
             let db = app.state::<crate::sqlpad::Runtime>();
             let sql_ready = if restoring {
                 db.restore_ready().await.unwrap_or(false)

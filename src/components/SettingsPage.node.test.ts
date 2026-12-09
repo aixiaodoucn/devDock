@@ -27,6 +27,19 @@ vi.mock('../api', () => ({
     sqlpadDeleteExecution: vi.fn(),
     sqlpadRerunExecution: vi.fn(),
     mysqlDirectStatus: vi.fn().mockResolvedValue({ connections: [] }),
+    jumpStatus: vi.fn().mockResolvedValue({
+      config: {
+        host: '',
+        port: 2222,
+        username: '',
+        legacyRsa: false,
+        environments: [],
+        restrictLogRoot: true,
+      },
+      passwordRemembered: false,
+    }),
+    jumpHistory: vi.fn().mockResolvedValue([]),
+    jumpHistoryLimit: vi.fn().mockResolvedValue(200),
     mysqlExecutionHistory: vi.fn(),
     mysqlExecutionDetail: vi.fn(),
     mysqlHistoryLimit: vi.fn().mockResolvedValue(100),
@@ -506,7 +519,7 @@ it('重新执行期间阻止重复请求，结束后按桌面端顺序刷新并�
   const panel = mount();
   try {
     [...panel.root.querySelectorAll<HTMLButtonElement>('nav button')]
-      .find((b) => b.textContent?.trim() === 'MCP 服务')!
+      .find((b) => b.textContent?.trim() === '连接与工具')!
       .click();
     await flush();
     panel.root.querySelector<HTMLButtonElement>('#mcp-history-tab')!.click();
@@ -556,7 +569,7 @@ async function openScmTab(root: HTMLElement, kind: 'log' | 'project') {
 }
 function scmButton(root: ParentNode, text: string) {
   const button = [...root.querySelectorAll('button')].find(
-    (item) => item.textContent?.trim() === text,
+    (item) => item.textContent?.trim() === text && !item.closest('dialog:not([open])'),
   );
   if (!button) throw new Error(`未找到按钮：${text}`);
   return button;
@@ -565,13 +578,21 @@ async function clickScm(root: ParentNode, text: string) {
   scmButton(root, text).click();
   await flush();
 }
-async function checkDeleteDismissal(view: HTMLElement) {
-  const trigger = scmButton(view, '删除');
+async function checkRemovalDismissal(view: HTMLElement, operation: '删除' | '清空记录') {
+  const clearing = operation === '清空记录';
+  const trigger = scmButton(view, operation);
+  expect(trigger.classList.contains('danger')).toBe(true);
   for (const method of ['escape', 'button']) {
     trigger.click();
     await flush();
     const dialog = view.querySelector<HTMLDialogElement>('dialog[open][role="alertdialog"]')!;
-    expect(dialog.textContent).toContain('删除这条执行记录后无法恢复');
+    expect(dialog.getAttribute('aria-label')).toBe(clearing ? '确认清空记录' : '确认删除执行记录');
+    expect(dialog.textContent).toMatch(
+      clearing ? /清空全部.*记录后无法恢复/ : /删除这条执行记录后无法恢复/,
+    );
+    expect(scmButton(dialog, clearing ? '确认清空' : '确认删除').classList.contains('danger')).toBe(
+      true,
+    );
     expect(document.activeElement).toBe(scmButton(dialog, '取消'));
     if (method === 'escape') dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
     else scmButton(dialog, '取消').click();
@@ -896,8 +917,10 @@ it.each(['log', 'project'] as const)(
       expect(api.scmSetHistoryLimit).toHaveBeenCalledExactlyOnceWith(kind, 2);
       expectReset(2);
       await expandSurvivor();
-      await checkDeleteDismissal(view);
+      await checkRemovalDismissal(view, '删除');
+      await checkRemovalDismissal(view, '清空记录');
       expect(api.scmDeleteExecution).not.toHaveBeenCalled();
+      expect(api.scmClearHistory).not.toHaveBeenCalled();
       for (const [trigger, confirm, command] of [
         ['删除', '确认删除', api.scmDeleteExecution],
         ['清空记录', '确认清空', api.scmClearHistory],
@@ -907,12 +930,12 @@ it.each(['log', 'project'] as const)(
         expect(command).not.toHaveBeenCalled();
         await clickScm(view, trigger);
         expect(command).not.toHaveBeenCalled();
-        if (trigger === '删除') scmButton(view, confirm).click();
+        scmButton(view, confirm).click();
         await clickScm(view, confirm);
+        await vi.waitFor(() => expect(view.querySelector('dialog[open]')).toBeNull());
+        expect(document.activeElement).toBe(scmButton(view, '刷新记录'));
         if (trigger === '删除') {
           expect(command).toHaveBeenCalledExactlyOnceWith(kind, 'one');
-          await vi.waitFor(() => expect(view.querySelector('dialog[open]')).toBeNull());
-          expect(document.activeElement).toBe(scmButton(view, '刷新记录'));
           expect(view.querySelectorAll('details')).toHaveLength(1);
           expectReset(3);
           await toggleScm(view.querySelector('details')!);
@@ -1097,7 +1120,7 @@ it('打开执行记录才加载 SQL 和结果，刷新可区分失败与空记�
   const panel = mount();
   try {
     [...panel.root.querySelectorAll('nav button')]
-      .find((button) => button.textContent?.trim() === 'MCP 服务')!
+      .find((button) => button.textContent?.trim() === '连接与工具')!
       .dispatchEvent(new Event('click'));
     await flush();
     expect(api.sqlpadExecutionHistory).not.toHaveBeenCalled();
@@ -1157,14 +1180,10 @@ it('校验并保存保留上限，删除和清空都需要再次确认', async (
     .mockRejectedValueOnce(new Error('private endpoint'))
     .mockResolvedValueOnce();
   const panel = mount();
-  const button = (text: string) =>
-    [...panel.root.querySelectorAll('button')].find((item) => item.textContent?.trim() === text)!;
-  const click = async (text: string) => {
-    button(text).click();
-    await flush();
-  };
+  const button = (text: string) => scmButton(panel.root, text);
+  const click = (text: string) => clickScm(panel.root, text);
   try {
-    await click('MCP 服务');
+    await click('连接与工具');
     panel.root.querySelector<HTMLButtonElement>('#mcp-history-tab')!.click();
     await flush();
     const selector = 'input[aria-label="历史保留上限"]';
@@ -1185,8 +1204,10 @@ it('校验并保存保留上限，删除和清空都需要再次确认', async (
     await click('保存上限');
     expect(api.sqlpadSetHistoryLimit).toHaveBeenCalledWith(1);
     expect(panel.root.querySelectorAll('.history-row')).toHaveLength(1);
-    await checkDeleteDismissal(panel.root);
+    await checkRemovalDismissal(panel.root, '删除');
+    await checkRemovalDismissal(panel.root, '清空记录');
     expect(api.sqlpadDeleteExecution).not.toHaveBeenCalled();
+    expect(api.sqlpadClearHistory).not.toHaveBeenCalled();
     for (const [trigger, confirm, command, error] of [
       ['删除', '确认删除', api.sqlpadDeleteExecution, '删除执行记录失败'],
       ['清空记录', '确认清空', api.sqlpadClearHistory, '清空执行记录失败'],
@@ -1197,11 +1218,13 @@ it('校验并保存保留上限，删除和清空都需要再次确认', async (
       await click(trigger);
       await click(confirm);
       expect(panel.root.textContent).toContain(error);
-      if (trigger === '删除') expect(document.activeElement).toBe(button('删除'));
+      expect(document.activeElement).toBe(button(trigger));
       await click(trigger);
-      if (trigger === '删除') button(confirm).click();
+      button(confirm).click();
       await click(confirm);
       expect(command).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(panel.root.querySelector('dialog[open]')).toBeNull());
+      expect(document.activeElement).toBe(button('刷新记录'));
     }
     expect(api.sqlpadDeleteExecution).toHaveBeenCalledWith('one');
     expect(panel.root.textContent).toContain('暂无执行记录');
@@ -1348,6 +1371,7 @@ it('MySQL 历史刷新、保留上限、删除和清空只操作 MySQL 记录', 
     await clickScm(history, '确认删除');
     expect(api.mysqlDeleteExecution).toHaveBeenCalledExactlyOnceWith('mysql-1');
     expect(history.querySelectorAll('.history-row')).toHaveLength(1);
+    await checkRemovalDismissal(history, '清空记录');
     await clickScm(history, '清空记录');
     expect(api.mysqlClearHistory).not.toHaveBeenCalled();
     await clickScm(history, '确认清空');
@@ -1361,12 +1385,30 @@ it('MySQL 历史刷新、保留上限、删除和清空只操作 MySQL 记录', 
   }
 });
 
+it('设置分类包含使用帮助，点击后在设置内展示帮助内容', async () => {
+  const panel = mount();
+  try {
+    const nav = panel.root.querySelector('nav[aria-label="设置分类"]')!;
+    const help = [...nav.querySelectorAll('button')].find(
+      (button) => button.textContent?.trim() === '使用帮助',
+    )!;
+    expect(panel.root.querySelector('[aria-label="帮助分类"]')).toBeNull();
+    help.click();
+    await flush();
+    expect(help.getAttribute('aria-current')).toBe('page');
+    expect(panel.root.querySelector('[aria-label="帮助分类"]')).not.toBeNull();
+    expect(panel.root.querySelector('[aria-label="本机 MCP 服务"]')).toBeNull();
+  } finally {
+    panel.dispose();
+  }
+});
+
 it('工作台登录入口打开连接与权限并将键盘焦点移到项目 SCM 卡片', async () => {
   const panel = mount(defaultConfig().settings, true);
   try {
     await flush();
     expect(panel.root.querySelector('nav [aria-current="page"]')?.textContent).toContain(
-      'MCP 服务',
+      '连接与工具',
     );
     expect(panel.root.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain(
       '连接与权限',
@@ -1376,7 +1418,39 @@ it('工作台登录入口打开连接与权限并将键盘焦点移到项目 SCM
     panel.dispose();
   }
 });
-it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令牌并刷新 MCP', async () => {
+it('Jump 登录只在连接与权限，查询页可返回并聚焦连接卡片', async () => {
+  const panel = mount();
+  try {
+    const connections = panel.root.querySelector('#mcp-connections-panel')!;
+    const logs = panel.root.querySelector('#mcp-jump-panel')!;
+    await flush();
+    expect(connections.querySelector('input[name="host"]')).not.toBeNull();
+    expect(connections.querySelector('[aria-label="MCP 查询记录"]')).toBeNull();
+    panel.root.querySelector<HTMLButtonElement>('#mcp-jump-tab')!.click();
+    await vi.waitFor(() => expect(api.jumpHistory).toHaveBeenCalledOnce());
+    expect(logs.querySelector('input[name="host"]')).toBeNull();
+    expect(logs.querySelector('[aria-label="MCP 查询记录"]')).not.toBeNull();
+    const manual = [...logs.querySelectorAll('button')].find(
+      (button) => button.textContent?.trim() === '手动查询',
+    );
+    expect(manual).toBeDefined();
+    manual!.click();
+    await vi.waitFor(() => expect(logs.textContent).toContain('前往连接与权限'));
+    expect(logs.querySelector('[aria-label="手动查询记录"]')).not.toBeNull();
+    const open = [...logs.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('前往连接与权限'),
+    );
+    open!.click();
+    await flush();
+    expect(panel.root.querySelector('#mcp-connections-tab')?.getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    expect(document.activeElement?.querySelector('input[name="host"]')).not.toBeNull();
+  } finally {
+    panel.dispose();
+  }
+});
+it('设置使用独立日志 SCM 凭据，登录和退出均清除旧令牌并刷新 MCP', async () => {
   const disconnected = {
     connected: false,
     baseUrl: null,
@@ -1403,21 +1477,23 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
     expect(panel.root.querySelector('[aria-label="日志 SCM 登录"]')).not.toBeNull();
     const menu = [...panel.root.querySelectorAll<HTMLButtonElement>('nav button')];
     expect(menu.map((item) => item.textContent?.trim())).toEqual([
-      'MCP 服务',
+      '连接与工具',
       '开发工具',
       '终端命令',
       '配置随你迁移',
       '外观主题',
+      '使用帮助',
     ]);
     expect(menu[0].getAttribute('aria-current')).toBe('page');
     const tabs = [...panel.root.querySelectorAll('[role="tab"]')];
     expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
       '连接与权限',
       '工具目录',
-      'SQLPad 执行记录',
-      'MySQL 直连执行记录',
-      'SCM 生产日志查询',
-      'SCM 项目变更',
+      'SQLPad记录',
+      'MySQL直连记录',
+      'SCM项目记录',
+      'SCM日志记录',
+      'Jump日志记录',
     ]);
     expect(tabs[0].getAttribute('aria-selected')).toBe('true');
     expect(api.mcpToolCatalog).not.toHaveBeenCalled();
@@ -1430,6 +1506,7 @@ it('偏好设置使用独立日志 SCM 凭据，登录和退出均清除旧令�
       '日志 SCM 登录',
       '生产 SQLPad 数据库',
       'MySQL 直连',
+      'Jump 测试日志',
       '本机 MCP 服务',
     ]);
     expect(login.querySelector('input[value="all"]')).toBeTruthy();

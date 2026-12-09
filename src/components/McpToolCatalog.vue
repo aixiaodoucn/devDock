@@ -5,6 +5,7 @@ import type { McpCatalogTool } from '../types';
 
 const SOURCE_LABELS: Record<string, string> = {
   scm: 'SCM 日志',
+  jump: 'Jump 测试日志',
   sqlpad: 'SQLPad 数据库',
   'mysql-direct': 'MySQL 直连',
   'scm-project': '项目 SCM',
@@ -12,6 +13,7 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 const ENVIRONMENT_LABELS: Record<string, string> = {
   production: '生产环境',
+  test: '测试环境',
   project: '项目站点',
   configured: '已配置的数据库',
   local: '本机',
@@ -125,6 +127,9 @@ onMounted(() => {
           <p>{{ tool.description }}</p>
           <p v-if="source === 'scm'">
             当前日志策略：全文件扫描默认范围 · {{ scanScope }}；默认允许返回日志原文。
+          </p>
+          <p v-else-if="source === 'jump'">
+            仅查询已绑定的测试环境。通过本机 MCP 认证的客户端可读取匹配的日志原文。
           </p>
           <p v-else-if="source === 'scm-project'">
             使用「项目 SCM 登录」账号。是否提示授权，由 MCP 客户端决定。

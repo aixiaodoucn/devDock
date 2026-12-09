@@ -137,6 +137,63 @@ export interface McpCatalogTool {
   };
 }
 
+export interface JumpEnvironment {
+  name: string;
+  asset: string;
+  systemUser: string;
+}
+
+export interface JumpConfig {
+  host: string;
+  port: number;
+  username: string;
+  legacyRsa: boolean;
+  environments: JumpEnvironment[];
+  restrictLogRoot: boolean;
+}
+
+export interface JumpStatus {
+  config: JumpConfig;
+  passwordRemembered: boolean;
+}
+
+export interface JumpTestResult {
+  assets: string[];
+}
+
+export type JumpLogKind = 'info' | 'wf' | 'startup' | 'file';
+
+export interface JumpLogQuery {
+  environment: string;
+  service: string;
+  kind: JumpLogKind;
+  hours: string[];
+  keyword: string;
+  filePath?: string;
+}
+
+export interface JumpLogResult {
+  matchedLines: number;
+  durationMs: number;
+  lines: string[];
+  truncated: boolean;
+}
+
+export type JumpHistorySource = 'mcp' | 'manual' | 'unknown';
+
+export interface JumpHistoryRecord {
+  id: string;
+  source?: JumpHistorySource;
+  timestamp: number;
+  environment: string;
+  service: string;
+  kind: string;
+  hours: string[];
+  durationMs: number;
+  status: 'success' | 'failed';
+  matchedLines?: number;
+}
+
 export type ScmHistoryKind = 'log' | 'project';
 export interface ScmHistorySummary {
   operation: 'search' | 'scan' | 'create' | 'update' | 'removeModule';

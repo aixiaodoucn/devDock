@@ -205,6 +205,7 @@ onMounted(refresh);
             <button
               v-for="item in choices"
               :key="item.id"
+              class="button small"
               type="button"
               :value="item.id"
               :disabled="busy"
@@ -212,7 +213,8 @@ onMounted(refresh);
               :title="`设为默认库：${item.name}（${item.id}）`"
               @click="chooseDefault(item.id)"
             >
-              {{ item.name }}{{ item.id === defaultId ? '（默认）' : '' }}
+              <span class="connection-name">{{ item.name }}</span>
+              <span v-if="item.id === defaultId">（默认）</span>
             </button>
             <small v-if="choices.length && !defaultId">请点击标签选择默认库</small>
             <small v-if="!choices.length">尚未选择数据库</small>
@@ -313,9 +315,16 @@ onMounted(refresh);
 <style scoped>
 .source-login .connection-picker-row {
   grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
 }
 .connection-picker-row > .button {
+  justify-self: start;
   padding-inline: 16px;
+}
+@container (max-width: 400px) {
+  .source-login .connection-picker-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* 搜索框和结果列表分行，避免沿用登录表单网格后被同一行的长列表撑高。 */
@@ -334,15 +343,18 @@ onMounted(refresh);
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 6px;
+  min-height: var(--control-height-small);
 }
-.selected-connections button {
-  padding: 2px 7px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  overflow-wrap: anywhere;
+.selected-connections .button {
+  min-width: 0;
+  max-width: 100%;
+  gap: 0;
 }
-.selected-connections button[aria-pressed='true'] {
+.connection-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.selected-connections .button[aria-pressed='true'] {
   color: var(--accent);
   border-color: var(--accent);
   background: var(--accent-soft);

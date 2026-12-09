@@ -53,6 +53,31 @@ describe('构建历史独立页面', () => {
   });
   afterEach(() => disposers.splice(0).forEach((dispose) => dispose()));
 
+  it('从设置左侧的顶栏按钮打开添加项目弹窗', async () => {
+    const panel = await mount();
+    const create = panel.root.querySelector<HTMLButtonElement>(
+      '.topbar button[aria-label="添加项目"]',
+    )!;
+    expect(create.nextElementSibling?.getAttribute('aria-label')).toBe('设置');
+    expect(panel.root.querySelector('aside.sidebar button[aria-label="添加项目"]')).toBeNull();
+    await panel.click('添加项目');
+    expect(panel.root.querySelector('[role="dialog"]')?.textContent).toContain('添加项目');
+  });
+
+  it('主题切换只在设置的外观主题中提供', async () => {
+    const panel = await mount();
+    const settings = panel.root.querySelector<HTMLButtonElement>(
+      '.topbar button[aria-label="设置"]',
+    )!;
+    expect(panel.root.querySelector('.topbar [aria-label="切换主题"]')).toBeNull();
+    expect(panel.root.querySelector('aside.sidebar button[title="设置"]')).toBeNull();
+    settings.click();
+    await flush();
+    expect(settings.getAttribute('aria-current')).toBe('page');
+    await panel.click('外观主题');
+    expect(panel.root.querySelectorAll('.appearance-section .theme-option')).toHaveLength(6);
+  });
+
   it('从构建配置标题进入历史页，返回时保留构建目标', async () => {
     const panel = await mount();
     expect(panel.root.querySelector('.build-panel .panel-heading button')?.textContent).toContain(

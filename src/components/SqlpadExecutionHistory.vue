@@ -39,6 +39,7 @@ const limitError = ref(false);
 const actionError = ref('');
 const pending = ref<{ kind: 'delete'; id: string } | { kind: 'clear' } | null>(null);
 const deleteDialog = ref<InstanceType<typeof ExecutionDeleteDialog> | null>(null);
+const clearDialog = ref<InstanceType<typeof ExecutionDeleteDialog> | null>(null);
 const refreshButton = ref<HTMLButtonElement | null>(null);
 const saving = ref(false);
 const busy = computed(() => loading.value || saving.value || rerunningId.value !== null);
@@ -81,6 +82,12 @@ async function saveLimit() {
 function requestDelete(id: string, event: MouseEvent) {
   pending.value = { kind: 'delete', id };
   deleteDialog.value?.open(event.currentTarget as HTMLButtonElement);
+}
+
+function requestClear(event: MouseEvent) {
+  if (busy.value || !records.value.length) return;
+  pending.value = { kind: 'clear' };
+  clearDialog.value?.open(event.currentTarget as HTMLButtonElement);
 }
 
 async function confirmRemoval() {
@@ -164,7 +171,7 @@ onMounted(() => {
       </div>
       <button
         ref="refreshButton"
-        class="button small"
+        class="button small status-refresh"
         type="button"
         :disabled="busy"
         @click="refresh"
@@ -189,7 +196,7 @@ onMounted(() => {
       >
       <button
         type="button"
-        class="button small"
+        class="button small primary"
         :disabled="busy || limit === null || !validLimit || draft === limit"
         @click="saveLimit"
       >
@@ -197,9 +204,10 @@ onMounted(() => {
       </button>
       <button
         type="button"
-        class="button small"
+        class="button small danger"
         :disabled="busy || !records.length"
-        @click="pending = { kind: 'clear' }"
+        aria-haspopup="dialog"
+        @click="requestClear"
       >
         清空记录
       </button>
@@ -218,20 +226,6 @@ onMounted(() => {
       </button>
     </p>
     <p v-if="limit !== null && !validLimit" role="alert">请输入 1 到 10000 之间的整数。</p>
-    <div
-      v-if="pending?.kind === 'clear'"
-      class="history-actions"
-      role="group"
-      aria-label="确认清空记录"
-    >
-      <span>清空全部执行记录后无法恢复。</span>
-      <button type="button" class="button small" :disabled="busy" @click="pending = null">
-        取消
-      </button>
-      <button type="button" class="button small danger" :disabled="busy" @click="confirmRemoval">
-        确认清空
-      </button>
-    </div>
     <p v-if="actionError" role="alert">{{ actionError }}</p>
     <p v-if="failed" role="alert">读取执行记录失败，请刷新重试。</p>
     <p v-else-if="loading" role="status">正在读取执行记录…</p>
@@ -250,7 +244,7 @@ onMounted(() => {
           {{ rerunningId === record.id ? '重新执行中…' : '重新执行' }}
         </button>
         <button
-          class="button small"
+          class="button small danger"
           type="button"
           :disabled="busy"
           @click="requestDelete(record.id, $event)"
@@ -266,6 +260,15 @@ onMounted(() => {
     </div>
     <ExecutionDeleteDialog
       ref="deleteDialog"
+      :confirm="confirmRemoval"
+      :fallback="refreshButton"
+      @cancel="pending = null"
+    />
+    <ExecutionDeleteDialog
+      ref="clearDialog"
+      title="确认清空记录"
+      description="清空全部执行记录后无法恢复。"
+      confirm-label="确认清空"
       :confirm="confirmRemoval"
       :fallback="refreshButton"
       @cancel="pending = null"

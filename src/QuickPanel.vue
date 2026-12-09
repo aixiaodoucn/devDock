@@ -100,7 +100,7 @@ async function changeMcp() {
     if (!disposed) services.value.mcp = confirmed;
   } catch {
     if (!disposed) {
-      mcpError.value = `${enabled ? '启用' : '停用'} MCP 失败，请在偏好设置中检查服务状态。`;
+      mcpError.value = `${enabled ? '启用' : '停用'} MCP 失败，请在设置中检查服务状态。`;
       services.value.mcp = null;
     }
   } finally {

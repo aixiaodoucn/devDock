@@ -251,7 +251,19 @@ onMounted(refresh);
       hide-logout
       refresh-label="刷新 MySQL 直连状态"
       @refresh="refresh"
-    />
+    >
+      <template #after-refresh>
+        <button
+          v-if="status && !draft"
+          type="button"
+          class="button small primary"
+          :disabled="busy || !!deleting"
+          @click="edit()"
+        >
+          新增连接
+        </button>
+      </template>
+    </SourceLoginHeader>
     <p class="hint">
       启用且凭据可用的连接允许 MCP 客户端以此账号的权限直接读写 MySQL。SQLPad 的只读审批仅适用于
       SQLPad 连接。请使用仅具备所需权限的账号。
@@ -274,7 +286,7 @@ onMounted(refresh);
             <span>删除此连接？</span>
             <button
               type="button"
-              class="button small negative"
+              class="button small danger"
               :disabled="busy"
               @click="confirmRemove(item.id)"
             >
@@ -303,7 +315,7 @@ onMounted(refresh);
             </button>
             <button
               type="button"
-              class="button small negative"
+              class="button small danger"
               :disabled="busy || !!draft || !!deleting"
               @click="
                 clearFeedback();
@@ -316,12 +328,12 @@ onMounted(refresh);
         </div>
       </div>
       <p v-else class="hint">尚未配置 MySQL 直连。</p>
-      <div v-if="!draft" class="actions">
-        <button type="button" class="button small" :disabled="busy || !!deleting" @click="edit()">
-          新增连接
-        </button>
-      </div>
-      <form v-else class="connection-editor" @submit.prevent="apply(false)" @input="clearFeedback">
+      <form
+        v-if="draft"
+        class="connection-editor"
+        @submit.prevent="apply(false)"
+        @input="clearFeedback"
+      >
         <fieldset class="editor-fields" :disabled="busy">
           <legend class="source-option-label">{{ draft.id ? '编辑连接' : '新增连接' }}</legend>
           <label>连接名称<input v-model.trim="draft.name" name="name" required /></label>

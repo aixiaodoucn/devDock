@@ -485,55 +485,6 @@ button {
   text-align: center;
   margin: 24px 0;
 }
-.add-project {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  font-size: 12px;
-  width: 100%;
-  border: 1px dashed var(--sidebar-border);
-  border-radius: 7px;
-  padding: 9px;
-  margin: 10px 0 12px;
-  color: var(--sidebar-accent);
-}
-.add-project:hover {
-  background: var(--sidebar-hover);
-}
-.sidebar-bottom {
-  border-top: 1px solid var(--sidebar-border);
-  padding: 12px 0 0;
-}
-.settings-button {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  width: 100%;
-  font-size: 12px;
-  padding: 9px 8px;
-  border-radius: 6px;
-  color: var(--sidebar-text);
-}
-.settings-button.active,
-.settings-button:hover {
-  background: var(--sidebar-hover);
-  color: #fff;
-}
-.settings-button span {
-  margin-left: auto;
-  font-size: 17px;
-  color: var(--sidebar-muted);
-}
-.local-status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--sidebar-muted);
-  font-size: 10px;
-  margin: 16px 8px;
-}
-.local-status > span,
 .local-dot {
   display: inline-block;
   width: 5px;
@@ -548,6 +499,7 @@ button {
   min-width: 0;
 }
 .topbar {
+  container: topbar / inline-size;
   height: 52px;
   display: flex;
   align-items: center;
@@ -571,6 +523,40 @@ button {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+.topbar-add-project,
+.topbar-settings {
+  flex-shrink: 0;
+}
+.button.small.topbar-settings {
+  gap: 7px;
+  padding: 0 11px 0 4px;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 650;
+}
+.topbar-settings-icon {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--paper);
+}
+.button.small.topbar-settings:hover:not(:disabled),
+.button.small.topbar-settings[aria-current='page'] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--accent-soft));
+  border-color: var(--accent);
+}
+@container topbar (max-width: 560px) {
+  .button.small.topbar-add-project {
+    width: var(--control-height-small);
+    padding: 0;
+  }
+  .topbar-add-project > span {
+    display: none;
+  }
 }
 .topbar-task {
   display: inline-flex;

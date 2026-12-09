@@ -1,0 +1,1198 @@
+//! 测试日志只走已配置的 Jump 资产，与 SCM 生产日志独立。
+mod transport;
+
+use crate::config::{atomic_write, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+use tauri::{ipc::Channel, AppHandle, Manager, WebviewWindow};
+
+const CONFIG_FILE: &str = "jump-logs.json";
+const HISTORY_FILE: &str = "jump-log-history.json";
+const PASSWORD_KEY: &str = "jump-log-password";
+const DEFAULT_HISTORY_LIMIT: usize = 200;
+const MAX_HISTORY_LIMIT: usize = 1000;
+const LOCAL_FILE_LIMIT: u64 = 1024 * 1024;
+const HISTORY_FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const LOG_ROOT: &str = "/data/logs";
+pub(crate) const MCP_MAX_LINES: usize = 100;
+pub(crate) const MCP_DEFAULT_LINES: usize = 20;
+const DESKTOP_MAX_LINES: usize = 20;
+
+fn default_restrict_log_root() -> bool {
+    true
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Environment {
+    name: String,
+    asset: String,
+    system_user: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Config {
+    host: String,
+    port: u16,
+    username: String,
+    legacy_rsa: bool,
+    environments: Vec<Environment>,
+    #[serde(default = "default_restrict_log_root")]
+    restrict_log_root: bool,
+    // 旧配置仍可读取，下一次保存不再写入服务名单。
+    #[serde(default, rename = "services", skip_serializing)]
+    _legacy_services: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 2222,
+            username: String::new(),
+            legacy_rsa: false,
+            environments: vec![],
+            restrict_log_root: default_restrict_log_root(),
+            _legacy_services: vec![],
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Credential {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+}
+
+impl Credential {
+    fn for_config(config: &Config, password: String) -> Self {
+        Self {
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            password,
+        }
+    }
+
+    fn matches(&self, config: &Config) -> bool {
+        self.host == config.host && self.port == config.port && self.username == config.username
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    config: Config,
+    password_remembered: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AssetList {
+    assets: Vec<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Info,
+    Wf,
+    Startup,
+    File,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Query {
+    environment: String,
+    service: String,
+    kind: Kind,
+    hours: Vec<String>,
+    keyword: String,
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct McpSearch {
+    environment: String,
+    service: String,
+    keyword: String,
+    #[serde(default = "default_log_kind")]
+    kind: Kind,
+    #[serde(default)]
+    hours: Vec<String>,
+    #[serde(default = "default_mcp_lines")]
+    max_lines: usize,
+}
+
+fn default_log_kind() -> Kind {
+    Kind::Info
+}
+
+fn default_mcp_lines() -> usize {
+    MCP_DEFAULT_LINES
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueryResult {
+    matched_lines: u64,
+    duration_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopSearchResult {
+    #[serde(flatten)]
+    summary: QueryResult,
+    lines: Vec<String>,
+    truncated: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Record {
+    id: String,
+    timestamp: u64,
+    environment: String,
+    service: String,
+    kind: Kind,
+    hours: Vec<String>,
+    duration_ms: u64,
+    status: RecordStatus,
+    // 旧记录没有来源字段，不根据服务或文件名推断调用入口。
+    #[serde(default)]
+    source: RecordSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_lines: Option<u64>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RecordSource {
+    Mcp,
+    Manual,
+    #[default]
+    Unknown,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RecordStatus {
+    Success,
+    Failed,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    limit: usize,
+    records: Vec<Record>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PersistedHistory {
+    Current(History),
+    Legacy(Vec<Record>),
+}
+
+impl Default for PersistedHistory {
+    fn default() -> Self {
+        Self::Legacy(Vec::new())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Runtime {
+    credential: Mutex<Option<Credential>>,
+    connections: transport::SessionCache,
+}
+
+pub(crate) fn close_sessions(app: &AppHandle) {
+    if let Some(runtime) = app.try_state::<Runtime>() {
+        runtime.connections.clear();
+    }
+}
+
+fn identifier(value: &str, max: usize, allow_dot: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && !value.contains("..")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || byte == b'-'
+                || byte == b'_'
+                || (allow_dot && byte == b'.')
+        })
+}
+
+fn validate_password(password: &str) -> Result<()> {
+    if password.is_empty() || password.len() > 1024 || password.chars().any(char::is_control) {
+        return Err("请输入有效的 Jump 登录密码。".into());
+    }
+    Ok(())
+}
+
+fn validate_endpoint(config: &Config) -> Result<()> {
+    if !identifier(&config.host, 253, true)
+        || !identifier(&config.username, 64, true)
+        || config.port == 0
+    {
+        return Err("请输入有效的 Jump 主机名、SSH 端口和用户名。".into());
+    }
+    Ok(())
+}
+
+fn validate_config(config: &Config) -> Result<()> {
+    validate_endpoint(config)?;
+    if config.environments.len() > 64 {
+        return Err("最多可配置 64 个测试环境。".into());
+    }
+    let mut names = HashSet::new();
+    for env in &config.environments {
+        if !identifier(&env.name, 40, false)
+            || !identifier(&env.asset, 128, true)
+            || !identifier(&env.system_user, 64, false)
+            || !names.insert(env.name.to_ascii_lowercase())
+        {
+            return Err("请检查测试环境名称、资产名和系统用户；环境名称不能重复。".into());
+        }
+    }
+    Ok(())
+}
+
+fn valid_hour(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 13
+        || bytes.iter().enumerate().any(|(index, byte)| {
+            if matches!(index, 4 | 7 | 10) {
+                *byte != b'-'
+            } else {
+                !byte.is_ascii_digit()
+            }
+        })
+    {
+        return false;
+    }
+    let year = value[0..4].parse::<u32>().unwrap_or_default();
+    let month = value[5..7].parse::<u32>().unwrap_or_default();
+    let day = value[8..10].parse::<u32>().unwrap_or_default();
+    let hour = value[11..13].parse::<u32>().unwrap_or(24);
+    let max_day = match month {
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    };
+    year > 0 && (1..=max_day).contains(&day) && hour < 24
+}
+
+fn valid_log_path(path: &str, restrict_log_root: bool) -> bool {
+    let Some(relative) = path.strip_prefix('/') else {
+        return false;
+    };
+    path.len() <= 512
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && relative
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+        && !matches!(relative.split('/').next(), Some("proc" | "sys" | "dev"))
+        && (!restrict_log_root
+            || path
+                .strip_prefix(LOG_ROOT)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn query_files(query: &Query, restrict_log_root: bool) -> Result<Vec<String>> {
+    if query.keyword.trim().is_empty()
+        || query.keyword.len() > 256
+        || query.keyword.chars().any(char::is_control)
+    {
+        return Err("请输入有效的关键词（最多 256 字节，不允许控制字符）。".into());
+    }
+    if matches!(query.kind, Kind::File) {
+        if !query.hours.is_empty() || !query.service.is_empty() {
+            return Err("指定文件时不能同时指定服务或归档小时。".into());
+        }
+        let path = query
+            .file_path
+            .as_deref()
+            .ok_or("请输入日志文件的绝对路径。")?;
+        if !valid_log_path(path, false) {
+            return Err("请输入有效的日志文件绝对路径，不允许路径跳转或系统伪文件。".into());
+        }
+        if !valid_log_path(path, restrict_log_root) {
+            return Err("当前只允许查询 /data/logs 目录下的文件。".into());
+        }
+        return Ok(vec![path.to_owned()]);
+    }
+    if query.file_path.is_some() || !identifier(&query.service, 80, true) {
+        return Err("请输入有效的服务目录名，不要填写路径。".into());
+    }
+    let base = match query.kind {
+        Kind::Info => format!("{}.log.info", query.service),
+        Kind::Wf => format!("{}.log.wf", query.service),
+        Kind::Startup if query.hours.is_empty() => "startup_log".into(),
+        Kind::Startup => return Err("启动日志不支持小时归档查询。".into()),
+        Kind::File => unreachable!("已处理指定文件查询"),
+    };
+    let path = format!("{LOG_ROOT}/{}/{base}", query.service);
+    if query.hours.is_empty() {
+        return Ok(vec![path]);
+    }
+    let mut hours = HashSet::new();
+    if query.hours.len() > 24
+        || query
+            .hours
+            .iter()
+            .any(|hour| !valid_hour(hour) || !hours.insert(hour))
+    {
+        return Err("请输入不重复的服务器小时（YYYY-MM-DD-HH），一次最多 24 个。".into());
+    }
+    Ok(query
+        .hours
+        .iter()
+        .map(|hour| format!("{path}.{hour}"))
+        .collect())
+}
+
+fn prepare_mcp_search(args: &Value) -> Result<(Query, Vec<String>, usize)> {
+    let input = McpSearch::deserialize(args).map_err(|_| "Jump 查询参数无效。")?;
+    if !identifier(&input.environment, 40, false)
+        || matches!(input.kind, Kind::File)
+        || !(1..=MCP_MAX_LINES).contains(&input.max_lines)
+    {
+        return Err("Jump MCP 必须指定测试环境和服务，并使用有效的返回行数。".into());
+    }
+    let query = Query {
+        environment: input.environment,
+        service: input.service,
+        kind: input.kind,
+        hours: input.hours,
+        keyword: input.keyword,
+        file_path: None,
+    };
+    let paths = query_files(&query, true)?;
+    Ok((query, paths, input.max_lines))
+}
+
+pub(crate) fn valid_mcp_search(args: &Value) -> bool {
+    prepare_mcp_search(args).is_ok()
+}
+
+fn read_file<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    read_bounded_file(path, LOCAL_FILE_LIMIT)
+}
+
+fn read_bounded_file<T: DeserializeOwned + Default>(path: &Path, byte_limit: u64) -> Result<T> {
+    let message = "无法读取 Jump 本机数据，请检查文件后重试。";
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(_) => return Err(message.into()),
+    };
+    if !metadata.is_file() || metadata.len() > byte_limit {
+        return Err(message.into());
+    }
+    let text = fs::read_to_string(path).map_err(|_| message)?;
+    serde_json::from_str(&text).map_err(|_| message.into())
+}
+
+fn write_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let message = "无法写入 Jump 本机数据。";
+    let text = serde_json::to_string(value).map_err(|_| message)?;
+    atomic_write(path, &text).map_err(|_| message.into())
+}
+
+fn read_history(path: &Path) -> Result<History> {
+    let mut history = match read_bounded_file(path, HISTORY_FILE_LIMIT)? {
+        PersistedHistory::Current(history) => history,
+        PersistedHistory::Legacy(records) => History {
+            limit: DEFAULT_HISTORY_LIMIT,
+            records,
+        },
+    };
+    if !(1..=MAX_HISTORY_LIMIT).contains(&history.limit) {
+        return Err("已保存的 Jump 记录保留条数无效。".into());
+    }
+    history.records.truncate(history.limit);
+    Ok(history)
+}
+
+fn set_history_limit(path: &Path, limit: usize) -> Result<usize> {
+    if !(1..=MAX_HISTORY_LIMIT).contains(&limit) {
+        return Err(format!(
+            "Jump 记录保留条数必须在 1 至 {MAX_HISTORY_LIMIT} 之间。"
+        ));
+    }
+    let mut history = read_history(path)?;
+    history.limit = limit;
+    history.records.truncate(limit);
+    // 限额与记录写入同一文件，避免上限和清理结果只保存其中一项。
+    write_file(path, &history)?;
+    Ok(limit)
+}
+
+fn clear_history(path: &Path) -> Result<()> {
+    // 先校验现有历史文件，再原子写回保留条数和空记录。
+    let mut history = read_history(path)?;
+    history.records.clear();
+    write_file(path, &history)
+}
+
+fn read_credential() -> Result<Option<Credential>> {
+    let message = "无法读取 Jump 本机凭据，请重新保存密码。";
+    crate::local_credentials::load(PASSWORD_KEY)
+        .map_err(|_| message)?
+        .map(|text| serde_json::from_str(&text).map_err(|_| message.into()))
+        .transpose()
+}
+
+fn password_for(
+    config: &Config,
+    session: Option<&Credential>,
+    input: Option<String>,
+) -> Result<String> {
+    let password = if let Some(password) = input {
+        password
+    } else if let Some(session) = session.filter(|entry| entry.matches(config)) {
+        session.password.clone()
+    } else {
+        read_credential()?
+            .filter(|entry| entry.matches(config))
+            .ok_or("请输入 Jump 登录密码。")?
+            .password
+    };
+    validate_password(&password)?;
+    Ok(password)
+}
+
+async fn run<T: Send + 'static>(
+    window: WebviewWindow,
+    app: AppHandle,
+    operation: impl FnOnce(&Path, &mut Option<Credential>, &transport::SessionCache) -> Result<T>
+        + Send
+        + 'static,
+) -> Result<T> {
+    crate::ensure_backend_window(&window)?;
+    run_blocking(app, operation).await
+}
+
+async fn run_blocking<T: Send + 'static>(
+    app: AppHandle,
+    operation: impl FnOnce(&Path, &mut Option<Credential>, &transport::SessionCache) -> Result<T>
+        + Send
+        + 'static,
+) -> Result<T> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "无法定位 Jump 本机数据目录。")?;
+    tokio::task::spawn_blocking(move || {
+        let runtime = app.state::<Runtime>();
+        let mut session = runtime
+            .credential
+            .try_lock()
+            .map_err(|_| "Jump 正在执行其他操作，请稍后重试。")?;
+        operation(&directory, &mut session, &runtime.connections)
+    })
+    .await
+    .map_err(|_| "Jump 后台任务失败。")?
+}
+
+#[tauri::command]
+pub(crate) async fn jump_status(window: WebviewWindow, app: AppHandle) -> Result<Status> {
+    run(window, app, |directory, _, _| {
+        let config = read_file(&directory.join(CONFIG_FILE))?;
+        let password_remembered = read_credential()?.is_some_and(|entry| entry.matches(&config));
+        Ok(Status {
+            config,
+            password_remembered,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_save(
+    window: WebviewWindow,
+    app: AppHandle,
+    config: Config,
+    password: Option<String>,
+    remember_password: bool,
+) -> Result<Status> {
+    run(window, app, move |directory, session, connections| {
+        validate_config(&config)?;
+        let path = directory.join(CONFIG_FILE);
+        let _: Config = read_file(&path)?;
+        let credential =
+            Credential::for_config(&config, password_for(&config, session.as_ref(), password)?);
+        // 即使持久化仅部分成功，旧会话也不得继续使用旧绑定或凭据。
+        connections.clear();
+        if !remember_password {
+            crate::local_credentials::clear(PASSWORD_KEY)
+                .map_err(|_| "无法删除已保存的 Jump 密码。")?;
+        }
+        write_file(&path, &config)?;
+        if remember_password {
+            let message = "配置已保存，但未能将密码保存到本机。";
+            let text = serde_json::to_string(&credential).map_err(|_| message)?;
+            if crate::local_credentials::save(PASSWORD_KEY, &text).is_err() {
+                *session = Some(credential);
+                return Err(message.into());
+            }
+        }
+        *session = Some(credential);
+        Ok(Status {
+            config,
+            password_remembered: remember_password,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_test(
+    window: WebviewWindow,
+    app: AppHandle,
+    config: Config,
+    password: Option<String>,
+) -> Result<AssetList> {
+    run(window, app, move |_, session, _| {
+        // 导入资产时绑定可能尚未填完；保存和查询仍须通过完整配置校验。
+        validate_endpoint(&config)?;
+        let password = password_for(&config, session.as_ref(), password)?;
+        let assets = transport::assets(
+            &config.host,
+            config.port,
+            &config.username,
+            &password,
+            config.legacy_rsa,
+        )?;
+        Ok(AssetList { assets })
+    })
+    .await
+}
+
+#[cfg(test)]
+fn recorded_count(
+    path: &Path,
+    query: Query,
+    count: impl FnOnce() -> Result<u64>,
+) -> Result<QueryResult> {
+    recorded_query(path, query, RecordSource::Manual, || {
+        count().map(|total| (total, ()))
+    })
+    .map(|(result, ())| result)
+}
+
+fn recorded_query<T>(
+    path: &Path,
+    query: Query,
+    source: RecordSource,
+    search: impl FnOnce() -> Result<(u64, T)>,
+) -> Result<(QueryResult, T)> {
+    let mut history = read_history(path)?;
+    let timestamp = crate::build_history::now_ms();
+    let start = Instant::now();
+    let result = search();
+    let duration_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    // 指定文件的记录只保留文件名，不保存绝对路径。
+    let service = match query.file_path {
+        Some(path) => path.rsplit('/').next().unwrap_or_default().to_owned(),
+        None => query.service,
+    };
+    history.records.insert(
+        0,
+        Record {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp,
+            environment: query.environment,
+            service,
+            kind: query.kind,
+            hours: query.hours,
+            duration_ms,
+            source,
+            status: if result.is_ok() {
+                RecordStatus::Success
+            } else {
+                RecordStatus::Failed
+            },
+            matched_lines: result.as_ref().ok().map(|(total, _)| *total),
+        },
+    );
+    history.records.truncate(history.limit);
+    write_file(path, &history).map_err(|_| "Jump 查询已结束，但未能保存执行记录。")?;
+    result.map(|(matched_lines, detail)| {
+        (
+            QueryResult {
+                matched_lines,
+                duration_ms,
+            },
+            detail,
+        )
+    })
+}
+
+pub(crate) fn has_ready(app: &AppHandle) -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    let Ok(directory) = app.path().app_data_dir() else {
+        return false;
+    };
+    let runtime = app.state::<Runtime>();
+    let Ok(session) = runtime.credential.try_lock() else {
+        return false;
+    };
+    read_file::<Config>(&directory.join(CONFIG_FILE)).is_ok_and(|config| {
+        validate_config(&config).is_ok()
+            && !config.environments.is_empty()
+            && password_for(&config, session.as_ref(), None).is_ok()
+    })
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) async fn mcp_search(app: AppHandle, args: Value) -> Result<Value> {
+    let (query, paths, max_lines) = prepare_mcp_search(&args)?;
+    let environment = query.environment.clone();
+    let service = query.service.clone();
+    let kind = query.kind;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    // MCP 停用或超时丢弃请求时，通知阻塞的 SSH 会话尽快退出。
+    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+    let (result, sample) = run_blocking(app, move |directory, session, connections| {
+        let config: Config = read_file(&directory.join(CONFIG_FILE))?;
+        validate_config(&config)?;
+        let env = config
+            .environments
+            .iter()
+            .find(|env| env.name == query.environment)
+            .ok_or("请先保存要查询的测试环境。")?;
+        let password = password_for(&config, session.as_ref(), None)?;
+        let keyword = query.keyword.clone();
+        // MCP 不继承桌面端的目录解限，且只把摘要交给历史记录。
+        recorded_query(
+            &directory.join(HISTORY_FILE),
+            query,
+            RecordSource::Mcp,
+            || {
+                transport::search(
+                    connections,
+                    &config.host,
+                    config.port,
+                    &config.username,
+                    &password,
+                    config.legacy_rsa,
+                    &env.asset,
+                    &env.system_user,
+                    true,
+                    &paths,
+                    &keyword,
+                    max_lines,
+                    cancelled,
+                    |_| {},
+                )
+                .map(|sample| (sample.matched_lines, sample))
+            },
+        )
+    })
+    .await?;
+    Ok(json!({
+        "testEnvironment": environment,
+        "service": service,
+        "kind": kind,
+        "matchedLines": result.matched_lines,
+        "lines": sample.lines,
+        "truncated": sample.truncated,
+        "durationMs": result.duration_ms,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn jump_search(
+    window: WebviewWindow,
+    app: AppHandle,
+    query: Query,
+    on_command: Channel<String>,
+) -> Result<DesktopSearchResult> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+    run(window, app, move |directory, session, connections| {
+        let config: Config = read_file(&directory.join(CONFIG_FILE))?;
+        validate_config(&config)?;
+        let env = config
+            .environments
+            .iter()
+            .find(|env| env.name == query.environment)
+            .ok_or("请先保存要查询的测试环境。")?;
+        let paths = query_files(&query, config.restrict_log_root)?;
+        let password = password_for(&config, session.as_ref(), None)?;
+        let keyword = query.keyword.clone();
+        let (summary, sample) = recorded_query(
+            &directory.join(HISTORY_FILE),
+            query,
+            RecordSource::Manual,
+            || {
+                transport::search(
+                    connections,
+                    &config.host,
+                    config.port,
+                    &config.username,
+                    &password,
+                    config.legacy_rsa,
+                    &env.asset,
+                    &env.system_user,
+                    config.restrict_log_root,
+                    &paths,
+                    &keyword,
+                    DESKTOP_MAX_LINES,
+                    cancelled,
+                    |command| {
+                        // 实际命令只交给发起手动查询的窗口，不进入结果、历史或 MCP。
+                        let _ = on_command.send(command.to_owned());
+                    },
+                )
+                .map(|sample| (sample.matched_lines, sample))
+            },
+        )?;
+        Ok(DesktopSearchResult {
+            summary,
+            lines: sample.lines,
+            truncated: sample.truncated,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_history(window: WebviewWindow, app: AppHandle) -> Result<Vec<Record>> {
+    run(window, app, |directory, _, _| {
+        read_history(&directory.join(HISTORY_FILE)).map(|history| history.records)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_history_limit(window: WebviewWindow, app: AppHandle) -> Result<usize> {
+    run(window, app, |directory, _, _| {
+        read_history(&directory.join(HISTORY_FILE)).map(|history| history.limit)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_set_history_limit(
+    window: WebviewWindow,
+    app: AppHandle,
+    limit: usize,
+) -> Result<usize> {
+    run(window, app, move |directory, _, _| {
+        set_history_limit(&directory.join(HISTORY_FILE), limit)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_clear_history(window: WebviewWindow, app: AppHandle) -> Result<()> {
+    run(window, app, |directory, _, _| {
+        clear_history(&directory.join(HISTORY_FILE))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            host: "jump.example.test".into(),
+            port: 2222,
+            username: "tester".into(),
+            legacy_rsa: false,
+            environments: vec![Environment {
+                name: "test-a".into(),
+                asset: "app-test-13".into(),
+                system_user: "logreader".into(),
+            }],
+            restrict_log_root: true,
+            _legacy_services: vec![],
+        }
+    }
+
+    fn query() -> Query {
+        Query {
+            environment: "test-a".into(),
+            service: "sample-service".into(),
+            kind: Kind::Wf,
+            hours: vec![],
+            keyword: "QUERY_SECRET".into(),
+            file_path: None,
+        }
+    }
+
+    #[test]
+    fn jump_validates_configuration_and_endpoint_binding() {
+        let mut config = config();
+        assert!(validate_config(&config).is_ok());
+        let credential = Credential::for_config(&config, "PASSWORD_SECRET".into());
+        config.environments.push(Environment {
+            name: "TEST-A".into(),
+            ..config.environments[0].clone()
+        });
+        assert!(validate_config(&config).is_err());
+        config.environments.pop();
+        config.host = "other.example.test".into();
+        assert!(!credential.matches(&config));
+        assert!(validate_password("bad\npassword").is_err());
+    }
+
+    #[test]
+    fn jump_asset_import_checks_endpoint_without_requiring_completed_bindings() {
+        let mut config = config();
+        config.environments.push(Environment::default());
+        assert!(validate_endpoint(&config).is_ok());
+        assert!(validate_config(&config).is_err());
+        config.host = "https://jump.example.test/luna/".into();
+        assert!(validate_endpoint(&config).is_err());
+    }
+
+    #[test]
+    fn jump_maps_only_selected_hour_files_and_validates_calendar() {
+        let config = config();
+        let mut query = query();
+        assert_eq!(
+            query_files(&query, config.restrict_log_root).unwrap(),
+            ["/data/logs/sample-service/sample-service.log.wf"]
+        );
+        query.hours = vec!["2024-02-29-23".into(), "2024-03-01-00".into()];
+        assert_eq!(
+            query_files(&query, config.restrict_log_root).unwrap(),
+            [
+                "/data/logs/sample-service/sample-service.log.wf.2024-02-29-23",
+                "/data/logs/sample-service/sample-service.log.wf.2024-03-01-00"
+            ]
+        );
+        query.hours[1] = "2026-02-29-00".into();
+        assert!(query_files(&query, config.restrict_log_root).is_err());
+        query.hours[1] = query.hours[0].clone();
+        assert!(query_files(&query, config.restrict_log_root).is_err());
+        query.kind = Kind::Startup;
+        assert!(query_files(&query, config.restrict_log_root).is_err());
+        query.hours.clear();
+        assert_eq!(
+            query_files(&query, config.restrict_log_root).unwrap(),
+            ["/data/logs/sample-service/startup_log"]
+        );
+        query.service = "../another-service".into();
+        assert!(query_files(&query, config.restrict_log_root).is_err());
+    }
+
+    #[test]
+    fn jump_migrates_old_service_lists_without_disabling_root_restriction() {
+        let old = serde_json::json!({
+            "host": "jump.example.test", "port": 2222, "username": "tester", "legacyRsa": false,
+            "environments": [], "services": ["old-service"]
+        });
+        let mut loaded: Config = serde_json::from_value(old).unwrap();
+        assert!(loaded.restrict_log_root);
+        assert!(query_files(&query(), loaded.restrict_log_root).is_ok());
+        loaded.restrict_log_root = false;
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(saved["restrictLogRoot"], false);
+        assert!(saved.get("services").is_none());
+        assert!(
+            !serde_json::from_value::<Config>(saved)
+                .unwrap()
+                .restrict_log_root
+        );
+    }
+
+    #[test]
+    fn jump_explicit_file_respects_scope_and_rejects_path_traversal() {
+        let mut config = config();
+        let mut query = query();
+        query.kind = Kind::File;
+        query.service.clear();
+        query.file_path = Some("/data/logs/example/app.log".into());
+        assert_eq!(
+            query_files(&query, config.restrict_log_root).unwrap(),
+            ["/data/logs/example/app.log"]
+        );
+        for path in [
+            "/data/logs-other/app.log",
+            "/data/logs/../other/app.log",
+            "/var/log/app.log",
+        ] {
+            query.file_path = Some(path.into());
+            assert!(query_files(&query, config.restrict_log_root).is_err());
+        }
+        config.restrict_log_root = false;
+        assert_eq!(
+            query_files(&query, config.restrict_log_root).unwrap(),
+            ["/var/log/app.log"]
+        );
+        for path in [
+            "app.log",
+            "/var/../app.log",
+            "/var//app.log",
+            "/proc/self/environ",
+            "/var/log/app.log\n",
+        ] {
+            query.file_path = Some(path.into());
+            assert!(query_files(&query, config.restrict_log_root).is_err());
+        }
+        query.file_path = Some("/var/log/app.log".into());
+        query.hours = vec!["2024-02-29-23".into()];
+        assert!(query_files(&query, config.restrict_log_root).is_err());
+    }
+
+    #[test]
+    fn jump_records_explicit_files_by_basename_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let mut query = query();
+        query.kind = Kind::File;
+        query.service.clear();
+        query.file_path = Some("/var/log/PRIVATE_DIR/example.log".into());
+        assert!(recorded_count(&path, query, || Ok(2)).is_ok());
+        let data = fs::read_to_string(path).unwrap();
+        assert!(data.contains("example.log"));
+        assert!(!data.contains("PRIVATE_DIR") && !data.contains("QUERY_SECRET"));
+    }
+
+    #[test]
+    fn jump_history_keeps_old_rows_without_guessing_their_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        write_file(
+            &path,
+            &json!([{
+                "id": "old-record", "timestamp": 1, "environment": "test-a",
+                "service": "sample-service", "kind": "info", "hours": [],
+                "durationMs": 1, "status": "success", "matchedLines": 0
+            }]),
+        )
+        .unwrap();
+        assert!(recorded_count(&path, query(), || Ok(2)).is_ok());
+        let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(data["limit"], DEFAULT_HISTORY_LIMIT);
+        assert_eq!(data["records"][0]["source"], "manual");
+        assert_eq!(data["records"][1]["id"], "old-record");
+        assert_eq!(data["records"][1]["source"], "unknown");
+    }
+
+    #[test]
+    fn jump_records_success_and_failure_without_keywords_or_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        assert_eq!(
+            recorded_count(&path, query(), || Ok(0))
+                .unwrap()
+                .matched_lines,
+            0
+        );
+        assert!(recorded_count(&path, query(), || Err("TERMINAL_SECRET".into())).is_err());
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("QUERY_SECRET") && !data.contains("TERMINAL_SECRET"));
+        let rows = read_history(&path).unwrap().records;
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].status, RecordStatus::Failed));
+        assert_eq!(rows[1].matched_lines, Some(0));
+    }
+
+    #[test]
+    fn jump_mcp_search_limits_requests_to_service_logs_and_capped_rows() {
+        let args = json!({"environment":"test-a", "service":"sample-service", "keyword":"ERROR"});
+        let (_, paths, limit) = prepare_mcp_search(&args).unwrap();
+        assert_eq!(limit, MCP_DEFAULT_LINES);
+        assert_eq!(paths, ["/data/logs/sample-service/sample-service.log.info"]);
+        for (field, value) in [
+            ("environment", json!("../test-a")),
+            ("service", json!("/var/log/sample-service")),
+            ("kind", json!("file")),
+            ("filePath", json!("/var/log/sample-service.log")),
+            ("host", json!("other.example.test")),
+            ("command", json!("fixture")),
+            ("maxLines", json!(0)),
+            ("maxLines", json!(MCP_MAX_LINES + 1)),
+            ("maxLines", Value::Null),
+            ("hours", json!(["2025-02-29-13"])),
+            ("keyword", json!("\nERROR")),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            assert!(!valid_mcp_search(&invalid), "unexpectedly accepted {field}");
+        }
+    }
+
+    #[test]
+    fn jump_manual_samples_are_in_the_result_but_not_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let (summary, lines) = recorded_query(&path, query(), RecordSource::Manual, || {
+            Ok((7, vec!["PRIVATE_SAMPLE".to_owned()]))
+        })
+        .unwrap();
+        let response = serde_json::to_value(DesktopSearchResult {
+            summary,
+            lines,
+            truncated: true,
+        })
+        .unwrap();
+        assert_eq!(response["matchedLines"], 7);
+        assert_eq!(response["lines"], json!(["PRIVATE_SAMPLE"]));
+        assert_eq!(response["truncated"], true);
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("PRIVATE_SAMPLE"));
+        assert!(matches!(
+            read_history(&path).unwrap().records[0].source,
+            RecordSource::Manual
+        ));
+    }
+
+    #[test]
+    fn jump_mcp_samples_are_returned_but_never_written_to_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let (_, lines) = recorded_query(&path, query(), RecordSource::Mcp, || {
+            Ok((7, vec!["PRIVATE_SAMPLE".to_owned()]))
+        })
+        .unwrap();
+        assert_eq!(lines, ["PRIVATE_SAMPLE"]);
+        let data = fs::read_to_string(path).unwrap();
+        assert!(!data.contains("PRIVATE_SAMPLE") && !data.contains("QUERY_SECRET"));
+        let history: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(history["records"][0]["source"], "mcp");
+        assert_eq!(history["records"][0]["matchedLines"], 7);
+    }
+
+    #[test]
+    fn jump_history_limit_persists_and_trims_oldest_across_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        assert_eq!(read_history(&path).unwrap().limit, DEFAULT_HISTORY_LIMIT);
+        assert!(!path.exists());
+        recorded_count(&path, query(), || Ok(1)).unwrap();
+        recorded_query(&path, query(), RecordSource::Mcp, || Ok((2, ()))).unwrap();
+        recorded_count(&path, query(), || Ok(3)).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(set_history_limit(&path, 0).is_err());
+        assert!(set_history_limit(&path, MAX_HISTORY_LIMIT + 1).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        assert_eq!(set_history_limit(&path, 2).unwrap(), 2);
+        let history = read_history(&path).unwrap();
+        assert_eq!(history.limit, 2);
+        let hits = |history: &History| {
+            history
+                .records
+                .iter()
+                .map(|row| row.matched_lines)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits(&history), [Some(3), Some(2)]);
+        assert!(matches!(history.records[1].source, RecordSource::Mcp));
+
+        recorded_query(&path, query(), RecordSource::Mcp, || Ok((4, ()))).unwrap();
+        assert_eq!(hits(&read_history(&path).unwrap()), [Some(4), Some(3)]);
+        assert_eq!(set_history_limit(&path, 3).unwrap(), 3);
+        assert_eq!(hits(&read_history(&path).unwrap()), [Some(4), Some(3)]);
+    }
+
+    #[test]
+    fn jump_clear_history_removes_all_sources_and_preserves_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        set_history_limit(&path, 3).unwrap();
+        for source in [
+            RecordSource::Mcp,
+            RecordSource::Manual,
+            RecordSource::Unknown,
+        ] {
+            recorded_query(&path, query(), source, || Ok((1, ()))).unwrap();
+        }
+        assert_eq!(read_history(&path).unwrap().records.len(), 3);
+
+        clear_history(&path).unwrap();
+
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved, json!({"limit": 3, "records": []}));
+    }
+
+    #[test]
+    fn jump_clear_history_accepts_legacy_records_and_keeps_default_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        write_file(
+            &path,
+            &json!([{
+                "id": "old-record", "timestamp": 1, "environment": "test-a",
+                "service": "sample-service", "kind": "info", "hours": [],
+                "durationMs": 1, "status": "success", "matchedLines": 0
+            }]),
+        )
+        .unwrap();
+
+        clear_history(&path).unwrap();
+        clear_history(&path).unwrap();
+
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"limit": DEFAULT_HISTORY_LIMIT, "records": []})
+        );
+    }
+
+    #[test]
+    fn jump_clear_history_preserves_corrupt_or_invalid_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        for data in ["{", r#"{"limit":0,"records":[]}"#] {
+            fs::write(&path, data).unwrap();
+
+            assert!(clear_history(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn jump_keeps_corrupt_history_and_does_not_open_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        fs::write(&path, "{").unwrap();
+        let result = recorded_count(&path, query(), || panic!("损坏记录时不应打开 SSH 会话"));
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+}

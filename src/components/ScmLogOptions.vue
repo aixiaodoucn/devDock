@@ -108,9 +108,9 @@ onMounted(() => {
         </button>
       </div>
       <p class="hint" id="match-limit-hint">
-        显式指定的 maxLines 受此上限约束，默认上限为 500 行，可设为 1–10000 的整数。省略 maxLines
-        时，搜索最多返回 20
-        行或所设上限中的较小值，扫描默认仅统计匹配行数。返回的日志原文可能进入客户端历史记录或模型服务。
+        SCM 生产日志和 Jump 测试日志的 MCP 查询共享此上限，默认 500 行，可设为 1–10000 的整数。Jump
+        另有 100 行硬上限。省略 maxLines 时，搜索最多返回 20 行或所设上限中的较小值；SCM
+        扫描默认仅统计匹配行数。返回的日志原文可能进入客户端历史记录或模型服务。
       </p>
       <p v-if="limitError" class="error" role="alert">{{ limitError }}</p>
     </div>

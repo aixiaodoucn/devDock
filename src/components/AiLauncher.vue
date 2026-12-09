@@ -28,7 +28,7 @@ const selectionHint = computed(() => {
   if (unavailable.value) return '当前项目的终端命令已移除或禁用，请重新选择';
   return available.value.length
     ? '请设置全局默认命令，或为当前项目单独选择'
-    : '请先在偏好设置配置并启用终端命令';
+    : '请先在设置配置并启用终端命令';
 });
 function selectTool(event: Event) {
   emit('select', (event.target as HTMLSelectElement).value);

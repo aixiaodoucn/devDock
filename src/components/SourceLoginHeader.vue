@@ -21,13 +21,14 @@ defineEmits<{ refresh: []; logout: [] }>();
       <span class="source-state" role="status" :class="{ online: connected }">{{ state }}</span>
       <button
         type="button"
-        class="button small"
+        class="button small status-refresh"
         :aria-label="refreshLabel || '刷新状态'"
         :disabled="disabled"
         @click="$emit('refresh')"
       >
         刷新状态
       </button>
+      <slot name="after-refresh" />
       <button
         v-if="connected && !hideLogout"
         type="button"

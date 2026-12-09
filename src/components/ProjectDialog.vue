@@ -108,7 +108,7 @@ async function loadNodeVersions() {
   const dir = nodeDirectory.value;
   if (manager === 'system' || missingPublicEnvironment.value) return;
   if (dir && !isAbsolutePath(dir)) {
-    error.value = '版本数据目录必须是完整的绝对路径，请到偏好设置检查公共环境。';
+    error.value = '版本数据目录必须是完整的绝对路径，请到设置检查公共环境。';
     return;
   }
   readingNodes.value = true;
@@ -462,7 +462,7 @@ function submit() {
       return;
     }
     if (publicNodeManager.value) {
-      // 项目只保存版本；管理器与根目录始终从公共偏好设置解析。
+      // 项目只保存版本；管理器与根目录始终从公共设置解析。
       item.nodeManager = 'inherit';
       if (publicNodeManager.value === 'system') item.nodeVersion = '';
       item.nvmDir = '';
@@ -612,14 +612,14 @@ function submit() {
           </div>
           <div v-if="draft.type === 'nodejs'" class="node-version-setting">
             <p v-if="legacyEnvironment" class="field-help">
-              尚未设置公共环境，使用原项目配置。请到偏好设置配置公共 Node.js 环境。
+              尚未设置公共环境，使用原项目配置。请到设置配置公共 Node.js 环境。
             </p>
             <template v-if="missingPublicEnvironment && draft.nodeVersion">
               <p class="field-help">
                 已保存
                 {{
                   draft.nodeVersion
-                }}（本机未检测到）。尚未设置公共环境，请到偏好设置配置后使用；保存将保留原版本。
+                }}（本机未检测到）。尚未设置公共环境，请到设置配置后使用；保存将保留原版本。
               </p>
             </template>
             <template v-else-if="nodeManager !== 'system' && !missingPublicEnvironment">
@@ -627,7 +627,7 @@ function submit() {
                 {{ publicNodeManager ? '公共环境模式' : '原项目环境模式' }}：{{
                   NODE_MANAGER_LABELS[nodeManager]
                 }}
-                · 版本数据目录：{{ nodeDirectory || '自动检测' }}。管理器和目录请到偏好设置修改。
+                · 版本数据目录：{{ nodeDirectory || '自动检测' }}。管理器和目录请到设置修改。
               </p>
               <label for="project-node-version" class="field-label">Node.js 精确版本</label>
               <div class="version-select-row">
@@ -666,14 +666,14 @@ function submit() {
               </p>
               <p v-if="nodesLoaded && !availableNodeVersions.length" class="field-help">
                 未发现已安装的 {{ NODE_MANAGER_LABELS[nodeManager] }} Node.js
-                版本，请到偏好设置检查公共环境，或选择跟随终端默认环境。
+                版本，请到设置检查公共环境，或选择跟随终端默认环境。
               </p>
             </template>
             <p v-else class="field-help">
               跟随终端默认环境。{{
                 publicNodeManager === 'system'
                   ? '公共环境模式：终端默认。'
-                  : '可到偏好设置配置公共 Node.js 环境。'
+                  : '可到设置配置公共 Node.js 环境。'
               }}
             </p>
             <p class="field-help">

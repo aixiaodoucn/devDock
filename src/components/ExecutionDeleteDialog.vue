@@ -1,10 +1,20 @@
 <script setup lang="ts">
 import { nextTick, ref, useId } from 'vue';
 
-const props = defineProps<{
-  confirm: () => Promise<void>;
-  fallback: HTMLButtonElement | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    confirm: () => Promise<void>;
+    fallback: HTMLButtonElement | null;
+    title?: string;
+    description?: string;
+    confirmLabel?: string;
+  }>(),
+  {
+    title: '确认删除执行记录',
+    description: '删除这条执行记录后无法恢复。',
+    confirmLabel: '确认删除',
+  },
+);
 const emit = defineEmits<{ cancel: [] }>();
 const dialog = ref<HTMLDialogElement | null>(null);
 const cancelButton = ref<HTMLButtonElement | null>(null);
@@ -23,7 +33,7 @@ function open(button: HTMLButtonElement) {
 function close() {
   if (!dialog.value?.open) return;
   dialog.value.close();
-  // 删除成功后原按钮可能已随记录移除，此时返回列表的刷新按钮。
+  // 删除或清空后，原按钮可能已移除或禁用，此时返回列表的刷新按钮。
   (trigger?.isConnected && !trigger.disabled ? trigger : props.fallback)?.focus();
   trigger = null;
 }
@@ -53,11 +63,11 @@ defineExpose({ open });
   <dialog
     ref="dialog"
     role="alertdialog"
-    aria-label="确认删除执行记录"
+    :aria-label="title"
     :aria-describedby="descriptionId"
     @cancel.prevent="cancel"
   >
-    <p :id="descriptionId">删除这条执行记录后无法恢复。</p>
+    <p :id="descriptionId">{{ description }}</p>
     <div class="actions">
       <button
         ref="cancelButton"
@@ -72,7 +82,7 @@ defineExpose({ open });
         取消
       </button>
       <button type="button" class="button small danger" :disabled="submitting" @click="submit">
-        确认删除
+        {{ confirmLabel }}
       </button>
     </div>
   </dialog>

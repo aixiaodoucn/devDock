@@ -92,6 +92,7 @@ fn file_path(root: &Path, key: &str, create: bool) -> Result<Option<PathBuf>> {
             | "scm-prodlog-password"
             | "sqlpad-password"
             | "mysql-direct-passwords"
+            | "jump-log-password"
     ) {
         return Err(UNAVAILABLE.into());
     }
@@ -270,6 +271,19 @@ mod tests {
         assert_eq!(read_at(&dev, "mcp-bridge").unwrap(), None);
         assert_eq!(read_at(&dev, "scm").unwrap().as_deref(), Some("scm"));
     }
+    #[test]
+    fn jump_credentials_load_on_first_open_and_can_be_saved_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        let key = "jump-log-password";
+        assert_eq!(read_at(&root, key).unwrap(), None);
+        assert!(!root.exists());
+        write_at(&root, key, "fixture").unwrap();
+        assert_eq!(read_at(&root, key).unwrap().as_deref(), Some("fixture"));
+        clear_at(&root, key).unwrap();
+        assert_eq!(read_at(&root, key).unwrap(), None);
+    }
+
     #[test]
     fn sqlpad_skips_legacy_protected_files_and_only_replaces_or_removes_the_marker() {
         let dir = tempfile::tempdir().unwrap();

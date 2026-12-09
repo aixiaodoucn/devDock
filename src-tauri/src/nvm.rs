@@ -71,7 +71,7 @@ pub(crate) fn effective_manager(project: &Project) -> Result<&str> {
         "nvm" | "fnm" if project.node_version.is_empty() => Ok("system"),
         manager @ ("system" | "nvm" | "fnm") => Ok(manager),
         "inherit" if project.node_version.is_empty() => Ok("system"),
-        "inherit" => Err("请在偏好设置配置公共Node环境".into()),
+        "inherit" => Err("请在设置配置公共Node环境".into()),
         _ => Err("nodeManager 必须为 inherit、system、nvm 或 fnm".into()),
     }
 }
@@ -141,7 +141,7 @@ pub fn resolve_project(project: &Project, settings: &Settings) -> Result<Project
         resolved.nvm_dir = settings.nvm_dir.clone();
         resolved.fnm_dir = settings.fnm_dir.clone();
     } else if project.node_manager == "inherit" {
-        return Err("请在偏好设置配置公共Node环境".into());
+        return Err("请在设置配置公共Node环境".into());
     }
     Ok(resolved)
 }
@@ -1134,7 +1134,7 @@ mod tests {
         crate::config::parse(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(
             resolve_project(&project, &settings).unwrap_err(),
-            "请在偏好设置配置公共Node环境"
+            "请在设置配置公共Node环境"
         );
         assert!(selected_node(&project, false).is_err());
         let action: Action = serde_json::from_value(serde_json::json!({"id":"a","name":"A","kind":"shell","platform":"web","menuPath":[],"command":"npm run dev"})).unwrap();

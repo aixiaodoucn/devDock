@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   Plus,
-  Settings2,
+  Settings as SettingsIcon,
   Search,
   ArrowUpRight,
   FolderOpen,
@@ -25,8 +25,6 @@ import {
   Trash2,
   Cpu,
   Copy,
-  Palette,
-  CircleHelp,
   Activity,
   ArrowLeft,
   History,
@@ -36,7 +34,6 @@ import SqlpadApproval from './components/SqlpadApproval.vue';
 import ProjectDialog from './components/ProjectDialog.vue';
 import GitBranch from './components/GitBranch.vue';
 import SettingsPage from './components/SettingsPage.vue';
-import HelpPage from './components/HelpPage.vue';
 import AiLauncher from './components/AiLauncher.vue';
 import AppUpdater from './components/AppUpdater.vue';
 import EnvironmentCheck from './components/EnvironmentCheck.vue';
@@ -55,7 +52,6 @@ import {
   mergeConfig,
   PLATFORM_LABELS,
   TYPE_LABELS,
-  THEME_OPTIONS,
   projectNodeManager,
   NODE_MANAGER_LABELS,
 } from './types';
@@ -77,7 +73,7 @@ const sidebar = useSidebarResize();
 const config = ref<AppConfig>(defaultConfig());
 const backendPageCache = new Map<string, BackendPageSnapshot>();
 const selectedId = ref('');
-const page = ref<'project' | 'settings' | 'help' | 'history'>('project');
+const page = ref<'project' | 'settings' | 'history'>('project');
 type SettingsTarget = 'mcp' | 'tools' | 'commands' | 'project-scm';
 const settingsTarget = ref<SettingsTarget>('mcp');
 function openSettings(target: SettingsTarget = 'mcp') {
@@ -255,11 +251,6 @@ async function updatePreference(patch: Partial<Pick<Settings, 'theme' | 'openOut
 }
 function setTheme(theme: ThemeName) {
   return updatePreference({ theme });
-}
-async function setThemeFromMenu(event: Event) {
-  const input = event.target as HTMLSelectElement;
-  await setTheme(input.value as ThemeName);
-  input.value = config.value.settings.theme;
 }
 async function setOpenOutput(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -676,22 +667,6 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
           {{ search ? '没有匹配的项目' : '你的项目将在这里排列' }}
         </p>
       </nav>
-      <button class="add-project" :disabled="loadFailed || loading" @click="editing = newProject()">
-        <Plus :size="17" />添加项目
-      </button>
-      <div class="sidebar-bottom">
-        <button :class="['settings-button', { active: page === 'help' }]" @click="page = 'help'">
-          <CircleHelp :size="18" />使用帮助<span>↗</span>
-        </button>
-        <button
-          :class="['settings-button', { active: page === 'settings' }]"
-          :disabled="loadFailed"
-          @click="openSettings()"
-        >
-          <Settings2 :size="18" />偏好设置<span>↗</span>
-        </button>
-        <div class="local-status"><span></span>{{ desktop ? '本地工作台' : '浏览器预览' }}</div>
-      </div>
       <div
         class="sidebar-resizer"
         role="separator"
@@ -714,11 +689,7 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
       <header class="topbar">
         <div class="breadcrumbs">
           <span>工作空间</span><ChevronRight :size="13" /><strong>{{
-            page === 'help'
-              ? '使用帮助'
-              : page === 'settings'
-                ? '偏好设置'
-                : project?.name || '概览'
+            page === 'settings' ? '设置' : project?.name || '概览'
           }}</strong>
           <template v-if="page === 'history'">
             <ChevronRight :size="13" /><strong>构建历史</strong>
@@ -733,20 +704,30 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
           >
             <span class="topbar-task-dot"></span>{{ statusLabels[currentTask.status] }}
           </button>
-          <label class="theme-toggle" title="切换主题">
-            <Palette :size="14" />
-            <select
-              aria-label="切换主题"
-              :value="config.settings.theme"
-              :disabled="saving || loading || loadFailed"
-              @change="setThemeFromMenu"
-            >
-              <option v-for="theme in THEME_OPTIONS" :key="theme.id" :value="theme.id">
-                {{ theme.name }}
-              </option>
-            </select>
-            <span class="theme-toggle-dot"></span>
-          </label>
+          <button
+            type="button"
+            class="button small primary topbar-add-project"
+            aria-label="添加项目"
+            title="添加项目"
+            :disabled="loadFailed || loading"
+            @click="editing = newProject()"
+          >
+            <Plus :size="16" aria-hidden="true" /><span>添加项目</span>
+          </button>
+          <button
+            type="button"
+            class="button small topbar-settings"
+            aria-label="设置"
+            title="设置"
+            :aria-current="page === 'settings' ? 'page' : undefined"
+            :disabled="loadFailed"
+            @click="openSettings()"
+          >
+            <span class="topbar-settings-icon" aria-hidden="true">
+              <SettingsIcon :size="13" />
+            </span>
+            <span>设置</span>
+          </button>
           <span
             v-if="!desktop"
             class="preview-badge"
@@ -764,8 +745,7 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
           <X :size="16" />
         </button>
       </div>
-      <HelpPage v-if="page === 'help'" />
-      <div v-else-if="loading" class="loading-state">
+      <div v-if="loading" class="loading-state">
         <RefreshCw :size="24" class="spinning" />
         <p>正在载入工作空间…</p>
       </div>
@@ -871,7 +851,7 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
             >
               <Activity :size="15" />环境体检
             </button>
-            <button class="button" :disabled="busy" @click="editProject">
+            <button class="button primary" :disabled="busy" @click="editProject">
               <Pencil :size="15" />编辑项目
             </button>
             <div class="dropdown-wrap">

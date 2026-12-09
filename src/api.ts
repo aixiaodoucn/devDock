@@ -1,4 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { downloadDir, join } from '@tauri-apps/api/path';
 import type {
@@ -22,6 +22,12 @@ import type {
   BackendGitOperation,
   PomBlockChoice,
   LogMcpStatus,
+  JumpConfig,
+  JumpHistoryRecord,
+  JumpLogQuery,
+  JumpLogResult,
+  JumpStatus,
+  JumpTestResult,
   MysqlDirectInput,
   MysqlDirectStatus,
   MysqlDirectTestResult,
@@ -146,6 +152,40 @@ export const api = {
   },
   mcpToolCatalog() {
     return native<McpCatalogTool[]>('mcp_tool_catalog');
+  },
+  jumpStatus() {
+    return native<JumpStatus>('jump_status');
+  },
+  jumpSave(config: JumpConfig, rememberPassword: boolean, password?: string) {
+    return native<JumpStatus>('jump_save', {
+      config,
+      rememberPassword,
+      ...(password === undefined ? {} : { password }),
+    });
+  },
+  jumpTest(config: JumpConfig, password?: string) {
+    return native<JumpTestResult>('jump_test', {
+      config,
+      ...(password === undefined ? {} : { password }),
+    });
+  },
+  jumpSearch(query: JumpLogQuery, onCommand?: (command: string) => void) {
+    if (!desktop) return native<JumpLogResult>('jump_search', { query });
+    const channel = new Channel<string>();
+    if (onCommand) channel.onmessage = onCommand;
+    return native<JumpLogResult>('jump_search', { query, onCommand: channel });
+  },
+  jumpHistory() {
+    return native<JumpHistoryRecord[]>('jump_history');
+  },
+  jumpHistoryLimit() {
+    return native<number>('jump_history_limit');
+  },
+  jumpSetHistoryLimit(limit: number) {
+    return native<number>('jump_set_history_limit', { limit });
+  },
+  jumpClearHistory() {
+    return native<void>('jump_clear_history');
   },
   scmExecutionHistory(kind: ScmHistoryKind) {
     return native<ScmHistoryRecord[]>('scm_execution_history', { kind });

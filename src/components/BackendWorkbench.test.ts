@@ -390,7 +390,7 @@ it('未登录时隐藏创建和修改项目入口', async () => {
   const panel = await mount();
   try {
     expect(panel.root.querySelector('input[type=password]')).toBeNull();
-    expect(panel.root.textContent).toContain('偏好设置 → MCP 服务 → 连接与权限');
+    expect(panel.root.textContent).toContain('设置 → 连接与工具 → 连接与权限');
     button(panel.root, '去登录').click();
     expect(panel.openProjectScm).toHaveBeenCalledOnce();
     expect(panel.root.textContent).not.toContain('创建 SCM 项目');

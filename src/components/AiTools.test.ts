@@ -87,7 +87,7 @@ describe('项目终端命令', () => {
       panel.root.querySelector<HTMLButtonElement>('.primary')!.click();
       expect(launch).not.toHaveBeenCalled();
       expect(configure).toHaveBeenCalledTimes(2);
-      expect(panel.root.textContent).toContain('请先在偏好设置配置并启用终端命令');
+      expect(panel.root.textContent).toContain('请先在设置配置并启用终端命令');
     } finally {
       panel.dispose();
     }

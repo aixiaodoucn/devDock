@@ -136,7 +136,7 @@ fn check_with(
                 "node",
                 "Node 环境",
                 "error",
-                "Node 配置错误，请在偏好设置配置公共Node环境并检查精确版本和绝对数据目录",
+                "Node 配置错误，请在设置配置公共Node环境并检查精确版本和绝对数据目录",
             ),
         }
     }
@@ -279,7 +279,7 @@ fn check_jdk(
         configured.into()
     };
     let (status, detail) = if jdk.as_os_str().is_empty() {
-        ("warning", "未显式配置 JDK；构建时会尝试系统查询，体检未运行该查询。请在项目或偏好设置中选择 JDK，以确认版本和兼容性")
+        ("warning", "未显式配置 JDK；构建时会尝试系统查询，体检未运行该查询。请在项目或设置中选择 JDK，以确认版本和兼容性")
     } else if jdk.is_absolute() && jdk.join("bin/java").is_file() {
         (
             "warning",
@@ -770,7 +770,7 @@ mod tests {
             .find(|item| item.id == "node")
             .unwrap()
             .detail
-            .contains("偏好设置"));
+            .contains("请在设置配置公共Node环境"));
         settings.node_manager = "fnm".into();
         settings.fnm_dir = dir.path().to_string_lossy().into();
         let node = dir

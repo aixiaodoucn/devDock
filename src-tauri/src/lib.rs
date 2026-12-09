@@ -8,6 +8,7 @@ mod db_approval;
 mod environment;
 mod git;
 mod hbuilder_owner;
+mod jump;
 mod local_credentials;
 mod log_access;
 pub mod log_bridge;
@@ -1210,6 +1211,7 @@ pub fn run() {
         .manage(scm_deploy::Runtime::default())
         .manage(scm::LogRuntime::default())
         .manage(db_approval::Runtime::default())
+        .manage(jump::Runtime::default())
         .manage(sqlpad::Runtime::default())
         .manage(sqlpad::history::History::default())
         .manage(mysql_direct::history::MysqlHistory::default())
@@ -1318,6 +1320,14 @@ pub fn run() {
             sqlpad::history::sqlpad_delete_execution,
             sqlpad::history::sqlpad_clear_history,
             sqlpad::history::sqlpad_rerun_execution,
+            jump::jump_status,
+            jump::jump_save,
+            jump::jump_test,
+            jump::jump_search,
+            jump::jump_history,
+            jump::jump_history_limit,
+            jump::jump_set_history_limit,
+            jump::jump_clear_history,
             mysql_direct::mysql_direct_status,
             mysql_direct::mysql_direct_save,
             mysql_direct::mysql_direct_remove,
@@ -1462,6 +1472,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             #[cfg(target_os = "macos")]
             tray_panel::shutdown();
+            jump::close_sessions(handle);
             tasks::cancel_all(handle);
         }
         _ => {}

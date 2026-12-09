@@ -1,46 +1,4 @@
-/* 主题入口与预览只负责外观，不干扰开发工具表单和构建配置。 */
-.theme-toggle {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  height: var(--control-height-small);
-  padding: 0 10px;
-  border: 1px solid var(--accent-border);
-  border-radius: 20px;
-  background: var(--paper);
-  color: var(--accent-text);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.theme-toggle:hover {
-  background: var(--accent-soft);
-}
-.theme-toggle:focus-within {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 2px;
-}
-.theme-toggle select {
-  width: auto;
-  height: 100%;
-  min-height: 0;
-  padding: 0 18px 0 0;
-  border: 0;
-  background-color: transparent;
-  background-position: right center;
-  color: inherit;
-  font: inherit;
-  box-shadow: none;
-  cursor: pointer;
-}
-.theme-toggle-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-  margin-left: 2px;
-}
+/* 设置页主题预览样式与工具、构建设置相互独立。 */
 .appearance-section {
   margin-bottom: 20px;
 }
