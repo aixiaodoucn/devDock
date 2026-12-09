@@ -4,6 +4,7 @@ import { X, Plus, Trash2, FolderGit2, RefreshCw } from 'lucide-vue-next';
 import type { Project, Settings, Tools, Action, NodeVersion, UniappScript } from '../types';
 import {
   PLATFORM_LABELS,
+  TYPE_LABELS,
   NODE_MANAGER_LABELS,
   projectNodeManager,
   normalizeProjectPlatforms,
@@ -550,13 +551,19 @@ function submit() {
           <X :size="20" />
         </button>
       </header>
-      <div class="project-type-control">
-        <label for="project-type">项目类型</label>
-        <select id="project-type" v-model="draft.type" :disabled="saving" @change="changeType">
-          <option value="uniapp">uni-app</option>
-          <option value="nodejs">Node.js</option>
-          <option value="backend">后端项目</option>
-        </select>
+      <div class="project-type-control" role="radiogroup" aria-labelledby="project-type-label">
+        <span id="project-type-label" class="field-label">项目类型</span>
+        <label v-for="(label, type) in TYPE_LABELS" :key="type">
+          <input
+            v-model="draft.type"
+            type="radio"
+            name="project-type"
+            :value="type"
+            :disabled="saving"
+            @change="changeType"
+          />
+          {{ label }}
+        </label>
       </div>
       <nav class="tabs modal-tabs" aria-label="项目设置分类">
         <button :class="{ active: tab === 'general' }" @click="tab = 'general'">基本信息</button

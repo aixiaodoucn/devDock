@@ -1617,8 +1617,9 @@ button {
 }
 .project-type-control {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 18px;
+  gap: 8px 18px;
   margin: 0 20px 8px;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -1627,11 +1628,11 @@ button {
   flex-shrink: 0;
 }
 .project-type-control label {
+  flex-direction: row;
+  align-items: center;
   flex-shrink: 0;
+  white-space: nowrap;
   color: var(--text-secondary);
-}
-.project-type-control select {
-  flex: 1;
 }
 .platform-options {
   display: flex;

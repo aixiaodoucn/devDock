@@ -202,9 +202,9 @@ describe('Node 项目版本选择', () => {
           button.textContent?.replace('✓', '').trim(),
         ),
       ).toEqual(['Web', '小程序']);
-      const type = dialog.root.querySelector<HTMLSelectElement>('#project-type')!;
-      type.value = 'uniapp';
-      type.dispatchEvent(new Event('change', { bubbles: true }));
+      dialog.root
+        .querySelector<HTMLInputElement>('input[name="project-type"][value="uniapp"]')!
+        .click();
       await nextTick();
       const buttons = Array.from(
         dialog.root.querySelectorAll<HTMLButtonElement>('.platform-option'),

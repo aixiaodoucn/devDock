@@ -143,15 +143,18 @@ describe('后端项目保存', () => {
   it('切类型保留配置并阻止非backend保存，切回后端配置仍在', async () => {
     const dialog = await mountDialog();
     try {
-      const select = dialog.root.querySelector<HTMLSelectElement>('#project-type')!;
-      select.value = 'nodejs';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+      const type = (value: string) =>
+        dialog.root.querySelector<HTMLInputElement>(
+          `input[type="radio"][name="project-type"][value="${value}"]`,
+        )!;
+      expect(type('backend').checked).toBe(true);
+      expect(type('uniapp').checked).toBe(false);
+      type('nodejs').click();
       await nextTick();
       await dialog.submit();
       expect(dialog.save).not.toHaveBeenCalled();
       expect(dialog.root.querySelector('[role="alert"]')?.textContent).toContain('切回后端');
-      select.value = 'backend';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+      type('backend').click();
       await nextTick();
       expect(
         dialog.root.querySelector<HTMLInputElement>('[aria-label="子项目 1 名称"]')?.value,
