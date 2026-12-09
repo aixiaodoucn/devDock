@@ -1826,7 +1826,7 @@ beforeEach(() => {
   });
   vi.mocked(api.executeBackendGit).mockResolvedValue('task');
 });
-it('预检不执行，push 默认关闭，确认后执行且与保存互斥', async () => {
+it('开发分支切换预检不推送，确认后执行且与保存互斥', async () => {
   const panel = await ready();
   click(panel.root, 'checkout(dev)');
   await flush();
@@ -2192,40 +2192,73 @@ it('切换项目后不刷新或清除新项目的结果，也不显示旧项目�
   }
 });
 
-it('保存中与预检中均禁止重复提交操作，合并默认不推送', async () => {
+it('保存中与预检中均禁止重复提交操作，合并默认勾选推送', async () => {
   const panel = await ready();
-  panel.saving.value = true;
-  await flush();
-  click(panel.root, 'checkout(dev)');
-  expect(api.prepareBackendGit).not.toHaveBeenCalled();
-  panel.saving.value = false;
-  await flush();
-  let resolve!: (value: Awaited<ReturnType<typeof api.prepareBackendGit>>) => void;
-  vi.mocked(api.prepareBackendGit).mockReturnValueOnce(
-    new Promise((done) => {
-      resolve = done;
-    }),
-  );
-  click(panel.root, 'merge(dev->test)');
-  await flush();
-  click(panel.root, 'merge(dev->test)');
-  expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
-  expect(api.prepareBackendGit).toHaveBeenLastCalledWith(
-    'example',
-    expect.any(Array),
-    'merge',
-    false,
-    false,
-  );
-  resolve({
-    planId: 'plan',
-    projectId: 'example',
-    operation: 'merge',
-    push: false,
-    repositories: [],
-  });
-  await flush();
-  panel.close();
+  try {
+    const checkbox = panel.root.querySelector<HTMLInputElement>('.toolbar label.checkbox input')!;
+    expect(checkbox.checked).toBe(true);
+    panel.saving.value = true;
+    await flush();
+    click(panel.root, 'checkout(dev)');
+    expect(api.prepareBackendGit).not.toHaveBeenCalled();
+    panel.saving.value = false;
+    await flush();
+    let resolve!: (value: Awaited<ReturnType<typeof api.prepareBackendGit>>) => void;
+    vi.mocked(api.prepareBackendGit).mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    click(panel.root, 'merge(dev->test)');
+    await flush();
+    click(panel.root, 'merge(dev->test)');
+    expect(api.prepareBackendGit).toHaveBeenCalledTimes(1);
+    expect(api.prepareBackendGit).toHaveBeenLastCalledWith(
+      'example',
+      expect.any(Array),
+      'merge',
+      true,
+      false,
+    );
+    resolve({
+      planId: 'plan',
+      projectId: 'example',
+      operation: 'merge',
+      push: true,
+      repositories: [],
+    });
+    await flush();
+  } finally {
+    panel.close();
+  }
+});
+it('取消勾选后合并预检不推送，切换项目后恢复默认勾选', async () => {
+  const panel = await ready();
+  const pushCheckbox = () =>
+    panel.root.querySelector<HTMLInputElement>('.toolbar label.checkbox input')!;
+  try {
+    const checkbox = pushCheckbox();
+    checkbox.checked = false;
+    checkbox.dispatchEvent(new Event('change'));
+    await flush();
+    click(panel.root, 'merge(dev->test)');
+    await flush();
+    expect(api.prepareBackendGit).toHaveBeenCalledExactlyOnceWith(
+      'example',
+      expect.any(Array),
+      'merge',
+      false,
+      false,
+    );
+    expect(panel.root.querySelector('.plan')?.textContent).toContain('不推送远端');
+    expect(api.executeBackendGit).not.toHaveBeenCalled();
+
+    panel.project.value = { ...fixture(), id: 'other' };
+    await flush();
+    expect(pushCheckbox().checked).toBe(true);
+  } finally {
+    panel.close();
+  }
 });
 it.each(['prepared', 'paused'] as const)(
   '未启动任务的 %s 预检记录不显示为历史操作',
@@ -3000,7 +3033,7 @@ it.each([
       'example',
       expect.any(Array),
       operation,
-      operation === 'push-current',
+      operation === 'push-current' || operation === 'merge',
       false,
     );
     const plan = panel.root.querySelector('.plan')!;

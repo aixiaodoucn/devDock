@@ -130,7 +130,8 @@ function needsRecovery(item: BackendGitOperation): boolean {
         item.repositories.some((repo) => repo.status !== 'pending')))
   );
 }
-const push = ref(false);
+const DEFAULT_MERGE_PUSH = true;
+const push = ref(DEFAULT_MERGE_PUSH);
 const pomChoices = ref<Record<string, PomBlockChoice['side']>>({});
 const cleanConfirmed = ref<Record<string, boolean>>({});
 const connected = ref(false);
@@ -659,7 +660,7 @@ watch(
       loadedTestId.value = undefined;
       readIdentities.value = {};
       mappingRemoteUrls.value = {};
-      push.value = false;
+      push.value = DEFAULT_MERGE_PUSH;
       cleanConfirmed.value = {};
       pomChoices.value = {};
       waiting.value = '';
