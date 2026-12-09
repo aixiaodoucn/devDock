@@ -529,24 +529,15 @@ button {
   flex-shrink: 0;
 }
 .button.small.topbar-settings {
-  gap: 7px;
-  padding: 0 11px 0 4px;
   border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-weight: 650;
-}
-.topbar-settings-icon {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
   background: var(--paper);
+  color: var(--accent-text);
 }
 .button.small.topbar-settings:hover:not(:disabled),
 .button.small.topbar-settings[aria-current='page'] {
-  background: color-mix(in srgb, var(--accent) 12%, var(--accent-soft));
+  background: var(--accent-soft);
+}
+.button.small.topbar-settings[aria-current='page'] {
   border-color: var(--accent);
 }
 @container topbar (max-width: 560px) {

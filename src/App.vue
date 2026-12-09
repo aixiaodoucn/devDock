@@ -722,10 +722,7 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
             :disabled="loadFailed"
             @click="openSettings()"
           >
-            <span class="topbar-settings-icon" aria-hidden="true">
-              <SettingsIcon :size="13" />
-            </span>
-            <span>设置</span>
+            <SettingsIcon :size="16" aria-hidden="true" /><span>设置</span>
           </button>
           <span
             v-if="!desktop"
