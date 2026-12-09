@@ -470,20 +470,29 @@ fn read_credential() -> Result<Option<Credential>> {
         .transpose()
 }
 
+fn stored_password(
+    config: &Config,
+    session: Option<&Credential>,
+    load: impl FnOnce() -> Result<Option<Credential>>,
+) -> Result<Option<String>> {
+    if let Some(session) = session.filter(|entry| entry.matches(config)) {
+        return Ok(Some(session.password.clone()));
+    }
+    Ok(load()?
+        .filter(|entry| entry.matches(config))
+        .map(|entry| entry.password))
+}
+
 fn password_for(
     config: &Config,
     session: Option<&Credential>,
     input: Option<String>,
 ) -> Result<String> {
-    let password = if let Some(password) = input {
-        password
-    } else if let Some(session) = session.filter(|entry| entry.matches(config)) {
-        session.password.clone()
-    } else {
-        read_credential()?
-            .filter(|entry| entry.matches(config))
-            .ok_or("请输入 Jump 登录密码。")?
-            .password
+    let password = match input {
+        Some(password) => password,
+        None => {
+            stored_password(config, session, read_credential)?.ok_or("请输入 Jump 登录密码。")?
+        }
     };
     validate_password(&password)?;
     Ok(password)
@@ -656,22 +665,44 @@ fn recorded_query<T>(
     })
 }
 
-pub(crate) fn has_ready(app: &AppHandle) -> bool {
-    if !cfg!(unix) {
-        return false;
+fn read_ready(
+    directory: &Path,
+    runtime: &Runtime,
+    load: impl FnOnce() -> Result<Option<Credential>>,
+) -> Result<bool> {
+    let session = runtime
+        .credential
+        .try_lock()
+        .map_err(|_| "Jump 正在执行其他操作，请稍后重试。")?;
+    let config: Config = read_file(&directory.join(CONFIG_FILE))?;
+    if validate_config(&config).is_err() || config.environments.is_empty() {
+        return Ok(false);
     }
-    let Ok(directory) = app.path().app_data_dir() else {
-        return false;
-    };
-    let runtime = app.state::<Runtime>();
-    let Ok(session) = runtime.credential.try_lock() else {
-        return false;
-    };
-    read_file::<Config>(&directory.join(CONFIG_FILE)).is_ok_and(|config| {
-        validate_config(&config).is_ok()
-            && !config.environments.is_empty()
-            && password_for(&config, session.as_ref(), None).is_ok()
-    })
+    Ok(stored_password(&config, session.as_ref(), load)?
+        .is_some_and(|password| validate_password(&password).is_ok()))
+}
+
+fn readiness(app: &AppHandle) -> Result<bool> {
+    if !cfg!(unix) {
+        return Ok(false);
+    }
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "无法定位 Jump 本机数据目录。")?;
+    read_ready(&directory, &app.state::<Runtime>(), read_credential)
+}
+
+pub(crate) fn has_ready(app: &AppHandle) -> bool {
+    readiness(app).unwrap_or(false)
+}
+
+pub(crate) async fn ready_snapshot(app: AppHandle) -> Option<bool> {
+    // 本机文件和凭据在阻塞线程读取，托盘只接收就绪状态。
+    tokio::task::spawn_blocking(move || readiness(&app))
+        .await
+        .ok()?
+        .ok()
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -875,6 +906,60 @@ mod tests {
         config.host = "other.example.test".into();
         assert!(!credential.matches(&config));
         assert!(validate_password("bad\npassword").is_err());
+    }
+
+    #[test]
+    fn jump_readiness_requires_a_saved_binding_and_a_usable_password() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let path = directory.path().join(CONFIG_FILE);
+        let config = config();
+        let read =
+            |load: fn() -> Result<Option<Credential>>| read_ready(directory.path(), &runtime, load);
+        let skip_password = || panic!("无需读取凭据");
+        assert!(!read(skip_password).unwrap());
+
+        let mut invalid = config.clone();
+        invalid.environments.clear();
+        write_file(&path, &invalid).unwrap();
+        assert!(!read(skip_password).unwrap());
+        invalid.environments.push(Environment::default());
+        write_file(&path, &invalid).unwrap();
+        assert!(!read(skip_password).unwrap());
+
+        write_file(&path, &config).unwrap();
+        assert!(!read(|| Ok(None)).unwrap());
+        for (host, password, ready) in [
+            (config.host.as_str(), "test-password", true),
+            (config.host.as_str(), "", false),
+            ("other.example.test", "test-password", false),
+        ] {
+            let mut credential = Credential::for_config(&config, password.into());
+            credential.host = host.into();
+            assert_eq!(
+                read_ready(directory.path(), &runtime, || Ok(Some(credential))).unwrap(),
+                ready
+            );
+        }
+        *runtime.credential.lock().unwrap() =
+            Some(Credential::for_config(&config, "session-password".into()));
+        assert!(read(skip_password).unwrap());
+    }
+
+    #[test]
+    fn jump_readiness_reports_busy_and_read_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let path = directory.path().join(CONFIG_FILE);
+        let skip_password = || panic!("无需读取凭据");
+        let busy = runtime.credential.lock().unwrap();
+        assert!(read_ready(directory.path(), &runtime, skip_password).is_err());
+        drop(busy);
+
+        fs::write(&path, "{").unwrap();
+        assert!(read_ready(directory.path(), &runtime, skip_password).is_err());
+        write_file(&path, &config()).unwrap();
+        assert!(read_ready(directory.path(), &runtime, || Err("读取失败".into())).is_err());
     }
 
     #[test]

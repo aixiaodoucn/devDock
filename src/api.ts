@@ -55,6 +55,7 @@ export type QuickPanelStatuses = Record<
   boolean | null
 > & {
   mysqlDirect?: boolean | null;
+  jump?: boolean | null;
 };
 export type LogMcpScanScope = 'first' | 'all';
 export const desktop = isTauri();

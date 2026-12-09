@@ -108,12 +108,12 @@ describe('菜单栏快捷弹框', () => {
     vi.mocked(api.showMain).mockResolvedValue();
     vi.mocked(api.hideQuickPanel).mockResolvedValue();
   });
-  it('每次展开刷新五个状态灯，MySQL 直连独立显示三态，读取失败不影响项目', async () => {
+  it('每次展开刷新六个状态灯，Jump 和 MySQL 独立显示三态，读取失败不影响项目', async () => {
     const statuses = { mcp: false, projectScm: false, logScm: null, sqlpad: true };
     vi.mocked(api.quickPanelStatuses)
-      .mockResolvedValueOnce({ ...statuses, mysqlDirect: true })
-      .mockResolvedValueOnce({ ...statuses, mcp: true, mysqlDirect: false })
-      .mockResolvedValueOnce({ ...statuses, mysqlDirect: null })
+      .mockResolvedValueOnce({ ...statuses, mysqlDirect: true, jump: true })
+      .mockResolvedValueOnce({ ...statuses, mcp: true, mysqlDirect: false, jump: false })
+      .mockResolvedValueOnce({ ...statuses, mysqlDirect: null, jump: null })
       .mockResolvedValueOnce(statuses)
       .mockRejectedValueOnce(new Error('读取失败'));
     const panel = await mount();
@@ -130,6 +130,7 @@ describe('菜单栏快捷弹框', () => {
         '日志 SCM：状态未知',
         'SQLPad：已登录',
         'MySQL 直连：已启用',
+        'Jump 日志：已就绪',
       ]);
       expect(
         dots().map((dot) => [dot.classList.contains('online'), dot.classList.contains('offline')]),
@@ -139,6 +140,7 @@ describe('菜单栏快捷弹框', () => {
         [false, false],
         [true, false],
         [true, false],
+        [true, false],
       ]);
       expect(dots().map((dot) => dot.textContent?.trim())).toEqual([
         '本机 MCP',
@@ -146,13 +148,14 @@ describe('菜单栏快捷弹框', () => {
         '日志 SCM',
         'SQLPad',
         'MySQL 直连',
+        'Jump 日志',
       ]);
       expect(panel.root.querySelector('.quick-header .quick-services')).toBeNull();
       expect(panel.root.textContent).not.toContain('本地运行 · 日志在对应工具查看');
-      for (const [state, offline] of [
-        ['未启用', true],
-        ['状态未知', false],
-        ['状态未知', false],
+      for (const [state, jumpState, offline] of [
+        ['未启用', '未就绪', true],
+        ['状态未知', '状态未知', false],
+        ['状态未知', '状态未知', false],
       ] as const) {
         open();
         await flush();
@@ -161,6 +164,11 @@ describe('菜单栏快捷弹框', () => {
         expect(mysql?.getAttribute('aria-label')).toBe(mysql?.title);
         expect(mysql?.classList.contains('online')).toBe(false);
         expect(mysql?.classList.contains('offline')).toBe(offline);
+        const jump = dots().find((dot) => dot.textContent?.trim() === 'Jump 日志');
+        expect(jump?.title).toBe(`Jump 日志：${jumpState}`);
+        expect(jump?.getAttribute('aria-label')).toBe(jump?.title);
+        expect(jump?.classList.contains('online')).toBe(false);
+        expect(jump?.classList.contains('offline')).toBe(offline);
       }
       open();
       await flush();
@@ -178,6 +186,7 @@ describe('菜单栏快捷弹框', () => {
       logScm: false,
       sqlpad: true,
       mysqlDirect: true,
+      jump: true,
     });
     let finish!: (enabled: boolean) => void;
     vi.mocked(api.quickPanelSetMcpEnabled)
@@ -201,8 +210,9 @@ describe('菜单栏快捷弹框', () => {
       await flush();
       expect(api.quickPanelSetMcpEnabled).toHaveBeenLastCalledWith(false);
       expect(toggle.textContent?.trim()).toBe('启用 MCP');
-      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(3);
+      expect(panel.root.querySelectorAll('.quick-service-dot.online')).toHaveLength(4);
       expect(panel.root.querySelector('[aria-label="MySQL 直连：已启用"]')).not.toBeNull();
+      expect(panel.root.querySelector('[aria-label="Jump 日志：已就绪"]')).not.toBeNull();
     } finally {
       panel.dispose();
     }

@@ -57,6 +57,7 @@ const STATUS_SOURCES = [
   ['logScm', '日志 SCM', '已登录', '未登录'],
   ['sqlpad', 'SQLPad', '已登录', '未登录'],
   ['mysqlDirect', 'MySQL 直连', '已启用', '未启用'],
+  ['jump', 'Jump 日志', '已就绪', '未就绪'],
 ] as const;
 const services = ref<QuickPanelStatuses | null>(null);
 const statusDots = computed(() =>
