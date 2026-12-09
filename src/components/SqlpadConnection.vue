@@ -50,9 +50,6 @@ const canSave = computed(
     (allowedIds.value.length === 0 ||
       (defaultId.value !== null && allowedIds.value.includes(defaultId.value))),
 );
-const canSetApproval = computed(
-  () => !changed.value && !!selected.value && savedIds.value.includes(selected.value.id),
-);
 
 async function update(load: () => Promise<SqlpadStatus>, error: string) {
   if (!desktop || busy.value) return;
@@ -129,15 +126,6 @@ function saveConnections() {
     '未能确认所选连接，会话可能已失效。请刷新状态。',
   );
 }
-function toggleApproval(event: Event) {
-  const connection = selected.value;
-  if (!connection || !canSetApproval.value) return;
-  const enabled = (event.target as HTMLInputElement).checked;
-  void update(
-    () => api.sqlpadSetAutoApprove(connection.id, [...savedIds.value], enabled),
-    '未能更新免审批设置，请刷新状态。',
-  );
-}
 onMounted(refresh);
 </script>
 
@@ -154,7 +142,7 @@ onMounted(refresh);
     />
     <p class="hint">
       仅支持 MySQL / PostgreSQL
-      只读连接。表结构与数据查询默认在主窗口逐次确认，结果将返回给发起请求的 AI 客户端。
+      只读连接。已授权的库可直接查询，不逐次弹窗确认。结果会返回给发起请求的 AI 客户端。
     </p>
     <p v-if="message" role="alert" class="error">{{ message }}</p>
     <p v-if="status?.warning" role="status" class="hint">{{ status.warning }}</p>
@@ -181,7 +169,7 @@ onMounted(refresh);
           status.passwordRemembered
             ? '已在此设备记住密码，重启应用后可恢复登录。'
             : status.remembered
-              ? '已恢复旧版登录会话。会话失效后需重新登录，免审批需重新开启。'
+              ? '已恢复旧版登录会话。会话失效后需重新登录。'
               : '仅本次会话。'
         }}
       </p>
@@ -252,25 +240,6 @@ onMounted(refresh);
                 : '我确认清空所有只读连接授权。'
             }}</label
           >
-        </div>
-        <div v-if="canSetApproval && selected" class="source-option">
-          <label class="source-option-label" for="sqlpad-auto-approve">已选库免审批</label>
-          <label class="confirm">
-            <input
-              type="checkbox"
-              id="sqlpad-auto-approve"
-              aria-label="已选库免审批"
-              aria-describedby="sqlpad-approval-hint"
-              :checked="status.autoApprove"
-              :disabled="busy"
-              @change="toggleApproval"
-            />
-            <span id="sqlpad-approval-hint">
-              勾选后，本次会话查询已保存的
-              {{ savedIds.length }}
-              个只读库均不再逐次审批。更改已选库或默认库、退出登录后需重新勾选。
-            </span>
-          </label>
         </div>
       </div>
       <div v-if="status.connections.length" class="actions">

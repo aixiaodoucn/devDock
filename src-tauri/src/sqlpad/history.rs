@@ -53,7 +53,7 @@ pub(crate) async fn execute_recorded(
             &dir,
             tool,
             &prepared.connection,
-            &prepared.preview,
+            &prepared.sql,
             Some(&prepared.replay),
             parent,
         )
@@ -76,7 +76,7 @@ pub(crate) async fn sqlpad_rerun_execution(
     let replay = source
         .replay
         .ok_or("旧记录缺少原始查询参数，无法重新执行")?;
-    // 手动点击即授权这一次重跑；只接受记录 ID，重新编译只读参数，不执行磁盘上的 SQL 文本。
+    // 按记录 ID 重跑时重新编译只读参数，并校验生成的 SQL 和原连接与记录一致。
     let db = app.state::<Runtime>();
     let prepared = db.prepare_rerun(&source.tool, &replay, &source.sql).await?;
     execute_recorded(&app, &source.tool, prepared, Some(&id))

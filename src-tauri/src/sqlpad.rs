@@ -1,4 +1,4 @@
-//! SQLPad 3.x 独立会话，默认逐次审批，可由主窗口为当前只读连接临时授权。
+//! SQLPad 3.x 独立会话，仅允许查询桌面端已授权的只读连接。
 mod credentials;
 pub(crate) mod history;
 mod query;
@@ -50,7 +50,6 @@ pub(crate) struct Status {
     connections: Vec<Connection>,
     selected_id: Option<String>,
     allowed_ids: Vec<String>,
-    auto_approve: bool,
     remembered: bool,
     password_remembered: bool,
     warning: Option<String>,
@@ -61,7 +60,7 @@ struct Session {
     client: Client,
     #[cfg(test)]
     jar: Arc<credentials::Jar>,
-    // 仅显式记住时保留；探测、状态和审批都不会携带密码。
+    // 仅显式记住时保留；探测和状态都不会携带密码。
     password: Option<String>,
     pending_connections: Vec<Connection>,
     pending_default: Option<String>,
@@ -228,7 +227,7 @@ impl Runtime {
         }
     }
 
-    // 先移除过期会话使旧审批失效。一次失败后不保留可继续尝试重登的内存密码。
+    // 先移除过期会话使已准备的查询失效。一次失败后不保留可继续尝试重登的内存密码。
     async fn recover_expired<'a>(
         &self,
         slot: &'a mut Option<Session>,
@@ -441,12 +440,11 @@ impl Session {
         })
     }
 
-    // 每次授权变更都使已准备的查询及临时免审批失效。
+    // 每次授权变更都使已准备的查询失效。
     fn replace_grant(&mut self, allowed: Vec<String>, id: Option<String>) {
         self.status.allowed_ids = allowed;
         self.generation = uuid::Uuid::new_v4();
         self.status.selected_id = id;
-        self.status.auto_approve = false;
     }
 
     fn switch_default(&mut self, id: String) -> Result<()> {
@@ -492,22 +490,6 @@ impl Session {
             return Err("连接目录已变更，请刷新后重新确认授权".into());
         }
         self.configure(ids, default)
-    }
-
-    fn set_auto_approve(&mut self, id: &str, allowed_ids: &[String], enabled: bool) -> Result<()> {
-        // 仅允许为桌面端刚核对的完整授权集合开启，过期的勾选不能扩大范围。
-        if allowed_ids.is_empty()
-            || allowed_ids != self.status.allowed_ids
-            || self.status.selected_id.as_deref() != Some(id)
-        {
-            return Err("请选择当前账号可见的连接".into());
-        }
-        // 切换授权即作废已准备但尚未发送的请求，防止旧授权被重新使用。
-        if self.status.auto_approve != enabled {
-            self.generation = uuid::Uuid::new_v4();
-            self.status.auto_approve = enabled;
-        }
-        Ok(())
     }
 
     fn granted_connections(&self) -> Vec<Connection> {
@@ -566,7 +548,7 @@ impl Session {
     async fn reauthenticate(mut self) -> Result<Self> {
         let email = self.status.username.take().ok_or(AUTH_REQUIRED)?;
         let password = self.password.take().ok_or(AUTH_REQUIRED)?;
-        // 新会话使用独立 CookieJar 和审批绑定。
+        // 新会话使用独立 CookieJar 与 generation。
         let mut fresh = Self::new(self.root.clone(), Default::default())?;
         fresh.pending_connections = self.granted_connections();
         fresh.pending_default = self.status.selected_id.take();
@@ -722,21 +704,6 @@ pub(crate) async fn sqlpad_set_default_connection(
 }
 
 #[tauri::command]
-pub(crate) async fn sqlpad_set_auto_approve(
-    window: WebviewWindow,
-    runtime: State<'_, Runtime>,
-    connection_id: String,
-    allowed_ids: Vec<String>,
-    enabled: bool,
-) -> Result<Status> {
-    ensure_backend_window(&window)?;
-    let mut slot = runtime.session.lock().await;
-    let session = slot.as_mut().ok_or(AUTH_REQUIRED)?;
-    session.set_auto_approve(&connection_id, &allowed_ids, enabled)?;
-    Ok(session.status.clone())
-}
-
-#[tauri::command]
 pub(crate) async fn sqlpad_logout(
     window: WebviewWindow,
     runtime: State<'_, Runtime>,
@@ -783,7 +750,6 @@ mod tests {
             .collect();
         s.update_connections(previous.clone()).unwrap();
         s.configure(vec!["a".into()], Some("a".into())).unwrap();
-        s.set_auto_approve("a", &["a".into()], true).unwrap();
         let mut changed = previous.clone();
         changed[0].name = "replacement".into();
         changed[1].driver = "postgres".into();
@@ -793,7 +759,6 @@ mod tests {
                 .configure_after_refresh(&previous, vec![id.into()], Some(id.into()))
                 .is_err());
             assert!(s.status.allowed_ids.is_empty());
-            assert!(!s.status.auto_approve);
         }
     }
 
@@ -1126,7 +1091,6 @@ mod tests {
             assert!(status.connected && status.password_remembered && !status.remembered);
             assert_eq!(status.allowed_ids, ["db"]);
             assert_eq!(status.selected_id.as_deref(), Some("db"));
-            assert!(!status.auto_approve);
             let value = runtime
                 .credentials
                 .load(Entry::Password)
@@ -1136,15 +1100,10 @@ mod tests {
             let snapshot: PasswordSnapshot = serde_json::from_str(&value).unwrap();
             assert_eq!(snapshot.allowed.len(), 1);
             assert_eq!(snapshot.allowed[0].id, "db");
-            assert!(!value.contains("auto_approve") && !value.contains("autoApprove"));
-            let prepared = runtime
-                .prepare(
-                    "prod_db_query_readonly",
-                    &serde_json::json!({"table":"demo", "columns":["name"]}),
-                )
-                .await
-                .unwrap();
-            assert!(!prepared.auto_approve);
+            assert_eq!(
+                runtime.list_allowed_connections().await.unwrap(),
+                serde_json::json!({"connections":[{"id":"db","name":"orders","isDefault":true}]})
+            );
         });
         worker.join().unwrap();
     }
@@ -1166,7 +1125,6 @@ mod tests {
             let status = runtime.status().await.unwrap();
             assert!(status.connected && status.password_remembered && !status.remembered);
             assert_eq!(status.allowed_ids, ["db"]);
-            assert!(!status.auto_approve);
 
             let status = runtime.status().await.unwrap();
             assert!(status.connected && status.password_remembered);
@@ -1230,9 +1188,6 @@ mod tests {
         session
             .configure(vec!["db".into()], Some("db".into()))
             .unwrap();
-        session
-            .set_auto_approve("db", &["db".into()], true)
-            .unwrap();
         let runtime = Runtime {
             session: Mutex::new(Some(session)),
             restore_attempted: AtomicBool::new(true),
@@ -1255,7 +1210,7 @@ mod tests {
                     (
                         "POST /api/query-result",
                         "200 OK",
-                        r#"{"queryResult":{"rows":[{"name":"newly approved"}]}}"#,
+                        r#"{"queryResult":{"rows":[{"name":"restored connection"}]}}"#,
                     ),
                 ]);
             }
@@ -1274,8 +1229,11 @@ mod tests {
                 assert_eq!(b.unwrap_err(), expected);
                 if remember {
                     let fresh = runtime.prepare(tool, &args).await.unwrap();
-                    assert!(!fresh.auto_approve);
-                    runtime.execute(fresh).await.unwrap();
+                    let result = runtime.execute(fresh).await.unwrap();
+                    assert_eq!(
+                        result["rows"],
+                        serde_json::json!([{"name":"restored connection"}])
+                    );
                 } else {
                     assert!(runtime.session.lock().await.is_none());
                 }

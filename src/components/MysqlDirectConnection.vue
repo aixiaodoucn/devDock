@@ -265,8 +265,7 @@ onMounted(refresh);
       </template>
     </SourceLoginHeader>
     <p class="hint">
-      启用且凭据可用的连接允许 MCP 客户端以此账号的权限直接读写 MySQL。SQLPad 的只读审批仅适用于
-      SQLPad 连接。请使用仅具备所需权限的账号。
+      启用且凭据可用的连接允许 MCP 客户端以此账号的权限直接读写 MySQL。请使用仅具备所需权限的账号。
     </p>
     <template v-if="status">
       <div v-if="status.connections.length" class="source-options">

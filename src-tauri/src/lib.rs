@@ -4,7 +4,6 @@ mod app_identity;
 mod backend_git;
 mod build_history;
 mod config;
-mod db_approval;
 mod environment;
 mod git;
 mod hbuilder_owner;
@@ -1210,7 +1209,6 @@ pub fn run() {
         .manage(scm::Runtime::default())
         .manage(scm_deploy::Runtime::default())
         .manage(scm::LogRuntime::default())
-        .manage(db_approval::Runtime::default())
         .manage(jump::Runtime::default())
         .manage(sqlpad::Runtime::default())
         .manage(sqlpad::history::History::default())
@@ -1305,8 +1303,6 @@ pub fn run() {
             log_access::log_mcp_enable,
             log_access::log_mcp_disable,
             log_access::log_mcp_token,
-            db_approval::sqlpad_pending_approval,
-            db_approval::sqlpad_decide_approval,
             scm_execution_history::scm_execution_history,
             scm_execution_history::scm_execution_detail,
             scm_execution_history::scm_history_limit,
@@ -1344,7 +1340,6 @@ pub fn run() {
             sqlpad::sqlpad_select_connection,
             sqlpad::sqlpad_set_connections,
             sqlpad::sqlpad_set_default_connection,
-            sqlpad::sqlpad_set_auto_approve,
             sqlpad::sqlpad_logout,
             log_scm_status,
             log_scm_login,

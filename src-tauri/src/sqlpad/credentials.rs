@@ -207,7 +207,6 @@ mod tests {
         assert!(session.status.selected_id.is_none());
         session.update_connections(vec![conn.clone()]).unwrap();
         assert_eq!(session.status.selected_id.as_deref(), Some("one"));
-        assert!(!session.status.auto_approve);
         for visible in [
             vec![],
             vec![Connection {
@@ -260,7 +259,6 @@ mod tests {
         multi.update_connections(vec![catalog[0].clone()]).unwrap();
         assert_eq!(multi.status.allowed_ids, ["a"]);
         assert!(multi.status.selected_id.is_none());
-        assert!(!multi.status.auto_approve);
     }
 
     #[test]

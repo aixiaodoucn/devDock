@@ -37,7 +37,6 @@ import type {
   ScmHistoryRecord,
   SqlpadExecutionDetail,
   SqlpadExecutionSummary,
-  SqlpadPendingApproval,
   SqlpadStatus,
   McpCatalogTool,
   McpClient,
@@ -231,12 +230,6 @@ export const api = {
   sqlpadRerunExecution(id: string) {
     return native<void>('sqlpad_rerun_execution', { id });
   },
-  sqlpadPendingApproval() {
-    return native<SqlpadPendingApproval | null>('sqlpad_pending_approval');
-  },
-  sqlpadDecideApproval(requestId: string, approved: boolean) {
-    return native<void>('sqlpad_decide_approval', { requestId, approved });
-  },
   mysqlExecutionHistory() {
     return native<SqlpadExecutionSummary[]>('mysql_execution_history');
   },
@@ -272,9 +265,6 @@ export const api = {
   },
   sqlpadLogin(baseUrl: string, email: string, password: string, remember: boolean) {
     return native<SqlpadStatus>('sqlpad_login', { baseUrl, email, password, remember });
-  },
-  sqlpadSetAutoApprove(connectionId: string, allowedIds: string[], enabled: boolean) {
-    return native<SqlpadStatus>('sqlpad_set_auto_approve', { connectionId, allowedIds, enabled });
   },
   sqlpadSetDefaultConnection(connectionId: string) {
     return native<SqlpadStatus>('sqlpad_set_default_connection', { connectionId });

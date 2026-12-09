@@ -5,9 +5,8 @@ const BAD: &str = "DB_INVALID";
 const STALE: &str = "DB_STALE";
 
 pub(crate) struct Prepared {
-    pub(crate) connection: String,
-    pub(crate) preview: String,
-    pub(crate) auto_approve: bool,
+    pub(super) connection: String,
+    pub(super) sql: String,
     connection_name: String,
     generation: uuid::Uuid,
     pub(super) replay: history::Replay,
@@ -173,7 +172,7 @@ fn compile(driver: &str, tool: &str, args: &Value) -> Result<(String, Vec<String
     let from = schema
         .map(|s| format!("{}.{}", q(s), q(table)))
         .unwrap_or_else(|| q(table));
-    // 旧入口仅接受等值条件，新入口按输入顺序组合，审批预览与执行共用同一段 SQL。
+    // 旧入口仅接受等值条件，新入口按输入顺序组合，执行与历史记录共用生成的 SQL。
     let filters = match (map.get("filter"), map.get("filters")) {
         (Some(single), None) => std::slice::from_ref(single),
         (None, Some(list)) => list
@@ -330,7 +329,7 @@ impl Runtime {
             .iter()
             .find(|c| c.id == id && s.status.allowed_ids.contains(&c.id))
             .ok_or("DB_NO_CONNECTION")?;
-        let (preview, fields, limit) = compile(&connection.driver, tool, args)?;
+        let (sql, fields, limit) = compile(&connection.driver, tool, args)?;
         Ok(Prepared {
             connection: format!(
                 "{} · {} [{}]",
@@ -338,8 +337,7 @@ impl Runtime {
                 connection.name,
                 connection.id
             ),
-            preview,
-            auto_approve: s.status.auto_approve,
+            sql,
             connection_name: connection.name.clone(),
             generation: s.generation,
             replay: history::Replay {
@@ -366,19 +364,19 @@ impl Runtime {
             .await
             .map_err(|e| crate::log_mcp::sqlpad_error(&e))?;
         // 历史重跑必须保持当时的 SQL，不把旧记录的默认 LIMIT 扩大为全量查询。
-        if prepared.limit.is_none() && prepared.preview != sql {
+        if prepared.limit.is_none() && prepared.sql != sql {
             let old_limit = if tool == "prod_db_describe_table" {
                 50
             } else {
                 20
             };
-            let legacy_sql = format!("{} LIMIT {old_limit}", prepared.preview);
+            let legacy_sql = format!("{} LIMIT {old_limit}", prepared.sql);
             if legacy_sql == sql {
-                prepared.preview = legacy_sql;
+                prepared.sql = legacy_sql;
                 prepared.limit = Some(old_limit);
             }
         }
-        if &prepared.replay != replay || prepared.preview != sql {
+        if &prepared.replay != replay || prepared.sql != sql {
             return Err("原连接或查询已变更，请确认已选择原来的 SQLPad 连接".into());
         }
         Ok(prepared)
@@ -398,7 +396,7 @@ impl Runtime {
         {
             return Err(STALE.into());
         }
-        let body = json!({"connectionId":p.replay.connection_id,"queryText":p.preview,"cacheKey":uuid::Uuid::new_v4().to_string(),"queryName":"Dev Dock read-only"});
+        let body = json!({"connectionId":p.replay.connection_id,"queryText":p.sql,"cacheKey":uuid::Uuid::new_v4().to_string(),"queryName":"Dev Dock read-only"});
         let response = s
             .client
             .post(s.root.join("api/query-result").map_err(|_| "DB_INVALID")?)
@@ -416,7 +414,7 @@ impl Runtime {
                 &p.connection_name,
             ),
             Err(e) if e == AUTH_REQUIRED => match self.recover_expired(&mut slot).await {
-                // 即使重登成功，旧审批也已失效，调用方须重新准备查询，不能重放 SQL。
+                // 即使重登成功，已准备的查询也已失效，调用方须重新准备查询，不能重放 SQL。
                 Ok(_) => Err(STALE.into()),
                 Err(warning) => Err(warning.unwrap_or(e)),
             },
@@ -430,34 +428,46 @@ impl Runtime {
 mod tests {
     use super::*;
     #[test]
-    fn mock_returns_only_approved_columns_and_rejects_changed_selection() {
+    fn authorized_reads_execute_directly_and_history_stays_bound_to_original_connection() {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let root = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let service = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut first = String::new();
-            reader.read_line(&mut first).unwrap();
-            assert_eq!(first.trim_end(), "POST /api/query-result HTTP/1.1");
-            let mut size = 0;
-            loop {
-                let mut header = String::new();
-                assert!(reader.read_line(&mut header).unwrap() > 0);
-                if header == "\r\n" {
-                    break;
+            let query = "SELECT `label` FROM `demo`";
+            let rows = r#"{"queryResult":{"rows":[{"label":"sample","extra":"private"}],"cacheKey":"unused"}}"#;
+            for (id, sql, response) in [
+                ("fixture", query, rows),
+                (
+                    "other",
+                    "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'demo' ORDER BY ordinal_position",
+                    r#"{"queryResult":{"rows":[{"column_name":"label","data_type":"text","extra":"private"}]}}"#,
+                ),
+                ("fixture", query, rows),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                assert_eq!(first.trim_end(), "POST /api/query-result HTTP/1.1");
+                let mut size = 0;
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = v.trim().parse().unwrap();
+                    }
                 }
-                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                    size = v.trim().parse().unwrap();
-                }
+                let mut data = vec![0; size];
+                reader.read_exact(&mut data).unwrap();
+                let sent: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(sent["connectionId"], id);
+                assert_eq!(sent["queryText"], sql);
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
             }
-            let mut data = vec![0; size];
-            reader.read_exact(&mut data).unwrap();
-            let sent: Value = serde_json::from_slice(&data).unwrap();
-            assert_eq!(sent["connectionId"], "fixture");
-            assert_eq!(sent["queryText"], "SELECT `label` FROM `demo`");
-            let response = r#"{"queryResult":{"rows":[{"label":"sample","extra":"private"}],"cacheKey":"unused"}}"#;
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
         });
         tauri::async_runtime::block_on(async {
             let db = Runtime {
@@ -466,18 +476,29 @@ mod tests {
                     password: None,
                     pending_connections: vec![],
                     pending_default: None,
-                    client: Client::builder().no_proxy().build().unwrap(),
+                    client: Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap(),
                     generation: uuid::Uuid::new_v4(),
                     root,
                     status: Status {
                         connected: true,
                         selected_id: Some("fixture".into()),
                         allowed_ids: vec!["fixture".into()],
-                        connections: vec![Connection {
-                            id: "fixture".into(),
-                            name: "example".into(),
-                            driver: "mysql".into(),
-                        }],
+                        connections: vec![
+                            Connection {
+                                id: "fixture".into(),
+                                name: "example".into(),
+                                driver: "mysql".into(),
+                            },
+                            Connection {
+                                id: "other".into(),
+                                name: "Other".into(),
+                                driver: "postgres".into(),
+                            },
+                        ],
                         ..Status::default()
                     },
                 })),
@@ -485,10 +506,20 @@ mod tests {
             };
             let args = json!({"table":"demo","columns":["label"]});
             let tool = "prod_db_query_readonly";
+            let describe = "prod_db_describe_table";
+            let explicit = json!({"table":"demo","connectionId":"other"});
+            assert!(
+                matches!(db.prepare(describe, &explicit).await, Err(e) if e == "DB_NO_CONNECTION")
+            );
+            let result = db
+                .execute(db.prepare(tool, &args).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result["rows"], json!([{"label":"sample"}]));
+
             let stale = db.prepare(tool, &args).await.unwrap();
-            assert!(!stale.auto_approve);
             let original = stale.replay.clone();
-            let sql = stale.preview.clone();
+            let sql = stale.sql.clone();
             let legacy = db
                 .prepare_rerun(tool, &original, &format!("{sql} LIMIT 20"))
                 .await
@@ -505,40 +536,28 @@ mod tests {
                 .prepare_rerun(tool, &original, "SELECT other")
                 .await
                 .is_err());
-            {
-                let mut slot = db.session.lock().await;
-                let session = slot.as_mut().unwrap();
-                assert!(session
-                    .set_auto_approve("different", &["different".into()], true)
-                    .is_err());
-                session
-                    .set_auto_approve("fixture", &["fixture".into()], true)
-                    .unwrap();
-            }
-            let granted = db.prepare(tool, &args).await.unwrap();
-            assert!(granted.auto_approve);
+            let mut other_site = original.clone();
+            other_site.origin = "https://other.invalid".into();
+            assert!(db.prepare_rerun(tool, &other_site, &sql).await.is_err());
+
+            // 授权变更使旧查询失效。历史重跑仍应向原来的库发送 SQL。
             db.session
                 .lock()
                 .await
                 .as_mut()
                 .unwrap()
-                .configure(vec!["fixture".into()], Some("fixture".into()))
+                .configure(vec!["fixture".into(), "other".into()], Some("other".into()))
                 .unwrap();
-            assert!(!db.prepare(tool, &args).await.unwrap().auto_approve);
-            assert_eq!(db.execute(granted).await.unwrap_err(), STALE);
             assert_eq!(db.execute(stale).await.unwrap_err(), STALE);
-            // 改为多库并设另一个默认库；历史重跑仍应向原来的库发送 SQL。
-            {
-                let mut slot = db.session.lock().await;
-                let s = slot.as_mut().unwrap();
-                s.status.connections.push(Connection {
-                    id: "other".into(),
-                    name: "Other".into(),
-                    driver: "postgres".into(),
-                });
-                s.configure(vec!["fixture".into(), "other".into()], Some("other".into()))
-                    .unwrap();
-            }
+            let structure = db
+                .execute(db.prepare(describe, &explicit).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(structure["connectionId"], "other");
+            assert_eq!(
+                structure["rows"],
+                json!([{"column_name":"label","data_type":"text"}])
+            );
             let result = db
                 .execute(db.prepare_rerun(tool, &original, &sql).await.unwrap())
                 .await
@@ -551,7 +570,7 @@ mod tests {
         service.join().unwrap();
     }
     #[test]
-    fn multi_db_binds_authorized_target_and_invalidates_prepared_grants() {
+    fn multi_db_binds_authorized_target_and_invalidates_prepared_queries() {
         tauri::async_runtime::block_on(async {
             let mut s = Session::new(
                 root_url("https://fixture.invalid").unwrap(),
@@ -581,19 +600,16 @@ mod tests {
                     .is_err());
             }
             s.configure(vec!["a".into()], Some("a".into())).unwrap();
-            s.set_auto_approve("a", &["a".into()], true).unwrap();
             let db = Runtime::default();
             *db.session.lock().await = Some(s);
             let tool = "prod_db_describe_table";
             let args = json!({"table":"demo"});
             let single = db.prepare(tool, &args).await.unwrap();
-            assert!(single.auto_approve);
             {
                 let mut slot = db.session.lock().await;
                 let s = slot.as_mut().unwrap();
                 s.configure(vec!["a".into(), "b".into()], Some("a".into()))
                     .unwrap();
-                assert!(s.set_auto_approve("a", &["a".into()], true).is_err());
             }
             assert_eq!(db.execute(single).await.unwrap_err(), STALE);
             assert_eq!(
@@ -602,23 +618,10 @@ mod tests {
             );
             let default = db.prepare(tool, &args).await.unwrap();
             assert_eq!(default.replay.connection_id, "a");
-            assert!(!default.auto_approve);
             let explicit = json!({"table":"demo","connectionId":"b"});
             let other = db.prepare(tool, &explicit).await.unwrap();
             assert_ne!(other.connection, default.connection);
             assert_eq!(other.replay.connection_id, "b");
-            assert!(!other.auto_approve);
-            let approved_ids = vec!["a".into(), "b".into()];
-            db.session
-                .lock()
-                .await
-                .as_mut()
-                .unwrap()
-                .set_auto_approve("a", &approved_ids, true)
-                .unwrap();
-            assert!(db.prepare(tool, &args).await.unwrap().auto_approve);
-            let other = db.prepare(tool, &explicit).await.unwrap();
-            assert!(other.auto_approve);
             for id in [
                 json!("hidden"),
                 json!("missing"),
@@ -642,8 +645,11 @@ mod tests {
                 .update_connections(changed)
                 .unwrap();
             assert_eq!(db.execute(other).await.unwrap_err(), STALE);
-            assert!(db.prepare(tool, &explicit).await.is_err());
-            assert!(!db.prepare(tool, &args).await.unwrap().auto_approve);
+            assert!(matches!(db.prepare(tool, &explicit).await, Err(e) if e == "DB_NO_CONNECTION"));
+            assert_eq!(
+                db.prepare(tool, &args).await.unwrap().replay.connection_id,
+                "a"
+            );
         });
     }
     #[test]
@@ -745,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_is_bounded_and_never_accepts_sql_fragments() {
+    fn generated_sql_is_bounded_and_never_accepts_sql_fragments() {
         let args = json!({"table":"demo","columns":["title"],"filter":{"column":"id","value":"123"},"limit":2});
         let (sql, _, limit) = compile("postgres", "prod_db_query_readonly", &args).unwrap();
         assert_eq!(

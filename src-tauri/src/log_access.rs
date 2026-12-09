@@ -218,7 +218,7 @@ async fn while_service_active(
     mut lease: tokio::sync::watch::Receiver<()>,
     task: impl std::future::Future<Output = Result<Value>>,
 ) -> Result<Value> {
-    // 每个监听实例拥有独立生命周期；停用后旧连接和未决审批不能继承下次启动的授权。
+    // 每个监听实例拥有独立生命周期；停用后旧请求不能继续使用本次服务的授权。
     use std::{
         future::{poll_fn, Future},
         pin::pin,
@@ -345,14 +345,14 @@ async fn dispatch(
         .await;
     }
     if matches!(tool, "prod_db_describe_table" | "prod_db_query_readonly") {
-        let db = app.state::<crate::sqlpad::Runtime>();
-        // MCP 可仅凭 MySQL 配置启动，SQLPad 会话在首次查询时恢复。
-        db.restore_ready().await?;
-        let prepared = db.prepare(tool, &args).await?;
-        if !prepared.auto_approve {
-            crate::db_approval::approve(&app, &prepared.connection, &prepared.preview).await?;
-        }
-        return crate::sqlpad::history::execute_recorded(&app, tool, prepared, None).await;
+        return while_service_active(lease, async {
+            let db = app.state::<crate::sqlpad::Runtime>();
+            // MCP 可仅凭 MySQL 配置启动，SQLPad 会话在首次查询时恢复。
+            db.restore_ready().await?;
+            let prepared = db.prepare(tool, &args).await?;
+            crate::sqlpad::history::execute_recorded(&app, tool, prepared, None).await
+        })
+        .await;
     }
     // 日志默认可返回原文；停用服务或切换日志账号时，在途查询也必须失效。
     let mut history = execution_summary::Pending::new(
@@ -810,20 +810,20 @@ mod tests {
     }
 
     #[test]
-    fn stopping_service_discards_in_flight_approval() {
+    fn stopping_service_cancels_in_flight_request() {
         tauri::async_runtime::block_on(async {
             let (service, lease) = tokio::sync::watch::channel(());
             let (entered, waiting) = tokio::sync::oneshot::channel();
-            let (reply, decision) = tokio::sync::oneshot::channel::<()>();
+            let (finish, pending) = tokio::sync::oneshot::channel::<()>();
             let call = tokio::spawn(while_service_active(lease, async move {
                 entered.send(()).unwrap();
-                decision.await.unwrap();
+                pending.await.unwrap();
                 Ok(Value::Null)
             }));
             waiting.await.unwrap();
             drop(service);
             assert!(call.await.unwrap().is_err());
-            assert!(reply.send(()).is_err());
+            assert!(finish.send(()).is_err());
         });
     }
 

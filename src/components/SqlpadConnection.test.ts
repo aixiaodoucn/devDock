@@ -138,7 +138,6 @@ it('多选与默认库变更均需重新确认，保存后采用返回的授权�
     ...online,
     allowedIds: ['one', 'two'],
     selectedId: 'one',
-    autoApprove: false,
   });
   save.click();
   await settle();
@@ -148,15 +147,10 @@ it('多选与默认库变更均需重新确认，保存后采用返回的授权�
   });
   expect(tag('one').getAttribute('aria-pressed')).toBe('true');
   expect(tag('two').getAttribute('aria-pressed')).toBe('false');
-  expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(false);
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
   expect(root.querySelector('.selected-connections')?.textContent).toContain('连接 one（默认）');
   expect(root.querySelector('.selected-connections')?.textContent).toContain('连接 two');
-  root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')!.click();
-  expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_auto_approve', {
-    connectionId: 'one',
-    allowedIds: ['one', 'two'],
-    enabled: true,
-  });
+  expect(root.textContent).toContain('已授权的库可直接查询');
   expect(save.disabled).toBe(true);
 });
 
@@ -266,21 +260,19 @@ it('未连接时默认勾选且不会填入密码或自动重放登录', async (
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual(['sqlpad_status']);
 });
 
-it('旧 Cookie 恢复会话及已选连接，免审批和密码保存均未开启', async () => {
+it('旧 Cookie 恢复会话及已选连接，不误报已记住密码', async () => {
   vi.mocked(invoke).mockResolvedValueOnce({
     ...online,
     remembered: true,
     allowedIds: ['one', 'two'],
     selectedId: 'two',
-    autoApprove: false,
   });
   await mount();
   expect(root.textContent).toContain('已恢复旧版登录会话');
-  expect(root.textContent).toContain('免审批需重新开启');
   expect(root.textContent).not.toContain('已记住密码');
   expect(tag('one').getAttribute('aria-pressed')).toBe('false');
   expect(tag('two').getAttribute('aria-pressed')).toBe('true');
-  expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(false);
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual(['sqlpad_status']);
 });
 
@@ -291,16 +283,14 @@ it('刷新采用后端重新登录后的授权状态，前端只查询状态', a
     allowedIds: ['one', 'two'],
     selectedId: 'two',
   };
-  vi.mocked(invoke)
-    .mockResolvedValueOnce({ ...remembered, autoApprove: true })
-    .mockResolvedValueOnce({ ...remembered, autoApprove: false });
+  vi.mocked(invoke).mockResolvedValueOnce(offline).mockResolvedValueOnce(remembered);
   await mount();
-  expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(true);
+  expect(root.querySelector('.selected-connections')).toBeNull();
   root.querySelector<HTMLButtonElement>('header button')!.click();
   await settle();
   expect(tag('one').getAttribute('aria-pressed')).toBe('false');
   expect(tag('two').getAttribute('aria-pressed')).toBe('true');
-  expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(false);
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
   expect(root.textContent).toContain('已在此设备记住密码');
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
     'sqlpad_status',
@@ -308,39 +298,18 @@ it('刷新采用后端重新登录后的授权状态，前端只查询状态', a
   ]);
 });
 
-it('免审批默认关闭，仅主动操作时向后端授权当前连接', async () => {
-  const selected = { ...online, selectedId: 'one', autoApprove: false };
-  vi.mocked(invoke).mockResolvedValueOnce(selected);
-  await mount();
-  const toggle = root.querySelector<HTMLInputElement>('[aria-label="已选库免审批"]')!;
-  expect(toggle.checked).toBe(false);
-  expect(invoke).toHaveBeenCalledTimes(1);
-  for (const enabled of [true, false]) {
-    vi.mocked(invoke).mockResolvedValueOnce({ ...selected, autoApprove: enabled });
-    toggle.click();
-    await settle();
-    expect(invoke).toHaveBeenLastCalledWith('sqlpad_set_auto_approve', {
-      connectionId: 'one',
-      allowedIds: ['one'],
-      enabled,
-    });
-    expect(toggle.checked).toBe(enabled);
-  }
-});
-
-it('旧 Cookie 会话失效后移除连接和审批信息，登录表单默认勾选记住密码', async () => {
+it('旧 Cookie 会话失效后移除连接信息，登录表单默认勾选记住密码', async () => {
   vi.mocked(invoke)
     .mockResolvedValueOnce({
       ...online,
       remembered: true,
       allowedIds: ['one'],
       selectedId: 'one',
-      autoApprove: true,
     })
     .mockResolvedValueOnce({ ...offline, remembered: true });
   await mount();
   expect(tag('one').getAttribute('aria-pressed')).toBe('true');
-  expect(root.querySelector<HTMLInputElement>('#sqlpad-auto-approve')?.checked).toBe(true);
+  expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
   expect(root.querySelectorAll('dd')[1]?.textContent).toBe('未知');
   expect(root.textContent).not.toContain('fixture@example.invalid');
   expect(root.querySelector('[type=password]')).toBeNull();

@@ -129,7 +129,7 @@ pub(crate) fn tool_catalog(match_limit: usize) -> Vec<CatalogEntry> {
                 format!("生产环境 · SQLPad。{description}")
             } else if is_sqlpad(name) {
                 format!(
-                    "生产环境 · SQLPad。仅使用桌面端已授权的连接，省略 connectionId 时使用默认连接。审批由桌面端控制。{description}"
+                    "生产环境 · SQLPad。仅对桌面端已授权的连接直接执行只读查询，省略 connectionId 时使用默认连接。{description}"
                 )
             } else {
                 format!(
@@ -1199,14 +1199,6 @@ pub(crate) fn sqlpad_error(message: &str) -> &'static str {
         "AUTH_REQUIRED: 请重新登录生产 SQLPad" => {
             "AUTH_REQUIRED：请在桌面端重新登录生产 SQLPad"
         }
-        "用户已拒绝本次生产 SQLPad 请求" => "桌面用户已拒绝审批，未执行查询",
-        "SQLPad 审批已过期或取消" => "审批已过期或取消，未执行查询",
-        "已有生产 SQLPad 请求等待审批" => "已有请求等待审批，本次查询未执行",
-        "系统时间异常"
-        | "SQLPad 审批状态不可用"
-        | "SQLPad 审批尚未初始化"
-        | "DevDock 主窗口不存在"
-        | "无法通知 SQLPad 审批窗口" => "桌面审批不可用，未执行查询",
         "DB_HISTORY_START" => "无法保存本机执行记录，未执行查询",
         "DB_HISTORY_FINISH" => "无法保存本机执行结果，请勿自动重试",
         "DB_INVALID" => "DB_INVALID：参数不符合只读查询规则",

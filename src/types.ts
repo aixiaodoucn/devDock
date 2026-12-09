@@ -251,12 +251,6 @@ export interface SqlpadExecutionDetail {
   result: unknown;
   error: string | null;
 }
-export interface SqlpadPendingApproval {
-  requestId: string;
-  connection: string;
-  preview: string;
-  expiresAt: number;
-}
 
 export type MysqlDirectTlsMode = 'verifyIdentity' | 'required' | 'disabled';
 
@@ -308,7 +302,6 @@ export interface SqlpadStatus {
   connections: { id: string; name: string; driver: string }[];
   allowedIds: string[];
   selectedId: string | null;
-  autoApprove: boolean;
 }
 
 export interface LogMcpStatus {

@@ -492,6 +492,10 @@ fn catalog_matches_tools_list_and_documents_each_parameter() {
             assert_eq!(tool["inputSchema"]["required"], json!([]));
         }
         if matches!(name, "prod_db_describe_table" | "prod_db_query_readonly") {
+            assert!(tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("仅对桌面端已授权的连接直接执行只读查询"));
             assert_eq!(
                 tool["inputSchema"]["properties"]["connectionId"]["type"],
                 "string"
@@ -748,7 +752,7 @@ fn sqlpad_rejects_invalid_parameters_before_dispatch() {
             let mut args = json!({"table":"orders","columns":["id"]});
             args[key] = value;
             let reply = db_call("prod_db_query_readonly", args, |_, _| async {
-                panic!("无效参数不得进入审批")
+                panic!("无效参数不得派发")
             })
             .await;
             assert_eq!(reply["error"]["code"], -32602, "{key}");
@@ -769,7 +773,7 @@ fn sqlpad_rejects_invalid_parameters_before_dispatch() {
         ] {
             args["table"] = json!("orders");
             let reply = db_call("prod_db_query_readonly", args.clone(), |_, _| async {
-                panic!("无效分组或聚合不得进入审批")
+                panic!("无效分组或聚合不得派发")
             }).await;
             assert_eq!(reply["error"]["code"], -32602, "{args}");
         }
@@ -791,24 +795,6 @@ fn sqlpad_rejects_invalid_parameters_before_dispatch() {
 #[test]
 fn sqlpad_callback_errors_expose_only_fixed_categories() {
     sqlpad_test_runtime().block_on(async {
-        for (error, expected) in [
-            ("用户已拒绝本次生产 SQLPad 请求", "桌面用户已拒绝审批"),
-            ("SQLPad 审批已过期或取消", "审批已过期或取消"),
-            ("已有生产 SQLPad 请求等待审批", "已有请求等待审批"),
-            ("无法通知 SQLPad 审批窗口", "桌面审批不可用"),
-        ] {
-            let reply = db_call(
-                "prod_db_describe_table",
-                json!({"table":"orders"}),
-                |_, _| async { Err(error.into()) },
-            )
-            .await;
-            assert_eq!(reply["result"]["isError"], true);
-            assert!(reply["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains(expected));
-        }
         for code in [
             "DB_INVALID",
             "DB_DRIVER",
