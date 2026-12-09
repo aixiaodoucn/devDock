@@ -192,7 +192,10 @@ export interface JumpHistoryRecord {
   durationMs: number;
   status: 'success' | 'failed';
   matchedLines?: number;
+  keyword?: string;
 }
+
+export type JumpHistoryDetail = Pick<JumpLogResult, 'lines' | 'truncated'>;
 
 export type ScmHistoryKind = 'log' | 'project';
 export interface ScmHistorySummary {

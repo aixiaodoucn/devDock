@@ -23,6 +23,7 @@ import type {
   PomBlockChoice,
   LogMcpStatus,
   JumpConfig,
+  JumpHistoryDetail,
   JumpHistoryRecord,
   JumpLogQuery,
   JumpLogResult,
@@ -178,6 +179,9 @@ export const api = {
   },
   jumpHistory() {
     return native<JumpHistoryRecord[]>('jump_history');
+  },
+  jumpHistoryDetail(id: string) {
+    return native<JumpHistoryDetail | null>('jump_history_detail', { id });
   },
   jumpHistoryLimit() {
     return native<number>('jump_history_limit');

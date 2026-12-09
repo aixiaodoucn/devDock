@@ -1248,9 +1248,6 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
             </button>
           </div>
         </section>
-        <footer class="workspace-footer">
-          <span>每一次构建，都有迹可循。</span><span>DevDock / LOCAL FIRST</span>
-        </footer>
       </section>
     </main>
     <EnvironmentCheck

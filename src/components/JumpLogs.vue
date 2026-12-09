@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { api } from '../api';
 import type {
   JumpConfig,
   JumpEnvironment,
+  JumpHistoryDetail,
   JumpHistoryRecord,
   JumpLogKind,
   JumpLogQuery,
@@ -90,6 +91,11 @@ const searchCommand = ref('');
 let searchId = 0;
 const result = ref<JumpLogResult>();
 const history = ref<JumpHistoryRecord[]>([]);
+const openHistoryDetail = shallowRef<
+  | { id: string; status: 'loading' }
+  | { id: string; status: 'error' }
+  | { id: string; status: 'ready'; detail: JumpHistoryDetail | null }
+>();
 const historyLoading = ref(false);
 const historyError = ref(false);
 const historyLimit = ref<number>();
@@ -318,6 +324,12 @@ async function testConnection() {
   }
 }
 
+function finishAssetSelection(event: Event) {
+  const input = event.currentTarget as HTMLInputElement;
+  // 原生建议选定后可能仍保留弹框；仅在确认了已导入的资产时移出焦点。
+  if (assets.value?.includes(input.value) && document.activeElement === input) input.blur();
+}
+
 async function saveConfig() {
   if (busy.value || !endpointValid.value || bindingError.value) return;
   configAction.value = 'saving';
@@ -342,8 +354,27 @@ async function saveConfig() {
   }
 }
 
+async function loadHistoryDetail(id: string) {
+  const pending = { id, status: 'loading' } as const;
+  openHistoryDetail.value = pending;
+  try {
+    const detail = await api.jumpHistoryDetail(id);
+    // 切换记录、页签或刷新后，不重新展示先前请求的日志。
+    if (openHistoryDetail.value === pending)
+      openHistoryDetail.value = { id, status: 'ready', detail };
+  } catch {
+    if (openHistoryDetail.value === pending) openHistoryDetail.value = { id, status: 'error' };
+  }
+}
+
+function toggleHistoryDetail(id: string) {
+  if (openHistoryDetail.value?.id === id) openHistoryDetail.value = undefined;
+  else void loadHistoryDetail(id);
+}
+
 async function refreshHistory() {
   if (historyLoading.value) return;
+  openHistoryDetail.value = undefined;
   historyLoading.value = true;
   historyError.value = false;
   try {
@@ -413,6 +444,7 @@ async function confirmClearHistory() {
   clearingHistory.value = true;
   try {
     await api.jumpClearHistory();
+    openHistoryDetail.value = undefined;
     history.value = [];
     historyError.value = false;
   } catch {
@@ -423,6 +455,7 @@ async function confirmClearHistory() {
 }
 
 async function showLogView(view: LogView) {
+  openHistoryDetail.value = undefined;
   logView.value = view;
   clearError.value = '';
   pendingLimit.value = undefined;
@@ -516,6 +549,7 @@ function kindLabel(value: string) {
 watch(
   () => props.view,
   async (view) => {
+    openHistoryDetail.value = undefined;
     clearError.value = '';
     if (view === 'connection') {
       if (!saved.value) await loadStatus();
@@ -666,9 +700,14 @@ watch(
               <input
                 v-model="entry.asset"
                 :name="`asset-${index}`"
-                list="jump-authorized-assets"
+                :list="
+                  assets?.length && !assets.includes(entry.asset)
+                    ? 'jump-authorized-assets'
+                    : undefined
+                "
                 aria-describedby="jump-asset-note"
                 autocomplete="off"
+                @change="finishAssetSelection"
               />
             </label>
             <label>
@@ -901,7 +940,7 @@ watch(
       <ExecutionDeleteDialog
         ref="clearDialog"
         title="确认清空 Jump 执行记录"
-        description="清空全部 Jump 本机查询记录后无法恢复，不影响服务器日志或保留上限。"
+        description="清空全部 Jump 本机查询记录后无法恢复，已保存的原文也会清除。不影响服务器日志或保留上限。"
         confirm-label="确认清空"
         :confirm="confirmClearHistory"
         :fallback="refreshHistoryButton"
@@ -934,7 +973,8 @@ watch(
         </form>
         <p id="jump-history-limit-note">
           此上限适用于全部 Jump 执行记录。可保留 1–{{ MAX_HISTORY_LIMIT }} 条，默认
-          {{ DEFAULT_HISTORY_LIMIT }} 条。降低上限会立即清理超出的最旧记录。
+          {{ DEFAULT_HISTORY_LIMIT }}
+          条。降低条数上限会清理超出的最旧记录及原文；本机存储达到容量上限时，优先清理最旧的原文。
         </p>
         <div v-if="pendingLimit !== undefined" class="connection-actions">
           <p role="alert">确认将保留上限降为 {{ pendingLimit }} 条并清理超出的最旧记录？</p>
@@ -983,24 +1023,72 @@ watch(
               <th scope="col">耗时</th>
               <th scope="col">状态</th>
               <th scope="col">匹配行数</th>
+              <th scope="col">关键词</th>
+              <th scope="col">原文</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="record in visibleHistory" :key="record.id">
-              <td>
-                <time :datetime="new Date(record.timestamp).toISOString()">{{
-                  dateFormat.format(record.timestamp)
-                }}</time>
-              </td>
-              <td>{{ record.environment }} / {{ record.service }}</td>
-              <td>{{ kindLabel(record.kind) }}</td>
-              <td>
-                {{ record.kind === 'file' ? '单个文件' : record.hours.join('、') || '当前文件' }}
-              </td>
-              <td>{{ record.durationMs }} ms</td>
-              <td>{{ record.status === 'success' ? '成功' : '失败' }}</td>
-              <td>{{ record.matchedLines ?? '—' }}</td>
-            </tr>
+            <template v-for="record in visibleHistory" :key="record.id">
+              <tr>
+                <td>
+                  <time :datetime="new Date(record.timestamp).toISOString()">{{
+                    dateFormat.format(record.timestamp)
+                  }}</time>
+                </td>
+                <td>{{ record.environment }} / {{ record.service }}</td>
+                <td>{{ kindLabel(record.kind) }}</td>
+                <td>
+                  {{ record.kind === 'file' ? '单个文件' : record.hours.join('、') || '当前文件' }}
+                </td>
+                <td>{{ record.durationMs }} ms</td>
+                <td>{{ record.status === 'success' ? '成功' : '失败' }}</td>
+                <td>{{ record.matchedLines ?? '—' }}</td>
+                <td class="history-keyword">{{ record.keyword ?? '—' }}</td>
+                <td>
+                  <button
+                    v-if="record.keyword && record.status === 'success'"
+                    type="button"
+                    class="button small"
+                    :aria-expanded="openHistoryDetail?.id === record.id"
+                    @click="toggleHistoryDetail(record.id)"
+                  >
+                    {{ openHistoryDetail?.id === record.id ? '收起原文' : '查看原文' }}
+                  </button>
+                  <span v-else>—</span>
+                </td>
+              </tr>
+              <tr v-if="openHistoryDetail?.id === record.id">
+                <td colspan="9">
+                  <div class="history-detail">
+                    <p v-if="openHistoryDetail.status === 'loading'" role="status">正在读取原文…</p>
+                    <div
+                      v-else-if="openHistoryDetail.status === 'error'"
+                      class="connection-actions"
+                    >
+                      <p role="alert">读取 Jump 日志原文失败，请重试。</p>
+                      <button
+                        type="button"
+                        class="button small"
+                        @click="loadHistoryDetail(record.id)"
+                      >
+                        重试
+                      </button>
+                    </div>
+                    <template v-else-if="openHistoryDetail.detail">
+                      <p v-if="openHistoryDetail.detail.truncated">本次查询返回的原文已截断。</p>
+                      <pre
+                        v-if="openHistoryDetail.detail.lines.length"
+                        tabindex="0"
+                        role="region"
+                        aria-label="已保存的日志原文"
+                        >{{ openHistoryDetail.detail.lines.join('\n') }}</pre>
+                      <p v-else>本次没有返回原文行。</p>
+                    </template>
+                    <p v-else>没有可查看的已保存原文。</p>
+                  </div>
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -1093,7 +1181,8 @@ textarea {
   cursor: pointer;
 }
 .search-result pre,
-.search-command pre {
+.search-command pre,
+.history-detail pre {
   min-width: 0;
   max-height: 16rem;
   overflow: auto;
@@ -1109,6 +1198,18 @@ textarea {
 }
 .history-table {
   overflow-x: auto;
+}
+.history-keyword {
+  white-space: pre-wrap;
+}
+.history-detail {
+  display: grid;
+  gap: 8px;
+  padding: 4px 0;
+}
+.history-detail pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 table {
   width: 100%;

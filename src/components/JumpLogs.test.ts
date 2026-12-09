@@ -244,6 +244,59 @@ it('日志页默认仅显示 MCP 记录，进入手动页时才读取配置，�
   expect(document.activeElement?.textContent).toBe('MCP 查询记录');
 });
 
+it('Jump 记录显示关键词，按需读取本机原文并渲染为纯文本', async () => {
+  historyResponse = [
+    { ...mcpRecord, keyword: 'sample-keyword', matchedLines: 3 },
+    { ...mcpRecord, id: 'legacy-mcp', service: 'legacy-mcp' },
+    { ...mcpRecord, id: 'failed-mcp', keyword: 'failed-keyword', status: 'failed' },
+  ];
+  mountView('logs');
+  await vi.waitFor(() => expect(root.textContent).toContain('sample-keyword'));
+  expect(root.textContent).toContain('failed-keyword');
+  expect(root.textContent?.match(/查看原文/g)).toHaveLength(1);
+  expect(calls('jump_history_detail')).toHaveLength(0);
+  native.mockRejectedValueOnce(new Error('private-fixture-error'));
+  button('查看原文').click();
+  await vi.waitFor(() => expect(root.textContent).toContain('读取 Jump 日志原文失败'));
+  expect(root.textContent).not.toContain('private-fixture-error');
+
+  const line = '<b>sample log</b>';
+  native.mockResolvedValueOnce({ lines: [line], truncated: true });
+  button('重试').click();
+  const raw = () => root.querySelector('[aria-label="已保存的日志原文"]');
+  await vi.waitFor(() => expect(raw()?.textContent).toBe(line));
+  expect(raw()?.querySelector('b')).toBeNull();
+  expect(root.textContent).toContain('本次查询返回的原文已截断');
+  expect(calls('jump_history_detail')).toEqual([
+    ['jump_history_detail', { id: mcpRecord.id }],
+    ['jump_history_detail', { id: mcpRecord.id }],
+  ]);
+  button('刷新记录').click();
+  await vi.waitFor(() => expect(raw()).toBeNull());
+  expect(calls('jump_history_detail')).toHaveLength(2);
+});
+
+it('手动详情找不到原文时提示，并忽略切回 MCP 后迟到的原文', async () => {
+  historyResponse = [{ ...mcpRecord, source: 'manual', keyword: 'manual-keyword' }];
+  await mountManualLogs();
+  native.mockResolvedValueOnce(null);
+  button('查看原文').click();
+  await vi.waitFor(() => expect(root.textContent).toContain('没有可查看的已保存原文'));
+  button('收起原文').click();
+  await nextTick();
+  let resolveDetail!: (detail: { lines: string[]; truncated: boolean }) => void;
+  native.mockReturnValueOnce(new Promise((resolve) => (resolveDetail = resolve)));
+  button('查看原文').click();
+  await nextTick();
+  expect(root.textContent).toContain('正在读取原文');
+  button('返回 MCP 记录').click();
+  resolveDetail({ lines: ['late-fixture-line'], truncated: false });
+  await nextTick();
+  await openManualQuery();
+  expect(root.textContent).not.toContain('late-fixture-line');
+  expect(button('查看原文').getAttribute('aria-expanded')).toBe('false');
+});
+
 it('来源不明的旧记录既没有单独入口，也不混入 MCP 或手动记录', async () => {
   const { source: _source, ...legacyRecord } = mcpRecord;
   historyResponse = [
@@ -439,7 +492,19 @@ it('测试 SSH / SFTP 后导入资产供绑定，并支持手工资产及仅会�
   await nextTick();
   expect(field<HTMLInputElement>('systemUser-1').value).toBe('www');
   await fill('environment-1', 'test-b');
+  const assetInput = field<HTMLInputElement>('asset-1');
+  assetInput.focus();
+  await fill('asset-1', 'sample-host');
+  expect(assetInput.getAttribute('list')).toBe('jump-authorized-assets');
+  await fill('asset-1', 'sample-host-b');
+  assetInput.dispatchEvent(new Event('change', { bubbles: true }));
+  expect(assetInput.value).toBe('sample-host-b');
+  expect(assetInput.getAttribute('list')).toBeNull();
+  expect(document.activeElement).not.toBe(assetInput);
+
+  assetInput.focus();
   await fill('asset-1', 'sample-host-c');
+  expect(assetInput.getAttribute('list')).toBe('jump-authorized-assets');
   expect(button('保存 Jump 配置').disabled).toBe(false);
   await fill('systemUser-1', '');
   expect(button('保存 Jump 配置').disabled).toBe(true);
@@ -579,7 +644,8 @@ it('当前查询以纯文本展示截断的原文，刷新历史只更新摘要'
   expect(history.textContent).toContain('当前文件');
   expect(history.textContent).toContain('成功');
   expect(history.querySelector('time')?.dateTime).toBe(new Date(record.timestamp).toISOString());
-  for (const value of ['private keyword', 'history-only body', 'secret']) {
+  expect(history.textContent).toContain('private keyword');
+  for (const value of ['history-only body', 'secret']) {
     expect(root.textContent).not.toContain(value);
   }
   for (const line of lines) {
@@ -597,11 +663,16 @@ it('当前查询以纯文本展示截断的原文，刷新历史只更新摘要'
   await fill('kind', 'wf');
   await fill('fileMode', 'archive');
   await fill('hours', `${hours[0]}\n${hours[1]}`);
-  native
-    .mockRejectedValueOnce('private keyword and raw body')
-    .mockResolvedValueOnce([
-      { ...record, kind: 'wf', hours, status: 'failed', matchedLines: undefined },
-    ]);
+  native.mockRejectedValueOnce('private keyword and raw body').mockResolvedValueOnce([
+    {
+      ...record,
+      kind: 'wf',
+      hours,
+      status: 'failed',
+      keyword: 'private keyword',
+      matchedLines: undefined,
+    },
+  ]);
   button('查询日志').click();
   await vi.waitFor(() => expect(history.textContent).toContain('2026-12-08-12'));
   expect(calls('jump_search')[1]).toEqual([
@@ -618,7 +689,8 @@ it('当前查询以纯文本展示截断的原文，刷新历史只更新摘要'
     },
   ]);
   expect(history.textContent).toContain('失败');
-  expect(root.textContent).not.toContain('private keyword');
+  expect(history.textContent).toContain('private keyword');
+  expect(root.textContent).not.toContain('private keyword and raw body');
   expect(root.querySelector('pre')).toBeNull();
   expect(root.textContent).not.toContain('原文已截断');
 });

@@ -365,18 +365,31 @@ pub fn serialize(config: &AppConfig) -> Result<String> {
     serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())
 }
 pub fn atomic_write(path: &Path, data: &str) -> Result<()> {
+    atomic_write_with_permissions(path, data, false)
+}
+
+pub(crate) fn atomic_write_private(path: &Path, data: &str) -> Result<()> {
+    atomic_write_with_permissions(path, data, true)
+}
+
+fn atomic_write_with_permissions(path: &Path, data: &str, private: bool) -> Result<()> {
     let parent = path.parent().ok_or("路径无父目录")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temp = parent.join(format!(".dev-dock-{}.tmp", uuid::Uuid::new_v4()));
-    // 保留被替换文件的权限，避免临时文件默认权限改变源码或配置文件属性。
-    let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
+    // 普通配置继承原文件权限，私有数据在创建临时文件时即限制访问。
+    let permissions = (!private)
+        .then(|| std::fs::metadata(path).ok().map(|m| m.permissions()))
+        .flatten();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     use std::io::Write;
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|e| e.to_string())?;
+        let mut f = options.open(&temp).map_err(|e| e.to_string())?;
         f.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         if let Some(permissions) = permissions {

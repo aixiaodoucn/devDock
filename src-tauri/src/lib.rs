@@ -1325,6 +1325,7 @@ pub fn run() {
             jump::jump_test,
             jump::jump_search,
             jump::jump_history,
+            jump::jump_history_detail,
             jump::jump_history_limit,
             jump::jump_set_history_limit,
             jump::jump_clear_history,

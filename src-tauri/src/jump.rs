@@ -1,12 +1,13 @@
 //! 测试日志只走已配置的 Jump 资产，与 SCM 生产日志独立。
 mod transport;
 
-use crate::config::{atomic_write, Result};
+use crate::config::{atomic_write, atomic_write_private, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,7 +23,7 @@ const PASSWORD_KEY: &str = "jump-log-password";
 const DEFAULT_HISTORY_LIMIT: usize = 200;
 const MAX_HISTORY_LIMIT: usize = 1000;
 const LOCAL_FILE_LIMIT: u64 = 1024 * 1024;
-const HISTORY_FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const HISTORY_FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const LOG_ROOT: &str = "/data/logs";
 pub(crate) const MCP_MAX_LINES: usize = 100;
 pub(crate) const MCP_DEFAULT_LINES: usize = 20;
@@ -164,6 +165,12 @@ pub(crate) struct DesktopSearchResult {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) struct JumpHistoryDetail {
+    lines: Vec<String>,
+    truncated: bool,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Record {
     id: String,
@@ -172,6 +179,8 @@ pub(crate) struct Record {
     service: String,
     kind: Kind,
     hours: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keyword: Option<String>,
     duration_ms: u64,
     status: RecordStatus,
     // 旧记录没有来源字段，不根据服务或文件名推断调用入口。
@@ -198,10 +207,18 @@ enum RecordStatus {
 }
 
 #[derive(Deserialize, Serialize)]
+struct HistoryRecord {
+    #[serde(flatten)]
+    summary: Record,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<JumpHistoryDetail>,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct History {
     limit: usize,
-    records: Vec<Record>,
+    records: Vec<HistoryRecord>,
 }
 
 #[derive(Deserialize)]
@@ -416,7 +433,15 @@ fn read_bounded_file<T: DeserializeOwned + Default>(path: &Path, byte_limit: u64
     if !metadata.is_file() || metadata.len() > byte_limit {
         return Err(message.into());
     }
-    let text = fs::read_to_string(path).map_err(|_| message)?;
+    let mut text = String::new();
+    fs::File::open(path)
+        .map_err(|_| message)?
+        .take(byte_limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| message)?;
+    if text.len() as u64 > byte_limit {
+        return Err(message.into());
+    }
     serde_json::from_str(&text).map_err(|_| message.into())
 }
 
@@ -431,7 +456,13 @@ fn read_history(path: &Path) -> Result<History> {
         PersistedHistory::Current(history) => history,
         PersistedHistory::Legacy(records) => History {
             limit: DEFAULT_HISTORY_LIMIT,
-            records,
+            records: records
+                .into_iter()
+                .map(|summary| HistoryRecord {
+                    summary,
+                    detail: None,
+                })
+                .collect(),
         },
     };
     if !(1..=MAX_HISTORY_LIMIT).contains(&history.limit) {
@@ -439,6 +470,42 @@ fn read_history(path: &Path) -> Result<History> {
     }
     history.records.truncate(history.limit);
     Ok(history)
+}
+
+fn write_history(path: &Path, mut history: History) -> Result<()> {
+    let message = "无法写入 Jump 本机记录。";
+    let mut text = serde_json::to_string(&history).map_err(|_| message)?;
+    let limit = HISTORY_FILE_LIMIT as usize;
+    if text.len() > limit {
+        let mut size = text.len();
+        // 按最终 JSON 字节数淘汰最旧原文，转义字符也计入预算。
+        for record in history.records.iter_mut().rev() {
+            if record.detail.is_some() {
+                let with_detail = serde_json::to_string(&*record).map_err(|_| message)?.len();
+                record.detail = None;
+                let summary = serde_json::to_string(&*record).map_err(|_| message)?.len();
+                size -= with_detail - summary;
+                if size <= limit {
+                    break;
+                }
+            }
+        }
+        text = serde_json::to_string(&history).map_err(|_| message)?;
+    }
+    if text.len() > limit {
+        return Err(message.into());
+    }
+    atomic_write_private(path, &text).map_err(|_| message.into())
+}
+
+fn read_history_detail(path: &Path, id: &str) -> Result<Option<JumpHistoryDetail>> {
+    Ok(read_history(path)?
+        .records
+        .into_iter()
+        .find(|record| {
+            record.summary.id == id && matches!(record.summary.status, RecordStatus::Success)
+        })
+        .and_then(|record| record.detail))
 }
 
 fn set_history_limit(path: &Path, limit: usize) -> Result<usize> {
@@ -451,7 +518,7 @@ fn set_history_limit(path: &Path, limit: usize) -> Result<usize> {
     history.limit = limit;
     history.records.truncate(limit);
     // 限额与记录写入同一文件，避免上限和清理结果只保存其中一项。
-    write_file(path, &history)?;
+    write_history(path, history)?;
     Ok(limit)
 }
 
@@ -459,7 +526,7 @@ fn clear_history(path: &Path) -> Result<()> {
     // 先校验现有历史文件，再原子写回保留条数和空记录。
     let mut history = read_history(path)?;
     history.records.clear();
-    write_file(path, &history)
+    write_history(path, history)
 }
 
 fn read_credential() -> Result<Option<Credential>> {
@@ -612,17 +679,21 @@ fn recorded_count(
     count: impl FnOnce() -> Result<u64>,
 ) -> Result<QueryResult> {
     recorded_query(path, query, RecordSource::Manual, || {
-        count().map(|total| (total, ()))
+        count().map(|matched_lines| transport::LogSample {
+            matched_lines,
+            lines: Vec::new(),
+            truncated: matched_lines > 0,
+        })
     })
-    .map(|(result, ())| result)
+    .map(|(result, _)| result)
 }
 
-fn recorded_query<T>(
+fn recorded_query(
     path: &Path,
     query: Query,
     source: RecordSource,
-    search: impl FnOnce() -> Result<(u64, T)>,
-) -> Result<(QueryResult, T)> {
+    search: impl FnOnce() -> Result<transport::LogSample>,
+) -> Result<(QueryResult, transport::LogSample)> {
     let mut history = read_history(path)?;
     let timestamp = crate::build_history::now_ms();
     let start = Instant::now();
@@ -635,32 +706,39 @@ fn recorded_query<T>(
     };
     history.records.insert(
         0,
-        Record {
-            id: uuid::Uuid::new_v4().to_string(),
-            timestamp,
-            environment: query.environment,
-            service,
-            kind: query.kind,
-            hours: query.hours,
-            duration_ms,
-            source,
-            status: if result.is_ok() {
-                RecordStatus::Success
-            } else {
-                RecordStatus::Failed
+        HistoryRecord {
+            summary: Record {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp,
+                environment: query.environment,
+                service,
+                kind: query.kind,
+                hours: query.hours,
+                keyword: Some(query.keyword),
+                duration_ms,
+                source,
+                status: if result.is_ok() {
+                    RecordStatus::Success
+                } else {
+                    RecordStatus::Failed
+                },
+                matched_lines: result.as_ref().ok().map(|sample| sample.matched_lines),
             },
-            matched_lines: result.as_ref().ok().map(|(total, _)| *total),
+            detail: result.as_ref().ok().map(|sample| JumpHistoryDetail {
+                lines: sample.lines.clone(),
+                truncated: sample.truncated,
+            }),
         },
     );
     history.records.truncate(history.limit);
-    write_file(path, &history).map_err(|_| "Jump 查询已结束，但未能保存执行记录。")?;
-    result.map(|(matched_lines, detail)| {
+    write_history(path, history).map_err(|_| "Jump 查询已结束，但未能保存执行记录。")?;
+    result.map(|sample| {
         (
             QueryResult {
-                matched_lines,
+                matched_lines: sample.matched_lines,
                 duration_ms,
             },
-            detail,
+            sample,
         )
     })
 }
@@ -731,7 +809,7 @@ pub(crate) async fn mcp_search(app: AppHandle, args: Value) -> Result<Value> {
             .ok_or("请先保存要查询的测试环境。")?;
         let password = password_for(&config, session.as_ref(), None)?;
         let keyword = query.keyword.clone();
-        // MCP 不继承桌面端的目录解限，且只把摘要交给历史记录。
+        // MCP 不继承桌面端的目录解限。
         recorded_query(
             &directory.join(HISTORY_FILE),
             query,
@@ -753,7 +831,6 @@ pub(crate) async fn mcp_search(app: AppHandle, args: Value) -> Result<Value> {
                     cancelled,
                     |_| {},
                 )
-                .map(|sample| (sample.matched_lines, sample))
             },
         )
     })
@@ -813,7 +890,6 @@ pub(crate) async fn jump_search(
                         let _ = on_command.send(command.to_owned());
                     },
                 )
-                .map(|sample| (sample.matched_lines, sample))
             },
         )?;
         Ok(DesktopSearchResult {
@@ -828,7 +904,23 @@ pub(crate) async fn jump_search(
 #[tauri::command]
 pub(crate) async fn jump_history(window: WebviewWindow, app: AppHandle) -> Result<Vec<Record>> {
     run(window, app, |directory, _, _| {
-        read_history(&directory.join(HISTORY_FILE)).map(|history| history.records)
+        Ok(read_history(&directory.join(HISTORY_FILE))?
+            .records
+            .into_iter()
+            .map(|record| record.summary)
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn jump_history_detail(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: String,
+) -> Result<Option<JumpHistoryDetail>> {
+    run(window, app, move |directory, _, _| {
+        read_history_detail(&directory.join(HISTORY_FILE), &id)
     })
     .await
 }
@@ -1073,32 +1165,37 @@ mod tests {
         assert!(recorded_count(&path, query, || Ok(2)).is_ok());
         let data = fs::read_to_string(path).unwrap();
         assert!(data.contains("example.log"));
-        assert!(!data.contains("PRIVATE_DIR") && !data.contains("QUERY_SECRET"));
+        assert!(data.contains("QUERY_SECRET"));
+        assert!(!data.contains("/var/log/PRIVATE_DIR"));
     }
 
     #[test]
     fn jump_history_keeps_old_rows_without_guessing_their_source() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(HISTORY_FILE);
-        write_file(
-            &path,
-            &json!([{
-                "id": "old-record", "timestamp": 1, "environment": "test-a",
-                "service": "sample-service", "kind": "info", "hours": [],
-                "durationMs": 1, "status": "success", "matchedLines": 0
-            }]),
-        )
-        .unwrap();
-        assert!(recorded_count(&path, query(), || Ok(2)).is_ok());
-        let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(data["limit"], DEFAULT_HISTORY_LIMIT);
-        assert_eq!(data["records"][0]["source"], "manual");
-        assert_eq!(data["records"][1]["id"], "old-record");
-        assert_eq!(data["records"][1]["source"], "unknown");
+        let rows = json!([{
+            "id": "old-record", "timestamp": 1, "environment": "test-a",
+            "service": "sample-service", "kind": "info", "hours": [],
+            "durationMs": 1, "status": "success", "matchedLines": 0
+        }]);
+        for (old, limit) in [
+            (rows.clone(), DEFAULT_HISTORY_LIMIT),
+            (json!({"limit": 5, "records": rows}), 5),
+        ] {
+            write_file(&path, &old).unwrap();
+            assert!(recorded_count(&path, query(), || Ok(2)).is_ok());
+            let data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(data["limit"], limit);
+            assert_eq!(data["records"][0]["source"], "manual");
+            assert_eq!(data["records"][1]["id"], "old-record");
+            assert_eq!(data["records"][1]["source"], "unknown");
+            assert!(data["records"][1].get("keyword").is_none());
+            assert!(read_history_detail(&path, "old-record").unwrap().is_none());
+        }
     }
 
     #[test]
-    fn jump_records_success_and_failure_without_keywords_or_errors() {
+    fn jump_records_failure_keyword_without_storing_the_error_or_a_detail() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(HISTORY_FILE);
         assert_eq!(
@@ -1107,13 +1204,28 @@ mod tests {
                 .matched_lines,
             0
         );
-        assert!(recorded_count(&path, query(), || Err("TERMINAL_SECRET".into())).is_err());
+        assert_eq!(
+            recorded_count(&path, query(), || Err("TERMINAL_SECRET".into()))
+                .err()
+                .as_deref(),
+            Some("TERMINAL_SECRET")
+        );
         let data = fs::read_to_string(&path).unwrap();
-        assert!(!data.contains("QUERY_SECRET") && !data.contains("TERMINAL_SECRET"));
+        assert!(!data.contains("TERMINAL_SECRET"));
         let rows = read_history(&path).unwrap().records;
         assert_eq!(rows.len(), 2);
-        assert!(matches!(rows[0].status, RecordStatus::Failed));
-        assert_eq!(rows[1].matched_lines, Some(0));
+        assert!(matches!(rows[0].summary.status, RecordStatus::Failed));
+        assert_eq!(rows[0].summary.keyword.as_deref(), Some("QUERY_SECRET"));
+        assert!(rows[0].detail.is_none());
+        assert!(read_history_detail(&path, &rows[0].summary.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(rows[1].summary.matched_lines, Some(0));
+        let empty = read_history_detail(&path, &rows[1].summary.id)
+            .unwrap()
+            .unwrap();
+        assert!(empty.lines.is_empty());
+        assert!(!empty.truncated);
     }
 
     #[test]
@@ -1142,44 +1254,44 @@ mod tests {
     }
 
     #[test]
-    fn jump_manual_samples_are_in_the_result_but_not_in_history() {
+    fn jump_manual_and_mcp_samples_match_history_detail_and_stay_out_of_summaries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(HISTORY_FILE);
-        let (summary, lines) = recorded_query(&path, query(), RecordSource::Manual, || {
-            Ok((7, vec!["PRIVATE_SAMPLE".to_owned()]))
-        })
-        .unwrap();
-        let response = serde_json::to_value(DesktopSearchResult {
-            summary,
-            lines,
-            truncated: true,
-        })
-        .unwrap();
-        assert_eq!(response["matchedLines"], 7);
-        assert_eq!(response["lines"], json!(["PRIVATE_SAMPLE"]));
-        assert_eq!(response["truncated"], true);
-        let data = fs::read_to_string(&path).unwrap();
-        assert!(!data.contains("PRIVATE_SAMPLE"));
-        assert!(matches!(
-            read_history(&path).unwrap().records[0].source,
-            RecordSource::Manual
-        ));
+        for (source, expected_source) in
+            [(RecordSource::Manual, "manual"), (RecordSource::Mcp, "mcp")]
+        {
+            let (summary, sample) =
+                recorded_query(&path, query(), source, || Ok(log_sample(7))).unwrap();
+            let response = serde_json::to_value(DesktopSearchResult {
+                summary,
+                lines: sample.lines,
+                truncated: sample.truncated,
+            })
+            .unwrap();
+            assert_eq!(response["matchedLines"], 7);
+            assert_eq!(response["lines"], json!(["PRIVATE_SAMPLE_7"]));
+            assert_eq!(response["truncated"], true);
+            let row = read_history(&path).unwrap().records.remove(0).summary;
+            let detail =
+                serde_json::to_value(read_history_detail(&path, &row.id).unwrap()).unwrap();
+            assert_eq!(
+                detail,
+                json!({"lines": response["lines"], "truncated": response["truncated"]})
+            );
+            let serialized = serde_json::to_value(row).unwrap();
+            assert_eq!(serialized["source"], expected_source);
+            assert_eq!(serialized["keyword"], "QUERY_SECRET");
+            assert!(serialized.get("detail").is_none());
+            assert!(serialized.get("lines").is_none());
+        }
     }
 
-    #[test]
-    fn jump_mcp_samples_are_returned_but_never_written_to_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(HISTORY_FILE);
-        let (_, lines) = recorded_query(&path, query(), RecordSource::Mcp, || {
-            Ok((7, vec!["PRIVATE_SAMPLE".to_owned()]))
-        })
-        .unwrap();
-        assert_eq!(lines, ["PRIVATE_SAMPLE"]);
-        let data = fs::read_to_string(path).unwrap();
-        assert!(!data.contains("PRIVATE_SAMPLE") && !data.contains("QUERY_SECRET"));
-        let history: Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(history["records"][0]["source"], "mcp");
-        assert_eq!(history["records"][0]["matchedLines"], 7);
+    fn log_sample(matched_lines: u64) -> transport::LogSample {
+        transport::LogSample {
+            matched_lines,
+            lines: vec![format!("PRIVATE_SAMPLE_{matched_lines}")],
+            truncated: matched_lines > 1,
+        }
     }
 
     #[test]
@@ -1189,8 +1301,9 @@ mod tests {
         assert_eq!(read_history(&path).unwrap().limit, DEFAULT_HISTORY_LIMIT);
         assert!(!path.exists());
         recorded_count(&path, query(), || Ok(1)).unwrap();
-        recorded_query(&path, query(), RecordSource::Mcp, || Ok((2, ()))).unwrap();
+        recorded_query(&path, query(), RecordSource::Mcp, || Ok(log_sample(2))).unwrap();
         recorded_count(&path, query(), || Ok(3)).unwrap();
+        let trimmed_id = read_history(&path).unwrap().records.remove(2).summary.id;
         let before = fs::read_to_string(&path).unwrap();
         assert!(set_history_limit(&path, 0).is_err());
         assert!(set_history_limit(&path, MAX_HISTORY_LIMIT + 1).is_err());
@@ -1203,16 +1316,87 @@ mod tests {
             history
                 .records
                 .iter()
-                .map(|row| row.matched_lines)
+                .map(|row| row.summary.matched_lines)
                 .collect::<Vec<_>>()
         };
         assert_eq!(hits(&history), [Some(3), Some(2)]);
-        assert!(matches!(history.records[1].source, RecordSource::Mcp));
+        assert!(matches!(
+            history.records[1].summary.source,
+            RecordSource::Mcp
+        ));
+        let mcp_id = &history.records[1].summary.id;
+        assert!(read_history_detail(&path, &trimmed_id).unwrap().is_none());
+        assert!(read_history_detail(&path, mcp_id).unwrap().is_some());
 
-        recorded_query(&path, query(), RecordSource::Mcp, || Ok((4, ()))).unwrap();
+        recorded_query(&path, query(), RecordSource::Mcp, || Ok(log_sample(4))).unwrap();
         assert_eq!(hits(&read_history(&path).unwrap()), [Some(4), Some(3)]);
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("PRIVATE_SAMPLE_2"));
+        assert!(read_history_detail(&path, mcp_id).unwrap().is_none());
         assert_eq!(set_history_limit(&path, 3).unwrap(), 3);
         assert_eq!(hits(&read_history(&path).unwrap()), [Some(4), Some(3)]);
+    }
+
+    #[test]
+    fn jump_history_budget_evicts_oldest_detail_without_changing_summaries_or_query_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        // 单次原文 32 KiB，制表符经过 JSON 转义后占用两倍空间。
+        let lines = vec!["\t".repeat(2048); 16];
+        let sample = || transport::LogSample {
+            matched_lines: 100,
+            lines: lines.clone(),
+            truncated: true,
+        };
+        recorded_query(&path, query(), RecordSource::Manual, || Ok(sample())).unwrap();
+        let mut history = read_history(&path).unwrap();
+        let row_text = serde_json::to_string(&history.records[0]).unwrap();
+        for index in 1..127 {
+            let mut row: HistoryRecord = serde_json::from_str(&row_text).unwrap();
+            row.summary.id = format!("{index:036}");
+            history.records.push(row);
+        }
+        let oldest_id = history.records[126].summary.id.clone();
+        let newer_id = history.records[125].summary.id.clone();
+        write_history(&path, history).unwrap();
+        assert!(read_history_detail(&path, &oldest_id).unwrap().is_some());
+
+        let (result, returned) =
+            recorded_query(&path, query(), RecordSource::Mcp, || Ok(sample())).unwrap();
+        assert_eq!(result.matched_lines, 100);
+        assert_eq!(returned, sample());
+        assert!(fs::metadata(&path).unwrap().len() <= HISTORY_FILE_LIMIT);
+        let rows = read_history(&path).unwrap().records;
+        assert_eq!(rows.len(), 128);
+        assert_eq!(rows[127].summary.id, oldest_id);
+        assert_eq!(rows[127].summary.matched_lines, Some(100));
+        assert!(read_history_detail(&path, &oldest_id).unwrap().is_none());
+        assert!(read_history_detail(&path, &newer_id).unwrap().is_some());
+        assert_eq!(
+            read_history_detail(&path, &rows[0].summary.id)
+                .unwrap()
+                .unwrap()
+                .lines,
+            lines
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jump_history_is_private_on_creation_and_replaces_public_legacy_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        recorded_query(&path, query(), RecordSource::Manual, || Ok(log_sample(1))).unwrap();
+        assert_eq!(mode(), 0o600);
+
+        write_file(&path, &json!({"limit": 3, "records": []})).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        recorded_query(&path, query(), RecordSource::Mcp, || Ok(log_sample(2))).unwrap();
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]
@@ -1225,12 +1409,19 @@ mod tests {
             RecordSource::Manual,
             RecordSource::Unknown,
         ] {
-            recorded_query(&path, query(), source, || Ok((1, ()))).unwrap();
+            recorded_query(&path, query(), source, || Ok(log_sample(1))).unwrap();
         }
-        assert_eq!(read_history(&path).unwrap().records.len(), 3);
+        let rows = read_history(&path).unwrap().records;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.detail.is_some()));
 
         clear_history(&path).unwrap();
 
+        for row in rows {
+            assert!(read_history_detail(&path, &row.summary.id)
+                .unwrap()
+                .is_none());
+        }
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved, json!({"limit": 3, "records": []}));
     }

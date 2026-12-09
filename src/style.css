@@ -1196,18 +1196,6 @@ button {
   text-align: left;
   overflow-wrap: anywhere;
 }
-.workspace-footer {
-  display: flex;
-  justify-content: space-between;
-  padding: 16px 0 0;
-  font-size: 9px;
-  color: var(--muted);
-}
-.workspace-footer span:last-child {
-  font-family: var(--mono);
-  font-size: 8px;
-  letter-spacing: 0.8px;
-}
 .running-dot {
   width: 6px;
   height: 6px;
