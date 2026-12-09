@@ -1,6 +1,6 @@
 {
   "name": "dev-dock",
-  "version": "0.3.33",
+  "version": "0.3.34",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.10.0",
