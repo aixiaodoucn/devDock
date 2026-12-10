@@ -64,6 +64,7 @@ async function update(load: () => Promise<SqlpadStatus>, error: string) {
     if (status.value?.connected && !result.connected) remember.value = true;
     status.value = result;
     baseUrl.value = result.baseUrl || baseUrl.value;
+    if (!result.connected && result.username) email.value = result.username;
     allowedIds.value = [...savedIds.value];
     defaultId.value = result.selectedId;
   } catch {

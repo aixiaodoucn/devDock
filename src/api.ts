@@ -3,6 +3,8 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { downloadDir, join } from '@tauri-apps/api/path';
 import type {
   AppConfig,
+  BackupDocument,
+  BackupMode,
   Project,
   ManifestInfo,
   Tools,
@@ -48,7 +50,7 @@ import type {
   ScmEditProjectOptions,
   ScmModule,
 } from './types';
-import { defaultConfig, normalizeProjectPlatforms } from './types';
+import { DEFAULT_GLOBAL_SHORTCUT, defaultConfig, normalizeProjectPlatforms } from './types';
 
 export type QuickPanelStatuses = Record<
   'mcp' | 'projectScm' | 'logScm' | 'sqlpad',
@@ -63,7 +65,11 @@ export const desktop = isTauri();
 const PREVIEW_KEY = 'dev-dock-preview-v1';
 export const api = {
   async load(): Promise<AppConfig> {
-    if (desktop) return invoke('load_config');
+    if (desktop) {
+      const config = await invoke<AppConfig>('load_config');
+      config.settings.globalShortcut ??= DEFAULT_GLOBAL_SHORTCUT;
+      return config;
+    }
     const raw = localStorage.getItem(PREVIEW_KEY) ?? localStorage.getItem('ai-dev-preview-v1');
     const config = raw ? JSON.parse(raw) : defaultConfig();
     // 仅首次读取时复制旧预览配置，保留旧值且不覆盖已有的新配置。
@@ -82,6 +88,9 @@ export const api = {
       }),
     );
     return config;
+  },
+  setShortcutRecording(recording: boolean) {
+    return native<void>('set_shortcut_recording', { recording });
   },
   async persist(config: AppConfig) {
     if (desktop) await invoke('save_config', { config });
@@ -478,14 +487,19 @@ export const api = {
     await invoke('write_backup', { path, config });
     return true;
   },
-  async importBackup(): Promise<AppConfig | null> {
+  async importBackup(): Promise<BackupDocument | null> {
     if (!desktop) throw new Error('请在桌面应用中导入备份，以完成配置校验。');
     const path = await open({
       multiple: false,
       filters: [{ name: 'JSON 备份', extensions: ['json'] }],
     });
     if (typeof path !== 'string') return null;
-    return invoke('read_backup', { path });
+    const backup = await invoke<BackupDocument>('read_backup', { path });
+    backup.settings.globalShortcut ??= DEFAULT_GLOBAL_SHORTCUT;
+    return backup;
+  },
+  applyBackup(config: AppConfig, connections: Record<string, unknown> | null, mode: BackupMode) {
+    return native<void>('apply_backup', { config, connections, mode });
   },
 };
 function native<T>(command: string, args?: Record<string, unknown>): Promise<T> {

@@ -1,4 +1,5 @@
 //! 测试日志只走已配置的 Jump 资产，与 SCM 生产日志独立。
+pub(crate) mod backup;
 mod transport;
 
 use crate::config::{atomic_write, atomic_write_private, Result};

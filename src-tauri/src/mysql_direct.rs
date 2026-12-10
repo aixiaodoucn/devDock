@@ -4,7 +4,7 @@ mod query;
 mod store;
 use query::statement;
 use serde_json::{json, Value};
-pub(crate) use store::valid_database_name;
+pub(crate) use store::{backup, valid_database_name};
 use store::{Input, Profile};
 use tauri::AppHandle;
 type R<T> = Result<T, String>;

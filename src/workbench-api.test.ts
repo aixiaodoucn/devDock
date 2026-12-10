@@ -3,7 +3,7 @@ import { isProxy, reactive } from 'vue';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { downloadDir, join } from '@tauri-apps/api/path';
-import { save } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import { api } from './api';
 import { defaultConfig, newProject } from './types';
 
@@ -30,6 +30,17 @@ describe('环境体检与构建历史的桌面接口', () => {
       path: '/example/selected/backup.json',
       config,
     });
+  });
+
+  it('读取备份后按指定模式调用桌面恢复命令', async () => {
+    const config = defaultConfig();
+    const connections = { example: { items: ['opaque'] } };
+    vi.mocked(open).mockResolvedValue('/example/backup.json');
+    vi.mocked(invoke).mockResolvedValueOnce({ ...config, connections });
+    expect(await api.importBackup()).toEqual({ ...config, connections });
+    expect(invoke).toHaveBeenCalledWith('read_backup', { path: '/example/backup.json' });
+    await api.applyBackup(config, connections, 'merge');
+    expect(invoke).toHaveBeenLastCalledWith('apply_backup', { config, connections, mode: 'merge' });
   });
 
   it('下载目录不可用时仍显示保存对话框，取消不写入', async () => {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   Plus,
@@ -56,6 +56,8 @@ import {
 } from './types';
 import type {
   AppConfig,
+  BackupDocument,
+  BackupMode,
   Project,
   Settings,
   ThemeName,
@@ -83,8 +85,8 @@ const search = ref('');
 const selectedPlatform = ref('app');
 const editing = ref<Project | null>(null);
 const deleting = ref<Project | null>(null);
-const pendingImport = ref<AppConfig | null>(null);
-const importMode = ref<'merge' | 'replace'>('merge');
+const pendingImport = shallowRef<BackupDocument | null>(null);
+const importMode = ref<BackupMode>('merge');
 const saving = ref(false);
 const detecting = ref(false);
 const loading = ref(true);
@@ -518,15 +520,19 @@ async function importBackup() {
   }
 }
 async function applyImport() {
-  if (!pendingImport.value || busy.value) return;
+  if (!pendingImport.value || busy.value || saving.value) return;
   saving.value = true;
   try {
     const current = JSON.parse(JSON.stringify(config.value));
-    const incoming = JSON.parse(JSON.stringify(pendingImport.value));
+    // 连接由桌面端恢复，单独传递以免写入普通工作台配置。
+    const { connections = null, ...incoming } = pendingImport.value;
     const next = importMode.value === 'merge' ? mergeConfig(current, incoming) : incoming;
-    await persist(next);
-    if (!next.projects.some((item: Project) => item.id === selectedId.value))
+    await api.applyBackup(next, connections, importMode.value);
+    config.value = next;
+    backendPageCache.clear();
+    if (!next.projects.some((item) => item.id === selectedId.value))
       selectedId.value = next.projects[0]?.id || '';
+    else void refreshManifest();
     pendingImport.value = null;
     notify('配置已导入。运行前请检查本机路径及导入的自定义命令。');
   } catch (error) {
@@ -1307,20 +1313,36 @@ function closeProjectMenuOnEscape(event: KeyboardEvent) {
         <h2 id="import-title">恢复工作台配置</h2>
         <p>
           备份已通过格式校验，包含
-          {{ pendingImport.projects.length }} 个项目。导入不会执行任何命令。
+          {{ pendingImport.projects.length }} 个项目。{{
+            pendingImport.connections
+              ? '备份含连接设置。'
+              : '此备份没有连接设置，两种模式均保留本机连接。'
+          }}
         </p>
         <label class="import-choice" :class="{ selected: importMode === 'merge' }"
           ><input v-model="importMode" type="radio" value="merge" /><span
-            ><strong>合并项目</strong
-            ><small>相同 ID 或目录的项目由备份更新，保留其他项目及本机工具设置。</small></span
+            ><strong>合并配置</strong
+            ><small
+              >相同 ID 或目录的项目由备份更新，保留其他项目及本机工具设置。<template
+                v-if="pendingImport.connections"
+                >连接冲突时保留本机设置。</template
+              ></small
+            ></span
           ></label
         ><label class="import-choice" :class="{ selected: importMode === 'replace' }"
           ><input v-model="importMode" type="radio" value="replace" /><span
             ><strong>替换全部配置</strong
-            ><small>用备份替换全部项目和工具设置。建议先导出当前配置。</small></span
+            ><small
+              >用备份替换全部项目和工具设置。<template v-if="pendingImport.connections"
+                >用备份中的连接设置替换对应的本机设置。本机已有登录会话或已保存凭据的 SCM 和 SQLPad
+                账号会保留。</template
+              >建议先导出当前配置。</small
+            ></span
           ></label
         >
-        <p class="field-help">路径可能属于另一台设备；导入后请检查路径及自定义命令。</p>
+        <p class="field-help">
+          导入不会执行命令。运行前请检查本机路径及自定义命令。换机后需重新登录或填写连接密码。
+        </p>
         <div class="modal-footer">
           <button class="button" :disabled="saving" @click="pendingImport = null">取消</button
           ><button class="button primary" :disabled="saving || busy" @click="applyImport">

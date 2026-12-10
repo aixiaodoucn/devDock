@@ -33,6 +33,9 @@ pub struct Settings {
     // 仅新增字段提供默认值，保留旧字段的严格必填校验。
     #[serde(default = "default_theme")]
     pub theme: String,
+    // 旧版缺少此字段时启用默认键；显式空串表示用户已停用。
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: String,
     #[serde(default = "default_open_output_after_build")]
     pub open_output_after_build: bool,
     #[serde(default)]
@@ -79,6 +82,9 @@ pub fn validate_ai_tools(tools: &[AiTool]) -> Result<()> {
     }
     Ok(())
 }
+fn default_global_shortcut() -> String {
+    crate::global_shortcut::DEFAULT_SHORTCUT.into()
+}
 fn default_theme() -> String {
     "lavender".into()
 }
@@ -92,6 +98,7 @@ impl Default for Settings {
             terminal: String::new(),
             jdk_path: String::new(),
             theme: default_theme(),
+            global_shortcut: default_global_shortcut(),
             open_output_after_build: default_open_output_after_build(),
             task_notifications: TaskNotifications::default(),
             ai_tools: vec![],
@@ -250,6 +257,7 @@ impl AppConfig {
         {
             return Err("无效的 theme：仅支持 lavender、blue、cyan、rose、amber 或 slate".into());
         }
+        crate::global_shortcut::validate(&self.settings.global_shortcut)?;
         terminal(&self.settings.terminal)?;
         validate_ai_tools(&self.settings.ai_tools)?;
         crate::nvm::validate_settings(&self.settings)?;
@@ -1481,6 +1489,28 @@ mod tests {
         let _lock = migrate_legacy(old.path(), new.path()).unwrap();
         assert!(new.path().join("config.json").is_file());
     }
+    #[test]
+    fn global_shortcut_defaults_for_legacy_but_preserves_disabled_state() {
+        let mut data = serde_json::to_value(AppConfig::default()).unwrap();
+        data["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("globalShortcut");
+        assert_eq!(
+            parse(&data.to_string()).unwrap().settings.global_shortcut,
+            "Super+Control+D"
+        );
+        data["settings"]["globalShortcut"] = "".into();
+        let restored = parse(&data.to_string()).unwrap();
+        assert!(parse(&serialize(&restored).unwrap())
+            .unwrap()
+            .settings
+            .global_shortcut
+            .is_empty());
+        data["settings"]["globalShortcut"] = "D".into();
+        assert!(parse(&data.to_string()).is_err());
+    }
+
     #[test]
     fn backup_strict() {
         let c = AppConfig::default();

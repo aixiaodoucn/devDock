@@ -1,4 +1,5 @@
 //! SQLPad 3.x 独立会话，仅允许查询桌面端已授权的只读连接。
+pub(crate) mod backup;
 mod credentials;
 pub(crate) mod history;
 mod query;
@@ -201,7 +202,20 @@ impl Runtime {
 
     async fn status(&self) -> Result<Status> {
         let mut slot = self.session.lock().await;
-        self.status_locked(&mut slot, false).await
+        let mut status = self.status_locked(&mut slot, false).await?;
+        if !status.connected {
+            match backup::read_profile(self).await {
+                Ok(Some(profile)) => {
+                    status.base_url = profile.base_url;
+                    status.username = Some(profile.username);
+                }
+                Err(error) => {
+                    status.warning.get_or_insert(error);
+                }
+                Ok(None) => (),
+            }
+        }
+        Ok(status)
     }
 
     async fn status_locked(&self, slot: &mut Option<Session>, automatic: bool) -> Result<Status> {
@@ -302,9 +316,19 @@ impl Runtime {
                 return Err("请输入 SQLPad 邮箱和密码".into());
             }
             let mut session = Session::new(root, credentials::Jar::default())?;
+            // 提示不可读时仍允许手动登录，但绝不恢复任何候选授权。
+            let profile = backup::read_profile(self).await.unwrap_or(None);
+            let imported = profile.is_some();
+            if let Some(profile) = profile {
+                profile.stage(&mut session, email)?;
+            }
             session
                 .authenticate(email.to_owned(), password, remember)
                 .await?;
+            // 成功后消费一次候选，避免撤销的连接在下一次登录时重新出现。
+            if imported {
+                self.credentials.clear(Entry::Profile).await?;
+            }
             Ok::<_, String>(session)
         }
         .await;

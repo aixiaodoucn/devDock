@@ -42,6 +42,7 @@ describe('DevDock 预览配置迁移', () => {
     );
     const config = await api.load();
     expect(config.settings).toMatchObject({
+      globalShortcut: 'Super+Control+D',
       theme: 'lavender',
       openOutputAfterBuild: true,
       taskNotifications: 'all',
@@ -50,6 +51,13 @@ describe('DevDock 预览配置迁移', () => {
       jdkPath: '/local/jdk8',
       hbuilderxPath: '/local/HBuilderX.app',
     });
+  });
+
+  it('保留已清空的快捷键', async () => {
+    const config = defaultConfig();
+    config.settings.globalShortcut = '';
+    await api.persist(config);
+    expect((await api.load()).settings.globalShortcut).toBe('');
   });
 
   it.each(['all', 'failure', 'off'] as const)('预览配置保存后回读任务通知 %s', async (mode) => {

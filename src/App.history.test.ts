@@ -5,7 +5,22 @@ import App from './App.vue';
 import { api } from './api';
 import { defaultConfig, newProject } from './types';
 
-vi.mock('./api', () => ({ desktop: false, api: { load: vi.fn(), buildHistory: vi.fn() } }));
+const host = vi.hoisted(() => ({ desktop: false }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock('./api', () => ({
+  get desktop() {
+    return host.desktop;
+  },
+  api: {
+    recover: vi.fn(),
+    detect: vi.fn(),
+    persist: vi.fn(),
+    load: vi.fn(),
+    buildHistory: vi.fn(),
+    importBackup: vi.fn(),
+    applyBackup: vi.fn(),
+  },
+}));
 const disposers: (() => void)[] = [];
 async function flush() {
   await Promise.resolve();
@@ -109,5 +124,92 @@ describe('构建历史独立页面', () => {
       '另一个项目',
     );
     expect(panel.root.querySelector('.build-panel')).not.toBeNull();
+  });
+});
+
+describe('快捷键注册反馈', () => {
+  afterEach(() => {
+    host.desktop = false;
+    disposers.splice(0).forEach((dispose) => dispose());
+  });
+
+  it('启动日志中的注册失败显示在工作台', async () => {
+    host.desktop = true;
+    const message = '全局快捷键注册失败：组合键已被占用';
+    vi.mocked(api.recover).mockResolvedValue([message]);
+    vi.mocked(api.load).mockResolvedValue(defaultConfig());
+    vi.mocked(api.detect).mockResolvedValue({ hbuilderxPath: '', terminals: [], jdks: [] });
+    const panel = await mount();
+    await flush();
+    expect(panel.root.querySelector('.notice.error')?.textContent).toContain(message);
+  });
+
+  it('注册失败保留原配置和录入草稿，再次保存可成功', async () => {
+    const original = defaultConfig();
+    vi.mocked(api.load).mockResolvedValue(original);
+    vi.mocked(api.persist)
+      .mockRejectedValueOnce(new Error('组合键已被占用'))
+      .mockResolvedValueOnce(undefined);
+    const panel = await mount();
+    panel.root.querySelector<HTMLButtonElement>('button[aria-label="设置"]')!.click();
+    await flush();
+    await panel.click('开发工具');
+    const field = panel.root.querySelector<HTMLInputElement>('#global-shortcut')!;
+    field.focus();
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'q', ctrlKey: true }));
+    await panel.click('保存设置');
+    expect(panel.root.querySelector('.notice.error')?.textContent).toContain('组合键已被占用');
+    expect(original.settings.globalShortcut).toBe('Super+Control+D');
+    expect(field.value).toBe('Control + Q');
+    await panel.click('保存设置');
+    expect(vi.mocked(api.persist).mock.lastCall?.[0].settings.globalShortcut).toBe('Control+Q');
+    expect(panel.root.querySelector('.notice')?.textContent).toContain('工具设置已保存');
+  });
+});
+
+describe('工作台备份导入', () => {
+  afterEach(() => disposers.splice(0).forEach((dispose) => dispose()));
+
+  it.each([
+    ['merge', true],
+    ['replace', true],
+    ['replace', false],
+  ] as const)('%s 模式按备份内容传递连接（包含连接：%s）', async (mode, hasConnections) => {
+    vi.resetAllMocks();
+    const current = defaultConfig();
+    current.projects = [{ ...newProject(), id: 'local', name: '本地项目', path: '/local' }];
+    const incoming = defaultConfig();
+    incoming.projects = [{ ...newProject(), id: 'remote', name: '导入项目', path: '/remote' }];
+    incoming.settings.jdkPath = '/remote/jdk';
+    const connections = { example: { nested: ['opaque-value'] } };
+    vi.mocked(api.load).mockResolvedValue(current);
+    vi.mocked(api.importBackup).mockResolvedValue(
+      hasConnections ? { ...incoming, connections } : incoming,
+    );
+    const panel = await mount();
+    panel.root.querySelector<HTMLButtonElement>('button[aria-label="设置"]')!.click();
+    await flush();
+    await panel.click('配置随你迁移');
+    await panel.click('导入 JSON');
+    const dialog = panel.root.querySelector<HTMLElement>('.import-modal')!;
+    expect(dialog.textContent).not.toContain('opaque-value');
+    if (!hasConnections) expect(dialog.textContent).toContain('保留本机连接');
+    dialog.querySelector<HTMLInputElement>(`input[value="${mode}"]`)!.click();
+    await panel.click('确认导入');
+    const projects =
+      mode === 'merge' ? [...current.projects, ...incoming.projects] : incoming.projects;
+    expect(api.applyBackup).toHaveBeenCalledExactlyOnceWith(
+      {
+        ...incoming,
+        projects,
+        settings: mode === 'merge' ? current.settings : incoming.settings,
+      },
+      hasConnections ? connections : null,
+      mode,
+    );
+    expect(panel.root.querySelector('.import-modal')).toBeNull();
+    expect(panel.root.querySelector('.backup-count')?.textContent).toContain(
+      String(projects.length),
+    );
   });
 });

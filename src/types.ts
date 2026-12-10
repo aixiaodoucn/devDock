@@ -468,7 +468,9 @@ export interface AiTool {
   command: string;
   enabled: boolean;
 }
+export const DEFAULT_GLOBAL_SHORTCUT = 'Super+Control+D';
 export interface Settings {
+  globalShortcut: string;
   hbuilderxPath: string;
   terminal: string;
   jdkPath: string;
@@ -485,6 +487,10 @@ export interface AppConfig {
   schemaVersion: 1;
   projects: Project[];
   settings: Settings;
+}
+export type BackupMode = 'merge' | 'replace';
+export interface BackupDocument extends AppConfig {
+  connections?: Record<string, unknown> | null;
 }
 export interface UniappScript {
   id: string;
@@ -574,6 +580,7 @@ export function defaultConfig(): AppConfig {
     schemaVersion: 1,
     projects: [],
     settings: {
+      globalShortcut: DEFAULT_GLOBAL_SHORTCUT,
       hbuilderxPath: isWindows ? '' : '/Applications/HBuilderX.app',
       terminal: isWindows ? 'PowerShell' : '/Applications/Ghostty.app',
       jdkPath: '',

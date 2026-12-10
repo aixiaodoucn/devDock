@@ -1,5 +1,6 @@
 //! SCM 项目读取与创建协议适配；Cookie 和登录凭据始终留在 Rust 内。
 
+pub(crate) mod backup;
 pub mod deployment;
 mod log_runtime;
 pub mod prodlog;
@@ -164,6 +165,7 @@ struct RuntimeState {
 pub struct Runtime {
     page: LoginPage,
     state: Mutex<RuntimeState>,
+    profile: Arc<dyn CredentialStore>,
     credentials: Arc<dyn CredentialStore>,
     password_credentials: Arc<dyn CredentialStore>,
 }
@@ -179,6 +181,13 @@ impl Runtime {
         Self {
             page,
             state: Mutex::new(RuntimeState::default()),
+            #[cfg(test)]
+            profile: Arc::new(tests::FakeCredentialStore::default()),
+            #[cfg(not(test))]
+            profile: Arc::new(LocalCredentialStore(match page {
+                LoginPage::Projects => "scm-profile",
+                LoginPage::Prodlog => "scm-prodlog-profile",
+            })),
             credentials: Arc::new(LocalCredentialStore(page.legacy_key())),
             password_credentials: Arc::new(LocalCredentialStore(page.password_key())),
         }
@@ -668,9 +677,14 @@ impl Runtime {
                 return Err(error);
             }
         };
-        Ok(self
-            .finish_login(&mut state, session, remember.then_some(password))
-            .await)
+        // 登录提示不可读或清理失败时，不阻止已验证的手动登录。
+        let cleared = credential_clear(self.profile.clone()).await;
+        self.finish_login(&mut state, session, remember.then_some(password))
+            .await;
+        if !cleared {
+            state.warn("无法清除本机 SCM 登录提示");
+        }
+        Ok(state.status())
     }
 
     async fn authenticate(&self, base: Url, username: String, password: &str) -> Result<Session> {
@@ -741,7 +755,20 @@ impl Runtime {
 
     pub async fn status(&self) -> Result<Status> {
         let mut state = self.state.lock().await;
-        self.status_locked(&mut state, false).await
+        let mut status = self.status_locked(&mut state, false).await?;
+        if !status.connected {
+            match backup::read_profile(self).await {
+                Ok(Some(profile)) => {
+                    status.base_url = Some(profile.base_url);
+                    status.username = Some(profile.username);
+                }
+                Err(error) => {
+                    status.message.get_or_insert(error);
+                }
+                Ok(None) => (),
+            }
+        }
+        Ok(status)
     }
 
     async fn status_locked(&self, state: &mut RuntimeState, automatic: bool) -> Result<Status> {
@@ -1301,6 +1328,7 @@ mod tests {
                     session: Some(session),
                     ..Default::default()
                 }),
+                profile: Arc::new(FakeCredentialStore::default()),
                 credentials: store.clone(),
                 password_credentials: Arc::new(FakeCredentialStore::default()),
             };
@@ -1477,6 +1505,7 @@ mod tests {
     ) -> Runtime {
         Runtime {
             page,
+            profile: Arc::new(FakeCredentialStore::default()),
             credentials,
             password_credentials,
             state: Mutex::new(RuntimeState::default()),

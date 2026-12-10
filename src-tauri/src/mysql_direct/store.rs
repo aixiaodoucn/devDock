@@ -1,3 +1,5 @@
+#[path = "backup.rs"]
+pub(crate) mod backup;
 use super::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -164,25 +166,31 @@ impl Profile {
         }
     }
 }
+fn validate_fields(name: &str, host: &str, port: u16, username: &str) -> R<()> {
+    if port == 0
+        || [name, host, username]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 255 || s.chars().any(char::is_control))
+    {
+        return Err("连接字段为空、过长或包含无效字符".into());
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-:_".contains(&b))
+    {
+        return Err("主机必须是域名或 IP 地址".into());
+    }
+    Ok(())
+}
 impl Input {
     pub(super) fn profile(&self, id: String, allow_empty_databases: bool) -> R<Profile> {
-        if self.port == 0
-            || [&self.name, &self.host, &self.username]
-                .iter()
-                .any(|s| s.trim().is_empty() || s.len() > 255 || s.chars().any(char::is_control))
-            || self
-                .password
-                .as_ref()
-                .is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
+        validate_fields(&self.name, &self.host, self.port, &self.username)?;
+        if self
+            .password
+            .as_ref()
+            .is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
         {
             return Err("连接字段为空、过长或包含无效字符".into());
-        }
-        if !self
-            .host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:_".contains(&b))
-        {
-            return Err("主机必须是域名或 IP 地址".into());
         }
         let databases = self.databases.clone().unwrap_or_else(|| {
             self.database

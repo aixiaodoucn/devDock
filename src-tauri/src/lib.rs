@@ -2,10 +2,12 @@ mod accessibility;
 mod ai;
 mod app_identity;
 mod backend_git;
+mod backup;
 mod build_history;
 mod config;
 mod environment;
 mod git;
+mod global_shortcut;
 mod hbuilder_owner;
 mod jump;
 mod local_credentials;
@@ -69,10 +71,56 @@ struct Tools {
 fn load_config(app: AppHandle) -> Result<AppConfig> {
     tasks::load(&app)
 }
+#[derive(Default)]
+struct ShortcutPreference {
+    saved: String,
+    active: String,
+}
+
+impl ShortcutPreference {
+    fn persist(
+        &mut self,
+        requested: &str,
+        mut bind: impl FnMut(&str) -> Result<()>,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // 若启动时默认键已被占用，保存无关项目设置仍应成功。
+        if requested == self.saved {
+            return write();
+        }
+        bind(requested)?;
+        if let Err(error) = write() {
+            if let Err(rollback) = bind(&self.active) {
+                self.active = requested.into();
+                return Err(format!("{error}；恢复原快捷键失败：{rollback}"));
+            }
+            return Err(error);
+        }
+        self.saved = requested.into();
+        self.active = requested.into();
+        Ok(())
+    }
+}
+
 #[tauri::command]
-fn save_config(app: AppHandle, config: AppConfig) -> Result<()> {
+fn set_shortcut_recording(window: tauri::WebviewWindow, recording: bool) -> Result<()> {
+    ensure_backend_window(&window)?;
+    global_shortcut::set_recording(recording);
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_config(app: AppHandle, config: AppConfig) -> Result<()> {
     let text = config::serialize(&config)?;
-    config::atomic_write(&tasks::config_path(&app)?, &text)?;
+    let path = tasks::config_path(&app)?;
+    app.state::<Mutex<ShortcutPreference>>()
+        .lock()
+        .map_err(|_| "快捷键设置不可用")?
+        .persist(
+            &config.settings.global_shortcut,
+            |binding| global_shortcut::rebind(&app, binding),
+            || config::atomic_write(&path, &text),
+        )?;
     // 文件已保存，通知失败不能将成功写入误报为保存失败。
     let _ = app.emit("config-updated", ());
     Ok(())
@@ -693,16 +741,46 @@ async fn delete_build_history(app: AppHandle, project_id: String, id: String) ->
     .map_err(|error| format!("移除构建记录任务异常：{error}"))?
 }
 #[tauri::command]
-fn read_backup(path: String) -> Result<AppConfig> {
-    config::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+fn read_backup(path: String) -> Result<backup::Document> {
+    backup::Document::read(Path::new(&path))
 }
 #[tauri::command]
-fn write_backup(path: String, config: AppConfig) -> Result<()> {
-    let text = config::serialize(&config)?;
-    if !Path::new(&path).is_absolute() {
-        return Err("备份需使用绝对路径".into());
+async fn write_backup(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+    config: AppConfig,
+) -> Result<()> {
+    ensure_backend_window(&window)?;
+    let connections = backup::Connections::collect(&app).await?;
+    backup::Document::write(Path::new(&path), config, Some(connections))
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BackupMode {
+    Merge,
+    Replace,
+}
+
+#[tauri::command]
+async fn apply_backup(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    config: AppConfig,
+    connections: Option<backup::Connections>,
+    mode: BackupMode,
+) -> Result<()> {
+    ensure_backend_window(&window)?;
+    let config = config.validate()?;
+    if let Some(connections) = connections {
+        connections
+            .restore(&app, matches!(mode, BackupMode::Replace))
+            .await?;
+        return save_config(app, config)
+            .await
+            .map_err(|e| format!("连接部分已处理，但工作台配置保存失败：{e}"));
     }
-    config::atomic_write(Path::new(&path), &text)
+    save_config(app, config).await
 }
 fn path_open_command(path: &Path) -> Result<Command> {
     let resolved = fs::canonicalize(path)
@@ -956,6 +1034,54 @@ async fn list_menus(app: AppHandle, hbuilderx_path: String) -> Result<Vec<Vec<St
 #[cfg(test)]
 mod package_tests {
     use super::*;
+    #[test]
+    fn global_shortcut_preserves_binding_and_file_on_failure() {
+        let mut pref = ShortcutPreference {
+            saved: "Control+B".into(),
+            active: "Control+B".into(),
+        };
+        let err = pref.persist(
+            "Control+D",
+            |_| Err("已占用".into()),
+            || panic!("注册失败时不能写盘"),
+        );
+        assert!(err.is_err());
+        let mut calls = Vec::new();
+        assert!(pref
+            .persist(
+                "Control+D",
+                |key| {
+                    calls.push(key.to_string());
+                    Ok(())
+                },
+                || Err("写盘失败".into())
+            )
+            .is_err());
+        assert_eq!(calls, ["Control+D", "Control+B"]);
+        assert_eq!(pref.saved, "Control+B");
+        pref.persist("", |_| Ok(()), || Ok(())).unwrap();
+        assert!(pref.saved.is_empty() && pref.active.is_empty());
+    }
+    #[test]
+    fn global_shortcut_unavailable_at_startup_does_not_block_project_saves() {
+        let mut pref = ShortcutPreference {
+            saved: global_shortcut::DEFAULT_SHORTCUT.into(),
+            active: String::new(),
+        };
+        pref.persist(
+            global_shortcut::DEFAULT_SHORTCUT,
+            |_| panic!("不重复抢占"),
+            || Ok(()),
+        )
+        .unwrap();
+    }
+    // 使用同一读写实现覆盖无连接段的旧版备份，不依赖桌面运行时。
+    fn write_backup(path: String, config: AppConfig) -> Result<()> {
+        backup::Document::write(Path::new(&path), config, None)
+    }
+    fn read_backup(path: String) -> Result<AppConfig> {
+        super::read_backup(path).map(backup::Document::into_config)
+    }
     #[test]
     fn ai_tools_are_exported_and_imported_with_commands_and_enabled_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -1252,6 +1378,17 @@ pub fn run() {
             }
             app.manage(deploy_history);
             app.manage(scm_execution_history::Store::new(&dir));
+            let saved = tasks::load(app.handle())
+                .map(|c| c.settings.global_shortcut)
+                .unwrap_or_default();
+            let active = match global_shortcut::setup(app.handle(), &saved) {
+                Ok(()) => saved.clone(),
+                Err(error) => {
+                    logs.push(format!("全局快捷键未启用：{error}。可在设置中修改或清空。"));
+                    String::new()
+                }
+            };
+            app.manage(Mutex::new(ShortcutPreference { saved, active }));
             *app.state::<StartupLogs>().0.lock().unwrap() = logs;
             // tray 初始化失败明确终止启动，避免主窗口隐藏后应用失联。
             tray::init(app.handle())?;
@@ -1376,6 +1513,7 @@ pub fn run() {
             delete_build_history,
             load_config,
             save_config,
+            set_shortcut_recording,
             read_manifest,
             read_package_scripts,
             read_uniapp_scripts,
@@ -1384,6 +1522,7 @@ pub fn run() {
             detect_node_versions,
             read_backup,
             write_backup,
+            apply_backup,
             open_path,
             start_build,
             run_action,

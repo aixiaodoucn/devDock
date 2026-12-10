@@ -25,6 +25,7 @@ import ScmExecutionHistory from './ScmExecutionHistory.vue';
 import JumpLogs from './JumpLogs.vue';
 import McpToolCatalog from './McpToolCatalog.vue';
 import HelpPage from './HelpPage.vue';
+import GlobalShortcutInput from './GlobalShortcutInput.vue';
 import PathInput from './PathInput.vue';
 import AiToolsEditor from './AiToolsEditor.vue';
 import { isWindows } from '../platform';
@@ -228,6 +229,7 @@ watch(
     // 快速切换主题时保留尚未保存的工具输入，只同步外观与构建偏好。
     if (
       value.hbuilderxPath !== previous.hbuilderxPath ||
+      value.globalShortcut !== previous.globalShortcut ||
       value.terminal !== previous.terminal ||
       value.jdkPath !== previous.jdkPath ||
       value.taskNotifications !== previous.taskNotifications ||
@@ -350,6 +352,7 @@ watch(
                   label="默认 JDK 路径"
                   @error="emit('error', $event)"
                 />
+                <GlobalShortcutInput v-model="draft.globalShortcut" :disabled="saving || busy" />
                 <fieldset
                   class="task-notifications"
                   aria-describedby="task-notifications-help"
@@ -502,8 +505,8 @@ watch(
               <div class="backup-symbol"><ShieldCheck :size="22" /></div>
               <h2>配置随你迁移</h2>
               <p>
-                导出项目、平台、操作命令、工具设置及终端命令配置。重新安装或更换设备后，从 JSON
-                备份恢复。
+                导出项目、平台、操作命令和工具设置。桌面版同时备份 MySQL 直连、Jump、SCM 和 SQLPad
+                的连接设置。
               </p>
             </div>
             <div class="backup-count">
@@ -517,9 +520,7 @@ watch(
               </button>
             </div>
             <p class="field-help">
-              导出包含当前表单中的
-              终端命令名称、执行内容和启用状态。导入前会校验格式，并提供合并或替换选项。备份不包含源码、构建产物或
-              JDK；命令中的敏感值也会随配置导出，请妥善保存。
+              连接密码和登录会话不会导出，换机后请重新登录或填写密码。备份会包含当前表单中的终端命令和命令中填写的敏感值，请妥善保存。
             </p>
           </section>
           <section v-show="activeSection === 'tools'" class="environment-note">

@@ -90,6 +90,7 @@ impl Jar {
 
 #[derive(Clone, Copy)]
 pub(super) enum Entry {
+    Profile,
     LegacyCookie,
     Password,
 }
@@ -98,6 +99,7 @@ pub(super) enum Entry {
 impl Entry {
     fn key(self) -> &'static str {
         match self {
+            Self::Profile => "sqlpad-profile",
             Self::LegacyCookie => "sqlpad",
             Self::Password => "sqlpad-password",
         }
@@ -114,6 +116,7 @@ pub(super) struct Storage {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Fixture {
+    pub(super) profile: Option<String>,
     pub(super) cookie: Option<String>,
     pub(super) password: Option<String>,
     pub(super) fail_save: bool,
@@ -131,6 +134,7 @@ impl Storage {
         {
             let fixture = self.fixture.read().unwrap();
             Ok(match entry {
+                Entry::Profile => fixture.profile.clone(),
                 Entry::LegacyCookie => fixture.cookie.clone(),
                 Entry::Password if fixture.fail_load_password => return Err(LOAD_WARNING.into()),
                 Entry::Password => fixture.password.clone(),
@@ -148,6 +152,7 @@ impl Storage {
         {
             let mut fixture = self.fixture.write().unwrap();
             match entry {
+                Entry::Profile => fixture.profile = None,
                 Entry::LegacyCookie => fixture.cookie = None,
                 Entry::Password => fixture.password = None,
             }
@@ -157,9 +162,13 @@ impl Storage {
 
     pub(super) async fn save_password(&self, snapshot: PasswordSnapshot) -> Result<()> {
         let value = serde_json::to_string(&snapshot).map_err(|_| SAVE_WARNING)?;
+        self.save(Entry::Password, value).await
+    }
+
+    pub(super) async fn save(&self, entry: Entry, value: String) -> Result<()> {
         #[cfg(not(test))]
         return tokio::task::spawn_blocking(move || {
-            crate::local_credentials::save(Entry::Password.key(), &value)
+            crate::local_credentials::save(entry.key(), &value)
         })
         .await
         .map_err(|_| SAVE_WARNING)?
@@ -170,7 +179,11 @@ impl Storage {
             if fixture.fail_save {
                 return Err(SAVE_WARNING.into());
             }
-            fixture.password = Some(value);
+            match entry {
+                Entry::Password => fixture.password = Some(value),
+                Entry::Profile => fixture.profile = Some(value),
+                Entry::LegacyCookie => return Err(SAVE_WARNING.into()),
+            }
             Ok(())
         }
     }

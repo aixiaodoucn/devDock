@@ -236,6 +236,12 @@ it.each(['project', 'logs'] as const)(
       expect(panel.root.querySelector<HTMLInputElement>('form [type=checkbox]')?.checked).toBe(
         true,
       );
+      expect(panel.root.querySelector<HTMLInputElement>('[name="baseUrl"]')?.value).toBe(
+        offline.baseUrl,
+      );
+      expect(panel.root.querySelector<HTMLInputElement>('[name="username"]')?.value).toBe(
+        offline.username,
+      );
       expect(panel.root.querySelector<HTMLInputElement>('[name="password"]')?.value).toBe('');
       expect(api.scmLogin).not.toHaveBeenCalled();
       expect(api.logScmLogin).not.toHaveBeenCalled();

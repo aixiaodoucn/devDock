@@ -1,13 +1,16 @@
 // @vitest-environment happy-dom
 import { createApp, h, nextTick, reactive } from 'vue';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { listen, type EventCallback } from '@tauri-apps/api/event';
 import SettingsPage from './SettingsPage.vue';
 import { api } from '../api';
 import { defaultConfig, type NodeVersion, type ScmHistoryDetail, type Settings } from '../types';
 
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
 vi.mock('../api', () => ({
   desktop: true,
   api: {
+    setShortcutRecording: vi.fn().mockResolvedValue(undefined),
     choosePath: vi.fn(),
     nodeVersions: vi.fn(),
     scmStatus: vi.fn(),
@@ -156,6 +159,57 @@ it('任务通知默认全部，保存时提交当前选择', async () => {
         expect.objectContaining({ taskNotifications: mode }),
       );
     }
+  } finally {
+    panel.dispose();
+  }
+});
+
+it('录制、取消和清空只更新草稿，保存和导出使用相同的规范值', async () => {
+  const release = vi.fn();
+  vi.mocked(listen).mockResolvedValue(release);
+  const panel = mount();
+  const field = panel.root.querySelector<HTMLInputElement>('#global-shortcut')!;
+  const press = (options: KeyboardEventInit) =>
+    field.dispatchEvent(new KeyboardEvent('keydown', options));
+  try {
+    field.focus();
+    await flush();
+    expect(api.setShortcutRecording).toHaveBeenLastCalledWith(true);
+    for (const options of [
+      { key: 'A', shiftKey: true },
+      { key: 'F13', ctrlKey: true },
+      { key: ' ', altKey: true },
+    ]) {
+      press(options);
+      await flush();
+      expect(panel.root.querySelector('#global-shortcut-help')?.textContent).toContain('至少一个');
+    }
+    press({ key: 'Escape' });
+    expect(api.setShortcutRecording).toHaveBeenLastCalledWith(false);
+    expect(release).toHaveBeenCalledOnce();
+    panel.submit();
+    expect(panel.save.mock.lastCall?.[0].globalShortcut).toBe('Super+Control+D');
+    field.focus();
+    press({ key: '!', code: 'Digit1', metaKey: true, ctrlKey: true, altKey: true, shiftKey: true });
+    panel.export();
+    expect(panel.exportSettings.mock.lastCall?.[0].globalShortcut).toBe(
+      'Super+Control+Alt+Shift+1',
+    );
+    field.focus();
+    await flush();
+    const receive = vi.mocked(listen).mock.lastCall![1] as EventCallback<string>;
+    receive({ event: 'global-shortcut-recorded', id: 1, payload: 'Control+F12' });
+    await flush();
+    expect(field.value).toBe('Control + F12');
+    field.focus();
+    window.dispatchEvent(new Event('blur'));
+    receive({ event: 'global-shortcut-recorded', id: 1, payload: 'Alt+A' });
+    panel.submit();
+    expect(panel.save.mock.lastCall?.[0].globalShortcut).toBe('Control+F12');
+    field.parentElement!.querySelector('button')!.click();
+    panel.submit();
+    expect(panel.save.mock.lastCall?.[0].globalShortcut).toBe('');
+    expect(panel.state.settings.globalShortcut).toBe('Super+Control+D');
   } finally {
     panel.dispose();
   }

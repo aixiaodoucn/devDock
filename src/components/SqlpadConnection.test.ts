@@ -252,8 +252,15 @@ it.each([
 );
 
 it('未连接时默认勾选且不会填入密码或自动重放登录', async () => {
-  vi.mocked(invoke).mockResolvedValueOnce({ ...offline, passwordRemembered: true });
+  const imported = { ...offline, username: 'fixture@example.invalid', passwordRemembered: true };
+  vi.mocked(invoke).mockResolvedValueOnce(imported);
   await mount();
+  expect(root.querySelector<HTMLInputElement>('form input[type=url]')?.value).toBe(
+    imported.baseUrl,
+  );
+  expect(root.querySelector<HTMLInputElement>('form input[type=email]')?.value).toBe(
+    imported.username,
+  );
   expect(root.querySelector<HTMLInputElement>('form input[type=checkbox]')?.checked).toBe(true);
   expect(root.querySelector<HTMLInputElement>('form input[type=password]')?.value).toBe('');
   expect(root.querySelector('#sqlpad-auto-approve')).toBeNull();
