@@ -25,6 +25,7 @@ const MAX_PARALLEL: usize = 4;
 const MAX_LOG: usize = 128 * 1024;
 const MAVEN_LOG_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const ORDINARY_LOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const RELEASE_LOG_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PLAN_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -505,6 +506,43 @@ where
     }
     result
 }
+struct ReleaseLogIdle(tokio::time::Instant);
+
+impl ReleaseLogIdle {
+    fn new() -> Self {
+        Self(tokio::time::Instant::now() + RELEASE_LOG_IDLE_TIMEOUT)
+    }
+
+    // None 表示无进展到期；读取本身的失败仍交给原有错误处理。
+    async fn read(
+        &mut self,
+        offset: u64,
+        read: impl Future<Output = Result<deployment::LogChunk>>,
+    ) -> Option<Result<deployment::LogChunk>> {
+        // 到期时即使收到刷新，也不启动下一次读取。
+        if tokio::time::Instant::now() >= self.0 {
+            return None;
+        }
+        let result = tokio::time::timeout_at(self.0, read).await.ok()?;
+        if let Ok(chunk) = &result {
+            let now = tokio::time::Instant::now();
+            // 到期时已返回的明确终态优先，不采纳迟到的非终态回包。
+            if chunk.outcome.is_none() && now >= self.0 {
+                return None;
+            }
+            if chunk.next_offset > offset {
+                self.0 = now + RELEASE_LOG_IDLE_TIMEOUT;
+            }
+        }
+        Some(result)
+    }
+
+    async fn wait(&self, refresh: &mut watch::Receiver<()>) {
+        let wait = wait_for_log_poll(refresh, Duration::from_secs(1));
+        let _ = tokio::time::timeout_at(self.0, wait).await;
+    }
+}
+
 fn remaining_stages(action: &str, first_stage: &str) -> Result<&'static [(&'static str, Stage)]> {
     let stages = stages(action)?;
     let first = if first_stage.is_empty() {
@@ -554,7 +592,7 @@ fn maven_unverified(job: &Job, module: &DeployModule, reason: &str) {
         item.message = format!("Maven deploy 已启动，{reason}，请到 SCM 核对结果。");
     });
 }
-fn ordinary_unverified(job: &Job, key: &(String, String), reason: &str) {
+fn ordinary_unverified(job: &Job, key: &(String, String), reason: &str, message: &str) {
     // 导出日志保留脱敏诊断，但不把协议错误显示为部署结果。
     let diagnostic = format!("\nSCM 日志读取已暂停：{}\n", redact(reason));
     {
@@ -566,7 +604,7 @@ fn ordinary_unverified(job: &Job, key: &(String, String), reason: &str) {
     }
     update(job, &key.0, |item| {
         item.status = "unverified".into();
-        item.message = "持续无法读取 SCM 日志，请核实本次操作结果。".into();
+        item.message = message.into();
     });
 }
 async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
@@ -618,6 +656,7 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
         let mut refresh = job.log_refresh.subscribe();
         let mut maven_result = deployment::MavenResult::default();
         let mut deadline = tokio::time::Instant::now() + MAVEN_LOG_IDLE_TIMEOUT;
+        let mut release_idle = (*stage == Stage::Release).then(ReleaseLogIdle::new);
         loop {
             let read = read_progress(
                 &mut refresh,
@@ -641,6 +680,17 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                 tokio::time::timeout_at(deadline, read)
                     .await
                     .unwrap_or_else(|_| Err("120 秒内未读到新的发布日志".into()))
+            } else if let Some(idle) = &mut release_idle {
+                let Some(result) = idle.read(offset, read).await else {
+                    ordinary_unverified(
+                        &job,
+                        &key,
+                        "发布日志偏移连续 5 分钟未前进，未取得终态",
+                        "已连续 5 分钟没有新的发布日志，无法确认结果。请到 SCM 核实本次部署。",
+                    );
+                    return Ok(());
+                };
+                result
             } else {
                 read.await
             };
@@ -650,7 +700,12 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                     if is_maven {
                         maven_unverified(&job, &m.module, &reason);
                     } else {
-                        ordinary_unverified(&job, &key, &reason);
+                        ordinary_unverified(
+                            &job,
+                            &key,
+                            &reason,
+                            "持续无法读取 SCM 日志，请核实本次操作结果。",
+                        );
                     }
                     return Ok(());
                 }
@@ -690,7 +745,11 @@ async fn one(app: AppHandle, job: Arc<Job>, m: Planned) -> Result<()> {
                 }
                 None => {}
             }
-            wait_for_log_poll(&mut refresh, Duration::from_secs(1)).await;
+            if let Some(idle) = &release_idle {
+                idle.wait(&mut refresh).await;
+            } else {
+                wait_for_log_poll(&mut refresh, Duration::from_secs(1)).await;
+            }
         }
         if label == "compile" {
             job.state
@@ -1190,6 +1249,102 @@ mod tests {
                 );
             });
     }
+    #[test]
+    fn release_poll_stops_after_five_minutes_without_offset_progress() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                for next_offset in [0, 1] {
+                    let started = tokio::time::Instant::now();
+                    let signal = watch::Sender::new(());
+                    let mut refresh = signal.subscribe();
+                    let mut idle = ReleaseLogIdle::new();
+                    let reply = |offset| {
+                        std::future::ready(Ok(deployment::LogChunk {
+                            text: String::new(),
+                            next_offset: offset,
+                            outcome: None,
+                        }))
+                    };
+                    assert!(matches!(idle.read(0, reply(0)).await, Some(Ok(_))));
+                    tokio::time::advance(Duration::from_secs(240)).await;
+                    assert!(matches!(idle.read(0, reply(next_offset)).await, Some(Ok(_))));
+
+                    let expires_at =
+                        started + Duration::from_secs(if next_offset > 0 { 540 } else { 300 });
+                    tokio::time::sleep_until(expires_at - Duration::from_millis(500)).await;
+                    signal.send_replace(());
+                    idle.wait(&mut refresh).await;
+                    assert!(matches!(
+                        idle.read(next_offset, reply(next_offset)).await,
+                        Some(Ok(_))
+                    ));
+                    idle.wait(&mut refresh).await;
+                    assert_eq!(tokio::time::Instant::now(), expires_at);
+                    signal.send_replace(());
+                    idle.wait(&mut refresh).await;
+                    assert!(idle
+                        .read(next_offset, async { panic!("到期后刷新不应再读日志") })
+                        .await
+                        .is_none());
+                }
+            });
+    }
+
+    #[test]
+    fn release_poll_preserves_explicit_terminal_outcomes_at_idle_deadline() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                for terminal in [None, Some(true), Some(false)] {
+                    let mut idle = ReleaseLogIdle::new();
+                    let (complete, response) = tokio::sync::oneshot::channel();
+                    let read = idle.read(42, async {
+                        Ok(deployment::LogChunk {
+                            text: String::new(),
+                            next_offset: 42,
+                            outcome: response.await.unwrap(),
+                        })
+                    });
+                    futures_util::pin_mut!(read);
+                    assert!(futures_util::poll!(read.as_mut()).is_pending());
+                    tokio::time::advance(Duration::from_secs(300)).await;
+                    complete.send(terminal.map(LogOutcome::from)).unwrap();
+                    assert_eq!(
+                        read.await.map(|chunk| chunk.unwrap().outcome),
+                        terminal.map(|success| Some(LogOutcome::from(success)))
+                    );
+                }
+            });
+    }
+
+    #[test]
+    fn release_idle_deadline_bounds_an_inflight_read() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let started = tokio::time::Instant::now();
+                let mut idle = ReleaseLogIdle::new();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(301),
+                    idle.read(0, std::future::pending()),
+                )
+                .await
+                .expect("读取不应超过无进展期限");
+                assert!(result.is_none());
+                assert_eq!(started.elapsed(), Duration::from_secs(300));
+            });
+    }
+
     #[test]
     fn maven_size_limit_stops_read_retries() {
         tokio::runtime::Builder::new_current_thread()
