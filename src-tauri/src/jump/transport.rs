@@ -1367,6 +1367,15 @@ mod unix {
             line: &str,
             early: &mut Vec<u8>,
         ) -> Result<usize, (&'static str, usize)> {
+            self.send_sample_line_with_write_observer(line, early, |_| {})
+        }
+
+        fn send_sample_line_with_write_observer(
+            &mut self,
+            line: &str,
+            early: &mut Vec<u8>,
+            mut on_write: impl FnMut(usize),
+        ) -> Result<usize, (&'static str, usize)> {
             if line.len() <= SAMPLE_WRITE_CHUNK {
                 return self.send_line_counted(line);
             }
@@ -1395,6 +1404,7 @@ mod unix {
                                 sent += n;
                                 bytes = &bytes[n..];
                                 write_at = Instant::now() + SAMPLE_WRITE_INTERVAL;
+                                on_write(sent);
                             }
                             Err(error) if retry(&error) => continue,
                             _ => return Err((HANDSHAKE_ERROR, sent)),
@@ -2012,15 +2022,14 @@ mod unix {
             let mut pty = fake_client("printf 'ready\\n'; IFS= read -r unused");
             let cancelled = Arc::new(AtomicBool::new(false));
             pty.cancelled = Some(cancelled.clone());
-            let trigger = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                cancelled.store(true, Ordering::Release);
-            });
-            let result = pty.send_sample_line(&command, &mut Vec::new());
-            trigger.join().unwrap();
-            let (error, sent) = result.unwrap_err();
+            // 在首次写入后同步触发取消，不依赖 CI 调度后台线程的时机。
+            let (error, sent) = pty
+                .send_sample_line_with_write_observer(&command, &mut Vec::new(), |_| {
+                    cancelled.store(true, Ordering::Release);
+                })
+                .unwrap_err();
             assert_eq!(error, CANCELLED_ERROR);
-            assert!(sent < command.len());
+            assert!((1..=SAMPLE_WRITE_CHUNK).contains(&sent));
 
             let mut pty = fake_client("exit 0");
             pty._child.0.wait().unwrap();
